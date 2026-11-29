@@ -49,6 +49,11 @@ where
         self.stream.take()
     }
 
+    /// Borrows the stream, for a caller that proxies it instead of taking it out.
+    pub fn stream_mut(&mut self) -> Option<&mut S> {
+        self.stream.as_mut()
+    }
+
     /// Shuts the stream down so the peer observes EOF rather than an orphan socket; idempotent.
     pub async fn close(&mut self) {
         if let Some(mut stream) = self.stream.take() {

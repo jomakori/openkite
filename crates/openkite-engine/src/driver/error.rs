@@ -12,6 +12,10 @@ pub enum DriverError {
     #[error("port-forward did not open a stream for port {0}")]
     MissingPortStream(u16),
 
+    /// A port-forward was restarted or stopped by an id the registry does not hold.
+    #[error("no port-forward with id {0}")]
+    PortForwardNotFound(u64),
+
     /// A pod exec session did not return the stdout stream it was opened with.
     #[error("pod exec did not return a stdout stream")]
     MissingExecStdout,
