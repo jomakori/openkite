@@ -23,6 +23,8 @@ pub mod overview;
 pub mod overview_view;
 pub mod palette;
 pub mod palette_view;
+pub mod portforward;
+pub mod portforward_view;
 pub mod settings;
 pub mod settings_view;
 pub mod table;
@@ -50,6 +52,8 @@ pub use overview::{
 pub use overview_view::{Overview, OverviewProps};
 pub use palette::{Command, Entry, Hit, Palette, COMMANDS, RESULT_LIMIT};
 pub use palette_view::{PaletteOverlay, PaletteOverlayProps};
+pub use portforward::{PortForwardAction, PortForwardPane};
+pub use portforward_view::{PortForwards, PortForwardsProps};
 // `Density` already names the table row density, so the settings one stays qualified.
 pub use settings::{
     builtin_themes, parse_zed_theme, Appearance, Settings, Theme, ThemeError, SHORTCUTS, TOKENS,
