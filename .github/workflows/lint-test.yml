@@ -265,9 +265,35 @@ jobs:
       - name: Check the desktop shell
         run: cargo check -p openkite-desktop --all-targets
 
+  resolve-version:
+    name: Resolve Version
+    needs: require-label
+    if: needs.require-label.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install svu
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download -R caarlos0/svu -p 'svu_*_linux_amd64.tar.gz' -D "$RUNNER_TEMP/svu" --clobber
+          tar -xzf "$RUNNER_TEMP"/svu/*.tar.gz -C /usr/local/bin svu
+      - name: Read the version this binary will ship as
+        id: version
+        run: echo "version=$(svu next | sed 's/^v//')" >> "$GITHUB_OUTPUT"
+
   build-binaries:
     name: Build Binaries
-    needs: require-label
+    needs: [require-label, resolve-version]
     if: needs.require-label.outputs.run == 'true'
     strategy:
       fail-fast: false
@@ -303,6 +329,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          OPENKITE_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
           cargo build --release -p openkite-web
