@@ -23,6 +23,7 @@ jobs:
     outputs:
       version: ${{ steps.tag.outputs.version }}
       published: ${{ steps.release.outputs.published }}
+      binaries: ${{ steps.find.outputs.run_id != '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -72,8 +73,9 @@ jobs:
           commit="$(gh api "repos/$REPO/commits/$TAG" --jq '.sha')"
           pr="$(gh api "repos/$REPO/commits/$commit/pulls" --jq '.[0].number // empty')"
           if [ -z "$pr" ]; then
-            echo 'skip=true' >> "$GITHUB_OUTPUT"
+            echo 'doc_only=true' >> "$GITHUB_OUTPUT"
             echo "::notice::No pull request is associated with $TAG, so there is no build to publish."
+            echo "$TAG keeps its tag and gets a release with no binaries." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           head="$(gh api "repos/$REPO/pulls/$pr" --jq '.head.sha')"
@@ -81,8 +83,8 @@ jobs:
             "repos/$REPO/actions/workflows/lint-test.yml/runs?head_sha=$head&status=success&per_page=1" \
             --jq '.workflow_runs[0].id // empty')"
           if [ -z "$run_id" ]; then
-            echo 'skip=true' >> "$GITHUB_OUTPUT"
             echo "::notice::No successful lint-test run for pr-$pr, so there is nothing to publish."
+            echo "$TAG is kept; it has no release yet." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           binaries="$(gh api "repos/$REPO/actions/runs/$run_id/artifacts?per_page=100" \
@@ -95,7 +97,7 @@ jobs:
                 "they expired or were deleted. Re-run lint-test for $head."
               exit 1
             fi
-            echo 'skip=true' >> "$GITHUB_OUTPUT"
+            echo 'doc_only=true' >> "$GITHUB_OUTPUT"
             echo "::notice::Run $run_id skipped the binary build: the pull request changed no build input."
             exit 0
           fi
@@ -104,19 +106,6 @@ jobs:
             echo "run_id=$run_id"
             echo "image=pr-${pr}-${head:0:7}"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Withdraw the tag when there is nothing to publish
-        if: steps.find.outputs.skip == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: v${{ steps.tag.outputs.version }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if gh api "repos/$REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
-            gh api -X DELETE "repos/$REPO/git/refs/tags/$TAG"
-            echo "Withdrew $TAG: no build to publish." >> "$GITHUB_STEP_SUMMARY"
-          fi
 
       - name: Download the binaries built for the pull request
         if: steps.find.outputs.run_id != ''
@@ -166,9 +155,10 @@ jobs:
 
       - name: Create the release with generated notes
         id: release
-        if: steps.find.outputs.run_id != ''
+        if: steps.find.outputs.run_id != '' || steps.find.outputs.doc_only == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOC_ONLY: ${{ steps.find.outputs.doc_only }}
         run: |
           set -euo pipefail
           tag="v${{ steps.tag.outputs.version }}"
@@ -176,10 +166,15 @@ jobs:
             --title "$tag" \
             --generate-notes \
             --verify-tag
+          if [ "$DOC_ONLY" = 'true' ]; then
+            printf 'No binaries changed in this release.\n\n%s\n' \
+              "$(gh release view "$tag" --json body --jq .body)" > "$RUNNER_TEMP/notes.md"
+            gh release edit "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload the release assets
-        if: steps.release.outputs.published == 'true'
+        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -188,7 +183,7 @@ jobs:
           gh release upload "$tag" out/* --clobber
 
       - name: Retag the pull request image as the release
-        if: steps.release.outputs.published == 'true'
+        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
         run: |
           set -euo pipefail
           source="ghcr.io/jomakori/openkite:${{ steps.find.outputs.image }}"
@@ -197,21 +192,21 @@ jobs:
           docker buildx imagetools inspect "$tag"
 
       - name: Queue the Flatpak bundle
-        if: steps.release.outputs.published == 'true'
+        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: v${{ steps.tag.outputs.version }}
         run: gh workflow run flatpak.yml --ref main -f tag="$TAG"
 
       - name: Queue the Chocolatey package
-        if: steps.release.outputs.published == 'true'
+        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: v${{ steps.tag.outputs.version }}
         run: gh workflow run chocolatey.yml --ref main -f tag="$TAG"
 
       - name: Delete the pull request artifacts
-        if: steps.release.outputs.published == 'true'
+        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -232,7 +227,7 @@ jobs:
   deploy:
     name: Deploy Release
     needs: build
-    if: needs.build.outputs.published == 'true'
+    if: needs.build.outputs.published == 'true' && needs.build.outputs.binaries == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -257,12 +252,25 @@ jobs:
           token: ${{ steps.pat.outputs.token }}
           path: gitops
 
-      - name: Pin the production tag
+      - name: Install yq
+        env:
+          YQ_VERSION: v4.54.3
+          YQ_URL: https://github.com/mikefarah/yq/releases/download
+        run: |
+          set -euo pipefail
+          curl -fsSL "${YQ_URL}/${YQ_VERSION}/yq_linux_amd64" -o /usr/local/bin/yq
+          chmod +x /usr/local/bin/yq
+          yq --version
+
+      - name: Pin the production and staging tags
         env:
           TAG: v${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          yq -i '.openkite.environments.production.tag = strenv(TAG)' gitops/apps/helm/values.yaml
+          yq -i '
+            .openkite.environments.production.tag = strenv(TAG) |
+            .openkite.environments.staging.tag = strenv(TAG)
+          ' gitops/apps/helm/values.yaml
           cd gitops
           if git diff --quiet; then
             echo "Pin already at ${TAG}; nothing to move."
@@ -270,6 +278,21 @@ jobs:
           fi
           git -c user.name="openkite-release[bot]" \
               -c user.email="openkite-release@users.noreply.github.com" \
-              commit -q -am "chore(apps): pin openkite prod to ${TAG}"
-          git push -q origin HEAD:main
-          echo "Prod pinned to ${TAG}." >> "$GITHUB_STEP_SUMMARY"
+              commit -q -am "chore(apps): pin openkite prod and staging to ${TAG}"
+          attempt=1
+          max_attempts=3
+          while ! git push origin HEAD:main; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Pushing ${TAG} failed ${max_attempts} times; prod and staging keep the old tag."
+              exit 1
+            fi
+            echo "::warning::Push attempt ${attempt}/${max_attempts} rejected; rebasing onto origin/main and retrying."
+            attempt=$((attempt + 1))
+            git fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort
+              echo "::error::Rebasing the ${TAG} pin onto origin/main hit a conflict; move the pin by hand."
+              exit 1
+            fi
+          done
+          echo "Prod and staging pinned to ${TAG}." >> "$GITHUB_STEP_SUMMARY"
