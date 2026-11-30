@@ -1,0 +1,154 @@
+name: build-artifacts
+
+# Reusable build of the release binaries and the container image from one commit.
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: Commit to build the binaries and the image from
+        required: true
+        type: string
+      version:
+        description: Version the binaries and the image report (without the leading v)
+        required: true
+        type: string
+      image:
+        description: Image repository to push to, for example ghcr.io/jomakori/openkite
+        required: false
+        type: string
+        default: ghcr.io/jomakori/openkite
+      image-tags:
+        description: Newline separated image tags; an empty value skips the image build
+        required: false
+        type: string
+        default: ''
+    outputs:
+      image:
+        description: Repository and digest of the pushed image
+        value: ${{ jobs.image.outputs.image }}
+      commit:
+        description: Commit recorded in the image provenance label
+        value: ${{ jobs.image.outputs.commit }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  binaries:
+    name: Build binaries
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-amd64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-26-intel
+            target: darwin-amd64
+          - os: macos-26
+            target: darwin-arm64
+          - os: windows-latest
+            target: windows-amd64
+          - os: windows-11-arm
+            target: windows-arm64
+    steps:
+      - name: Check out the build commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Restore the Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build the binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OPENKITE_VERSION: ${{ inputs.version }}
+        run: |-
+          set -euo pipefail
+          cargo build --release -p openkite-web
+          mkdir -p payload
+          case "$TARGET" in
+            windows-*) cp target/release/openkite-web.exe "payload/openkite-web-$TARGET.exe" ;;
+            *) cp target/release/openkite-web "payload/openkite-web-$TARGET" ;;
+          esac
+      - name: Upload the binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: openkite-dist-${{ matrix.target }}
+          path: payload/*
+          if-no-files-found: error
+          retention-days: 14
+
+  image:
+    name: Build image
+    if: inputs.image-tags != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      image: ${{ steps.provenance.outputs.image }}
+      commit: ${{ steps.provenance.outputs.commit }}
+    steps:
+      - name: Check out the build commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+      - name: Log in to ghcr
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build and push the image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          build-args: |
+            OPENKITE_VERSION=${{ inputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ inputs.commit }}
+            org.opencontainers.image.version=${{ inputs.version }}
+          tags: ${{ inputs.image-tags }}
+      - name: Record and verify the image provenance
+        id: provenance
+        env:
+          IMAGE: ${{ inputs.image }}
+          TAGS: ${{ inputs.image-tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          COMMIT: ${{ inputs.commit }}
+        run: |-
+          set -euo pipefail
+          tag="$(printf '%s\n' "$TAGS" | head -n1)"
+          if [ -z "$DIGEST" ]; then
+            echo "::error::The build pushed no digest for $tag."
+            exit 1
+          fi
+          docker pull "$IMAGE@$DIGEST" >/dev/null
+          revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE@$DIGEST")"
+          {
+            echo "### Built image"
+            echo ""
+            echo "- tag: \`$tag\`"
+            echo "- digest: \`$DIGEST\`"
+            echo "- commit: \`$revision\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A digest whose image was built from another commit must not reach a release.
+          if [ "$revision" != "$COMMIT" ]; then
+            echo "::error::$tag was built from ${revision:-an unlabelled image}, not from $COMMIT."
+            exit 1
+          fi
+          {
+            echo "image=$IMAGE@$DIGEST"
+            echo "commit=$revision"
+          } >> "$GITHUB_OUTPUT"
