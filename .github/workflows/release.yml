@@ -13,19 +13,22 @@ permissions:
   actions: write
   contents: write
   packages: write
-  pull-requests: read
+
+env:
+  # Build inputs: a release that changes none of them ships without binaries.
+  CODE_PATHS: ^(crates/|Cargo\.(toml|lock)$|rust-toolchain|Dockerfile|Tiltfile|\.github/workflows/)
 
 jobs:
-  build:
-    name: Build Release
-    runs-on: ubuntu-26.04
-    timeout-minutes: 45
+  tag:
+    name: Resolve Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.tag.outputs.version }}
-      published: ${{ steps.release.outputs.published }}
-      binaries: ${{ steps.find.outputs.run_id != '' }}
+      commit: ${{ steps.tag.outputs.commit }}
+      doc_only: ${{ steps.tag.outputs.doc_only }}
     steps:
-      - name: Checkout
+      - name: Check out the merged commit
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -33,7 +36,8 @@ jobs:
       - name: Install svu
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
+        run: |-
+          set -euo pipefail
           gh release download -R caarlos0/svu -p 'svu_*_linux_amd64.tar.gz' -D "$RUNNER_TEMP/svu" --clobber
           tar -xzf "$RUNNER_TEMP"/svu/*.tar.gz -C /usr/local/bin svu
           svu --version
@@ -42,7 +46,7 @@ jobs:
         id: tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
+        run: |-
           set -euo pipefail
           current="$(svu current)"
           next="$(svu next)"
@@ -51,78 +55,69 @@ jobs:
             if git rev-parse -q --verify "refs/tags/$current" >/dev/null \
               && ! gh release view "$current" >/dev/null 2>&1; then
               echo "Resuming unpublished $current." >> "$GITHUB_STEP_SUMMARY"
-              echo "version=${current#v}" >> "$GITHUB_OUTPUT"
+              tag="$current"
+            else
+              echo "No releasable commits since $current — nothing to tag."
               exit 0
             fi
-            echo "No releasable commits since $current — nothing to tag."
-            exit 0
+          else
+            git tag "$next"
+            git push origin "$next"
+            tag="$next"
           fi
-          git tag "$next"
-          git push origin "$next"
-          echo "version=${next#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Find the pull request build for this commit
-        id: find
-        if: steps.tag.outputs.version != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: v${{ steps.tag.outputs.version }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          commit="$(gh api "repos/$REPO/commits/$TAG" --jq '.sha')"
-          pr="$(gh api "repos/$REPO/commits/$commit/pulls" --jq '.[0].number // empty')"
-          if [ -z "$pr" ]; then
-            echo 'doc_only=true' >> "$GITHUB_OUTPUT"
-            echo "::notice::No pull request is associated with $TAG, so there is no build to publish."
-            echo "$TAG keeps its tag and gets a release with no binaries." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          head="$(gh api "repos/$REPO/pulls/$pr" --jq '.head.sha')"
-          run_id="$(gh api \
-            "repos/$REPO/actions/workflows/lint-test.yml/runs?head_sha=$head&status=success&per_page=1" \
-            --jq '.workflow_runs[0].id // empty')"
-          if [ -z "$run_id" ]; then
-            echo "::notice::No successful lint-test run for pr-$pr, so there is nothing to publish."
-            echo "$TAG is kept; it has no release yet." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          binaries="$(gh api "repos/$REPO/actions/runs/$run_id/artifacts?per_page=100" \
-            --jq '[.artifacts[] | select(.name | startswith("openkite-dist-"))] | length')"
-          if [ "$binaries" = '0' ]; then
-            built="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" \
-              --jq '[.jobs[] | select(.name | startswith("Build Binaries")) | .conclusion] | unique | join(",")')"
-            if [ "$built" = 'success' ]; then
-              echo "::error::Run $run_id built the binaries but carries no openkite-dist artifacts:" \
-                "they expired or were deleted. Re-run lint-test for $head."
-              exit 1
-            fi
-            echo 'doc_only=true' >> "$GITHUB_OUTPUT"
-            echo "::notice::Run $run_id skipped the binary build: the pull request changed no build input."
-            exit 0
+          # The release builds the commit the tag points at, never a pull request run.
+          commit="$(git rev-parse "$tag^{commit}")"
+          doc_only=false
+          previous="$(git describe --tags --abbrev=0 "$commit^" 2>/dev/null || true)"
+          if [ -n "$previous" ] && ! git diff --name-only "$previous..$commit" | grep -Eq "$CODE_PATHS"; then
+            doc_only=true
+            echo "$tag changes no build input since $previous, so it ships without binaries." \
+              >> "$GITHUB_STEP_SUMMARY"
           fi
           {
-            echo "pr=$pr"
-            echo "run_id=$run_id"
-            echo "image=pr-${pr}-${head:0:7}"
+            echo "version=${tag#v}"
+            echo "commit=$commit"
+            echo "doc_only=$doc_only"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Download the binaries built for the pull request
-        if: steps.find.outputs.run_id != ''
+  build:
+    name: Build Release
+    needs: tag
+    if: needs.tag.outputs.version != '' && needs.tag.outputs.doc_only != 'true'
+    uses: ./.github/workflows/build-artifacts.yml
+    with:
+      commit: ${{ needs.tag.outputs.commit }}
+      version: ${{ needs.tag.outputs.version }}
+      image: ghcr.io/jomakori/openkite
+      image-tags: |
+        ghcr.io/jomakori/openkite:v${{ needs.tag.outputs.version }}
+        ghcr.io/jomakori/openkite:latest
+
+  publish:
+    name: Publish Release
+    needs: [tag, build]
+    if: >-
+      needs.tag.outputs.version != '' &&
+      (needs.build.result == 'success' || needs.tag.outputs.doc_only == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      published: ${{ steps.release.outputs.published }}
+    steps:
+      - name: Download the release binaries
+        if: needs.tag.outputs.doc_only != 'true'
         uses: actions/download-artifact@v8
         with:
           pattern: openkite-dist-*
           merge-multiple: true
           path: dist
-          run-id: ${{ steps.find.outputs.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Package the binaries
-        if: steps.find.outputs.run_id != ''
+        if: needs.tag.outputs.doc_only != 'true'
         shell: bash
         env:
-          VERSION: v${{ steps.tag.outputs.version }}
-        run: |
+          VERSION: v${{ needs.tag.outputs.version }}
+        run: |-
           set -euo pipefail
           shopt -s nullglob
           mkdir -p out
@@ -134,34 +129,20 @@ jobs:
             tar -czf "out/openkite_${VERSION}_${platform}.tar.gz" -C dist "$name"
           done
           if [ -z "$(ls -A out 2>/dev/null)" ]; then
-            echo "::error::The pull request run produced no binaries, so there is nothing to publish."
+            echo "::error::The release build produced no binaries, so there is nothing to publish."
             exit 1
           fi
           (cd out && sha256sum ./*.tar.gz > checksums.txt)
           ls -lh out
 
-      - name: Confirm the pull request image exists
-        if: steps.find.outputs.run_id != ''
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          source="ghcr.io/jomakori/openkite:${{ steps.find.outputs.image }}"
-          if ! docker buildx imagetools inspect "$source" >/dev/null 2>&1; then
-            echo "::error::$source is missing: Staging never built an image for this pull request."
-            exit 1
-          fi
-
       - name: Create the release with generated notes
         id: release
-        if: steps.find.outputs.run_id != '' || steps.find.outputs.doc_only == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DOC_ONLY: ${{ steps.find.outputs.doc_only }}
-        run: |
+          DOC_ONLY: ${{ needs.tag.outputs.doc_only }}
+        run: |-
           set -euo pipefail
-          tag="v${{ steps.tag.outputs.version }}"
+          tag="v${{ needs.tag.outputs.version }}"
           gh release create "$tag" \
             --title "$tag" \
             --generate-notes \
@@ -174,61 +155,33 @@ jobs:
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload the release assets
-        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
+        if: needs.tag.outputs.doc_only != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
+        run: |-
           set -euo pipefail
-          tag="v${{ steps.tag.outputs.version }}"
+          tag="v${{ needs.tag.outputs.version }}"
           gh release upload "$tag" out/* --clobber
 
-      - name: Retag the pull request image as the release
-        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
-        run: |
-          set -euo pipefail
-          source="ghcr.io/jomakori/openkite:${{ steps.find.outputs.image }}"
-          tag="ghcr.io/jomakori/openkite:v${{ steps.tag.outputs.version }}"
-          docker buildx imagetools create -t "$tag" -t ghcr.io/jomakori/openkite:latest "$source"
-          docker buildx imagetools inspect "$tag"
-
       - name: Queue the Flatpak bundle
-        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
+        if: needs.tag.outputs.doc_only != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: v${{ steps.tag.outputs.version }}
+          TAG: v${{ needs.tag.outputs.version }}
         run: gh workflow run flatpak.yml --ref main -f tag="$TAG"
 
       - name: Queue the Chocolatey package
-        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
+        if: needs.tag.outputs.doc_only != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: v${{ steps.tag.outputs.version }}
+          TAG: v${{ needs.tag.outputs.version }}
         run: gh workflow run chocolatey.yml --ref main -f tag="$TAG"
-
-      - name: Delete the pull request artifacts
-        if: steps.release.outputs.published == 'true' && steps.find.outputs.run_id != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          PR: ${{ steps.find.outputs.pr }}
-        run: |
-          set -euo pipefail
-          head="$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')"
-          gh api "repos/$REPO/actions/runs?head_sha=$head&per_page=100" \
-            --jq '.workflow_runs[].id' | while read -r run; do
-              gh api "repos/$REPO/actions/runs/$run/artifacts" \
-                --jq '.artifacts[] | select(.name | startswith("openkite-")) | .id' \
-              | while read -r artifact; do
-                  gh api -X DELETE "repos/$REPO/actions/artifacts/$artifact"
-                  echo "deleted artifact $artifact from run $run"
-                done
-            done
 
   deploy:
     name: Deploy Release
-    needs: build
-    if: needs.build.outputs.published == 'true' && needs.build.outputs.binaries == 'true'
-    runs-on: ubuntu-26.04
+    needs: [tag, publish]
+    if: needs.publish.outputs.published == 'true' && needs.tag.outputs.doc_only != 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Install Doppler CLI
@@ -238,7 +191,7 @@ jobs:
         id: pat
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
-        run: |
+        run: |-
           set -euo pipefail
           token="$(doppler secrets get GITHUB_TOKEN --plain --project devops --config ci)"
           echo "::add-mask::$token"
@@ -256,7 +209,7 @@ jobs:
         env:
           YQ_VERSION: v4.54.3
           YQ_URL: https://github.com/mikefarah/yq/releases/download
-        run: |
+        run: |-
           set -euo pipefail
           curl -fsSL "${YQ_URL}/${YQ_VERSION}/yq_linux_amd64" -o /usr/local/bin/yq
           chmod +x /usr/local/bin/yq
@@ -264,8 +217,8 @@ jobs:
 
       - name: Pin the production and staging tags
         env:
-          TAG: v${{ needs.build.outputs.version }}
-        run: |
+          TAG: v${{ needs.tag.outputs.version }}
+        run: |-
           set -euo pipefail
           yq -i '
             .openkite.environments.production.tag = strenv(TAG) |
