@@ -18,8 +18,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The manifest bundles the desktop shell, and crates/openkite-desktop has no
+  # binary yet, so there is nothing to install into the bundle. The gate arms
+  # itself the moment an entry point lands.
+  desktop-binary:
+    name: Check the desktop binary exists
+    runs-on: ubuntu-24.04
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+      - name: Look for a desktop entry point
+        id: check
+        run: |
+          set -euo pipefail
+          if [ -f crates/openkite-desktop/src/main.rs ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No crates/openkite-desktop/src/main.rs — the desktop shell has no binary to bundle, so this run skips."
+          fi
+
   build:
     name: Build Flatpak
+    needs: desktop-binary
+    if: needs.desktop-binary.outputs.present == 'true'
     strategy:
       fail-fast: false
       matrix:
