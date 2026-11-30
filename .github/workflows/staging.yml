@@ -10,7 +10,7 @@ on:
       - 'rust-toolchain*'
       - 'Dockerfile'
       - 'build.rs'
-      - '.github/workflows/staging.yml'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 concurrency:
