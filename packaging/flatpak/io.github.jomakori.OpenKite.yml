@@ -28,7 +28,7 @@ cleanup:
 
 modules:
   - name: openkite
-    buildsystem: cargo
+    buildsystem: simple
     build-options:
       # cargo needs the registry during build; the sandbox blocks it unless
       # this module opts back in, which is fine off Flathub (see README).
