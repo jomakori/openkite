@@ -1,0 +1,79 @@
+name: image-scan
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  merge_group:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scan-image:
+    name: Image Scan
+    # merge_group has no pull request image; the pull request run already scanned the same tree.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Mirrors the staging trigger paths: only those change sets publish an image.
+      - name: Detect whether the change set builds an image
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          IMAGE_PATHS: ^(crates/|Cargo\.(toml|lock)$|rust-toolchain|Dockerfile$|build\.rs$|\.github/workflows/)
+        run: |
+          set -euo pipefail
+          if git diff --name-only "$BASE"...HEAD | grep -Eq "$IMAGE_PATHS"; then
+            echo 'image=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'image=false' >> "$GITHUB_OUTPUT"
+            echo 'No image-producing change in this pull request: nothing to scan.'
+          fi
+      - name: Resolve the pull request image reference
+        id: image
+        if: steps.changes.outputs.image == 'true'
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: echo "ref=ghcr.io/jomakori/openkite:pr-${NUMBER}-${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      # The staging build publishes this tag inside its own 30-minute budget.
+      - name: Wait for the staging build to publish the image
+        if: steps.changes.outputs.image == 'true'
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 105); do
+            if docker manifest inspect "$IMAGE_REF" >/dev/null 2>&1; then
+              echo "Found $IMAGE_REF on attempt $attempt."
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::$IMAGE_REF never reached ghcr.io; the staging image build did not publish it."
+          exit 1
+      - name: Scan the image and fail on fixable HIGH and CRITICAL findings
+        if: steps.changes.outputs.image == 'true'
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8  # v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.ref }}
+          version: v0.70.0
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+          timeout: 15m0s
