@@ -48,7 +48,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
-          flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
       - name: Read runtime version from the manifest
         id: runtime
         run: |
@@ -58,7 +58,7 @@ jobs:
       - name: Install the GNOME runtime and SDK
         run: |
           set -euo pipefail
-          flatpak install --noninteractive flathub \
+          flatpak install --user --noninteractive flathub \
             org.gnome.Platform//${{ steps.runtime.outputs.version }} \
             org.gnome.Sdk//${{ steps.runtime.outputs.version }}
       - name: Fetch the release source tarball
@@ -81,7 +81,7 @@ jobs:
       - name: Build the Flatpak repo
         run: |
           set -euo pipefail
-          flatpak-builder --force-clean --install-deps-from=flathub --repo="$RUNNER_TEMP/repo" \
+          flatpak-builder --user --force-clean --install-deps-from=flathub --repo="$RUNNER_TEMP/repo" \
             "$RUNNER_TEMP/build" "$RUNNER_TEMP/manifest.yml"
       - name: Build the bundle
         id: bundle
