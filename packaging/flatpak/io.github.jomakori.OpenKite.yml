@@ -34,9 +34,9 @@ modules:
       # this module opts back in, which is fine off Flathub (see README).
       build-args:
         - --share=network
-      append-path: /usr/lib/sdk/rust-stable/bin
       env:
         CARGO_HOME: /run/build/openkite/cargo
+        RUSTUP_HOME: /run/build/openkite/rustup
     sources:
       # The workflow replaces these two placeholders with the tagged
       # release's source tarball and its measured checksum before building.
@@ -45,7 +45,12 @@ modules:
         sha256: "@OPENKITE_SOURCE_SHA256@"
         strip-components: 1
     build-commands:
-      - cargo build --release --locked -p openkite-desktop
+      # The SDK's rust-stable is older than the workspace's rust-toolchain.toml
+      # allows, so the pinned toolchain is installed rather than the SDK one.
+      - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o rustup-init.sh
+      - sh rustup-init.sh -y --no-modify-path --profile minimal
+        --default-toolchain "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+      - $CARGO_HOME/bin/cargo build --release --locked -p openkite-desktop
       - install -Dm0755 target/release/openkite-desktop /app/bin/openkite-desktop
 
   - name: openkite-metadata
