@@ -185,6 +185,8 @@ jobs:
     if: needs.publish.outputs.published == 'true' && needs.tag.outputs.doc_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      pin_revision: ${{ steps.pin.outputs.revision }}
     steps:
       - name: Install Doppler CLI
         uses: dopplerhq/cli-action@v4.0.1
@@ -218,6 +220,7 @@ jobs:
           yq --version
 
       - name: Pin the production and staging tags
+        id: pin
         env:
           TAG: v${{ needs.tag.outputs.version }}
         run: |-
@@ -229,6 +232,7 @@ jobs:
           cd gitops
           if git diff --quiet; then
             echo "Pin already at ${TAG}; nothing to move."
+            echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git -c user.name="openkite-release[bot]" \
@@ -250,4 +254,70 @@ jobs:
               exit 1
             fi
           done
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "Prod and staging pinned to ${TAG}." >> "$GITHUB_STEP_SUMMARY"
+
+  verify-argo-sync:
+    name: Verify Argo Sync
+    needs: [tag, publish, deploy]
+    if: needs.publish.outputs.published == 'true' && needs.tag.outputs.doc_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install Doppler CLI
+        uses: dopplerhq/cli-action@v4.0.1
+
+      - name: Fetch the tailnet credentials from Doppler
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |-
+          set -euo pipefail
+          for name in TAILSCALE_AUTH_KEY TAILSCALE_PROXY_HOST; do
+            value=$(doppler secrets get "$name" --plain --project devops --config ci)
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+
+      - name: Join the tailnet
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ env.TAILSCALE_AUTH_KEY }}
+
+      - name: Write the client kubeconfig
+        run: tailscale configure kubeconfig ${{ env.TAILSCALE_PROXY_HOST }}
+
+      - name: Assert cluster access
+        run: kubectl auth can-i list namespaces
+
+      - name: Wait for Argo CD to sync the pinned revision
+        id: verify
+        env:
+          TAG: v${{ needs.tag.outputs.version }}
+          WANT_REVISION: ${{ needs.deploy.outputs.pin_revision }}
+        run: |-
+          set -euo pipefail
+          max_attempts=60
+          attempt=1
+          while true; do
+            sync_status="$(kubectl -n argocd get application.argoproj.io/openkite \
+              -o jsonpath='{.status.sync.status}' 2>/dev/null || true)"
+            health_status="$(kubectl -n argocd get application.argoproj.io/openkite \
+              -o jsonpath='{.status.health.status}' 2>/dev/null || true)"
+            revision="$(kubectl -n argocd get application.argoproj.io/openkite \
+              -o jsonpath='{.status.sync.revision}' 2>/dev/null || true)"
+            if [ "$sync_status" = "Synced" ] && [ "$health_status" = "Healthy" ] \
+              && [ "$revision" = "$WANT_REVISION" ]; then
+              echo "revision=$revision" >> "$GITHUB_OUTPUT"
+              echo "${TAG} is live: sync=$sync_status health=$health_status revision=$revision" \
+                >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Argo CD never synced ${TAG} after $((max_attempts * 15 / 60)) minutes;" \
+                "last observed sync.status=$sync_status health.status=$health_status" \
+                "revision=$revision (wanted $WANT_REVISION)."
+              exit 1
+            fi
+            attempt=$((attempt + 1))
+            sleep 15
+          done
