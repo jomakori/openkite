@@ -270,30 +270,30 @@ fn every_catalogue_kind_gets_a_row_with_the_open_contract() {
     // nested controls must be separate elements so a click on them cannot bubble into it.
     for kind in CATALOGUE.iter() {
         let rows = vec![pod("only-row", "default", "Running", "1d", "0")];
-        let html = render(rows, TableState::default(), kind.key);
+        let html = render(rows, TableState::default(), kind.key.as_ref());
         assert!(
             html.contains("data-open=\"inspector\""),
             "{}: row body is not wired to the inspector",
-            kind.key
+            kind.key.as_ref()
         );
         assert!(
             html.contains("data-part=\"checkbox\""),
             "{}: no checkbox control",
-            kind.key
+            kind.key.as_ref()
         );
         assert!(
             html.contains("data-part=\"action\""),
             "{}: no row action",
-            kind.key
+            kind.key.as_ref()
         );
-        assert_eq!(html.matches("data-id=").count(), 1, "{}", kind.key);
+        assert_eq!(html.matches("data-id=").count(), 1, "{}", kind.key.as_ref());
         // The header must come from the kind's own column set, not a fixed list.
-        let cols = columns(kind.key);
-        assert!(!cols.is_empty(), "{}: empty column set", kind.key);
+        let cols = columns(kind.key.as_ref());
+        assert!(!cols.is_empty(), "{}: empty column set", kind.key.as_ref());
         assert!(
             html.contains(cols[0].label),
             "{}: header missing {}",
-            kind.key,
+            kind.key.as_ref(),
             cols[0].label
         );
     }

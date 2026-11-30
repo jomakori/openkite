@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 
-use crate::nav::{build_nav, entry_for_path, NavEntry, NavGroup, CATALOGUE, VIEWS};
+use crate::nav::{build_nav, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS};
 
 /// Token stylesheet for surfaces 1, 2 and 18.
 const CONSOLE_CSS: Asset = asset!("/assets/console.css");
@@ -104,6 +104,9 @@ pub struct AppShellProps {
     pub active_path: String,
     pub cluster: String,
     pub connection: Connection,
+    /// Resource kinds the sidebar shows; the curated catalogue when the host passes none.
+    #[props(default)]
+    pub kinds: Option<Vec<CatalogueKind>>,
     /// Opens the settings pane; the shell owns whether it is showing.
     #[props(default)]
     pub on_settings: Option<EventHandler<()>>,
@@ -122,10 +125,11 @@ pub fn AppShell(props: AppShellProps) -> Element {
         ..
     } = props;
     let open_settings = props.on_settings;
-    let groups: Vec<NavGroup> = build_nav(CATALOGUE, VIEWS);
-    let trail: Vec<&'static str> = match entry_for_path(&groups, &active_path) {
-        Some((group, entry)) => vec![group.title, entry.label],
-        None => vec!["Overview"],
+    let kinds = props.kinds.unwrap_or_else(|| CATALOGUE.to_vec());
+    let groups: Vec<NavGroup> = build_nav(&kinds, VIEWS);
+    let trail: Vec<String> = match entry_for_path(&groups, &active_path) {
+        Some((group, entry)) => vec![group.title.to_owned(), entry.label.clone()],
+        None => vec!["Overview".to_owned()],
     };
 
     rsx! {
@@ -153,7 +157,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                                     NavRow {
                                         key: "{entry.path}",
                                         entry: entry.clone(),
-                                        count: entry.badge_kind.map(|kind| counts.get(kind)).unwrap_or(0),
+                                        count: entry.badge_kind.as_deref().map(|kind| counts.get(kind)).unwrap_or(0),
                                         active: entry.path == active_path,
                                     }
                                 }
