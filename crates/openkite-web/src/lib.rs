@@ -13,7 +13,7 @@ use axum::{
 use dioxus::prelude::*;
 use openkite_ui::overview::{BoardAction, OverviewData, OverviewLayout};
 use openkite_ui::table::{Row, TableState};
-use openkite_ui::{AppShell, Connection, Counts, Overview, ResourceTable};
+use openkite_ui::{AppShell, CatalogueKind, Connection, Counts, Overview, ResourceTable};
 
 #[cfg(feature = "fixtures")]
 pub mod fixtures;
@@ -92,19 +92,21 @@ async fn chart_styles() -> impl IntoResponse {
 
 async fn overview(State(state): State<AppState>) -> impl IntoResponse {
     let data = state.live.overview().await;
+    let kinds = state.live.catalogue_kinds().await;
     let connection = state.live.connection();
     let cluster = state.live.cluster();
-    Html(render_overview(data, connection, cluster))
+    Html(render_overview(data, kinds, connection, cluster))
 }
 
 async fn table(State(state): State<AppState>) -> impl IntoResponse {
     // The pods page renders the trend column by default, so this fetch asks for readings;
     // hiding the column stops the drawing, and the feed pauses with it.
     let rows = state.live.table(true).await;
+    let kinds = state.live.catalogue_kinds().await;
     let connection = state.live.connection();
     let cluster = state.live.cluster();
     let permissions = state.live.permissions("", "pods", None).await;
-    Html(render_table(rows, connection, cluster, permissions))
+    Html(render_table(rows, kinds, connection, cluster, permissions))
 }
 
 /// Events page query: `?uid=<object uid>` scopes the list to one involved object, the same
@@ -120,9 +122,10 @@ async fn events(
 ) -> impl IntoResponse {
     let uid = query.uid.filter(|uid| !uid.is_empty());
     let rows = state.live.events(uid.as_deref()).await;
+    let kinds = state.live.catalogue_kinds().await;
     let connection = state.live.connection();
     let cluster = state.live.cluster();
-    Html(render_events(rows, connection, cluster, uid))
+    Html(render_events(rows, kinds, connection, cluster, uid))
 }
 
 async fn not_found() -> impl IntoResponse {
@@ -167,6 +170,7 @@ fn counts_from_data(data: &OverviewData) -> Counts {
 #[derive(Props, Clone, PartialEq)]
 struct OverviewPageProps {
     data: OverviewData,
+    kinds: Vec<CatalogueKind>,
     cluster: String,
     connection: Connection,
 }
@@ -179,6 +183,7 @@ fn OverviewPage(props: OverviewPageProps) -> Element {
         AppShell {
             counts,
             active_path: "/overview".to_string(),
+            kinds: Some(props.kinds.clone()),
             cluster: props.cluster.clone(),
             connection: props.connection,
             children: rsx! {
@@ -196,6 +201,7 @@ fn OverviewPage(props: OverviewPageProps) -> Element {
 #[derive(Props, Clone, PartialEq)]
 struct TablePageProps {
     rows: Vec<Row>,
+    kinds: Vec<CatalogueKind>,
     cluster: String,
     connection: Connection,
     permissions: openkite_ui::access::Permissions,
@@ -212,6 +218,7 @@ fn TablePage(props: TablePageProps) -> Element {
         AppShell {
             counts,
             active_path: "/workloads/pods".to_string(),
+            kinds: Some(props.kinds.clone()),
             cluster: props.cluster.clone(),
             connection: props.connection,
             children: rsx! {
@@ -241,6 +248,7 @@ fn TablePage(props: TablePageProps) -> Element {
 #[derive(Props, Clone, PartialEq)]
 struct EventsPageProps {
     rows: Vec<openkite_ui::inspector::Event>,
+    kinds: Vec<CatalogueKind>,
     cluster: String,
     connection: Connection,
     object_uid: Option<String>,
@@ -257,6 +265,7 @@ fn EventsPage(props: EventsPageProps) -> Element {
         AppShell {
             counts,
             active_path: "/events".to_string(),
+            kinds: Some(props.kinds.clone()),
             cluster: props.cluster.clone(),
             connection: props.connection,
             children: rsx! {
@@ -304,11 +313,17 @@ fn html_document(title: &str, body_inner: String) -> String {
     )
 }
 
-fn render_overview(data: OverviewData, connection: Connection, cluster: String) -> String {
+fn render_overview(
+    data: OverviewData,
+    kinds: Vec<CatalogueKind>,
+    connection: Connection,
+    cluster: String,
+) -> String {
     let mut dom = VirtualDom::new_with_props(
         OverviewPage,
         OverviewPageProps {
             data,
+            kinds,
             cluster,
             connection,
         },
@@ -319,6 +334,7 @@ fn render_overview(data: OverviewData, connection: Connection, cluster: String) 
 
 fn render_table(
     rows: Vec<Row>,
+    kinds: Vec<CatalogueKind>,
     connection: Connection,
     cluster: String,
     permissions: openkite_ui::access::Permissions,
@@ -327,6 +343,7 @@ fn render_table(
         TablePage,
         TablePageProps {
             rows,
+            kinds,
             cluster,
             connection,
             permissions,
@@ -338,6 +355,7 @@ fn render_table(
 
 fn render_events(
     rows: Vec<openkite_ui::inspector::Event>,
+    kinds: Vec<CatalogueKind>,
     connection: Connection,
     cluster: String,
     object_uid: Option<String>,
@@ -346,6 +364,7 @@ fn render_events(
         EventsPage,
         EventsPageProps {
             rows,
+            kinds,
             cluster,
             connection,
             object_uid,

@@ -587,7 +587,7 @@ mod tests {
 
     #[test]
     fn every_catalogue_kind_has_columns_starting_with_name() {
-        for kind in crate::nav::CATALOGUE.iter().map(|kind| kind.key) {
+        for kind in crate::nav::CATALOGUE.iter().map(|kind| kind.key.as_ref()) {
             let cols = columns(kind);
             assert!(!cols.is_empty(), "{kind} has no columns");
             assert!(

@@ -79,14 +79,17 @@ fn sample_detail() -> Detail {
 fn tab_strip_matches_the_rule_for_every_kind() {
     let state = open_on("pods", Tab::Overview);
     for kind in CATALOGUE.iter() {
-        let html = render(kind.key, state.clone(), InspectorData::default());
+        let html = render(kind.key.as_ref(), state.clone(), InspectorData::default());
         let ids: Vec<&str> = html
             .split("data-tab=\"")
             .skip(1)
             .filter_map(|rest| rest.split('"').next())
             .collect();
-        let expected: Vec<&str> = tabs_for(kind.key).into_iter().map(Tab::id).collect();
-        assert_eq!(ids, expected, "tab strip drifted for {}", kind.key);
+        let expected: Vec<&str> = tabs_for(kind.key.as_ref())
+            .into_iter()
+            .map(Tab::id)
+            .collect();
+        assert_eq!(ids, expected, "tab strip drifted for {}", kind.key.as_ref());
     }
 }
 
@@ -133,11 +136,11 @@ fn yaml_is_pending_until_the_manifest_is_fetched() {
 #[test]
 fn list_columns_never_carry_a_manifest() {
     for kind in CATALOGUE.iter() {
-        let keys: Vec<&str> = columns(kind.key).iter().map(|c| c.id).collect();
+        let keys: Vec<&str> = columns(kind.key.as_ref()).iter().map(|c| c.id).collect();
         assert!(
             !keys.iter().any(|k| *k == "yaml" || *k == "manifest"),
             "{} carries manifest data in the list: {keys:?}",
-            kind.key
+            kind.key.as_ref()
         );
     }
 }

@@ -12,6 +12,7 @@ fn render(active: &str, counts: Counts) -> String {
             active_path: active.to_string(),
             cluster: "prod-east".to_string(),
             connection: Connection::Live,
+            kinds: None,
             on_settings: None,
             children: rsx! { div { class: "page-body-stub", "page" } },
         },
@@ -58,10 +59,10 @@ fn shell_renders_one_nav_row_per_catalogue_kind() {
             html.contains(&format!(
                 "class=\"nav-item\" href=\"/{}/{}\"",
                 kind.group.to_lowercase().replace(' ', "-"),
-                kind.key
+                kind.key.as_ref()
             )),
             "missing nav row for {}",
-            kind.key
+            kind.key.as_ref()
         );
     }
 }
@@ -88,7 +89,11 @@ fn counts_frame_alone_keeps_nav_complete() {
     )
     .is_empty());
     for kind in CATALOGUE {
-        assert!(html.contains(kind.label), "missing label {}", kind.label);
+        assert!(
+            html.contains(kind.label.as_ref()),
+            "missing label {}",
+            kind.label.as_ref()
+        );
     }
 }
 

@@ -12,6 +12,7 @@ use k8s_openapi::api::core::v1::{Event, Namespace, Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::api::{Api, ListParams};
 use kube::core::{ApiResource, DynamicObject, GroupVersionKind};
+use openkite_engine::catalogue::CatalogueEntry;
 use openkite_engine::Engine;
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
 use openkite_ui::overview::{
@@ -19,6 +20,7 @@ use openkite_ui::overview::{
 };
 use openkite_ui::shell::{Connection, Counts};
 use openkite_ui::table::Row;
+use openkite_ui::{CatalogueKind, CATALOGUE};
 
 /// Budget for any single cluster list call; a slower query yields an empty result, not a hang.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,6 +75,21 @@ impl Live {
         match self {
             Live::Connected(engine) => engine.context().to_owned(),
             Live::Unavailable => "unavailable".to_owned(),
+        }
+    }
+
+    /// The resource kinds the sidebar shows: one row per served GVK, or the curated
+    /// catalogue when there is no cluster to discover and when discovery fails.
+    pub async fn catalogue_kinds(&self) -> Vec<CatalogueKind> {
+        let Live::Connected(engine) = self else {
+            return CATALOGUE.to_vec();
+        };
+        match engine.catalogue().await {
+            Ok(snapshot) => nav_kinds(&snapshot.catalogue.entries),
+            Err(error) => {
+                tracing::warn!(%error, "catalogue discovery failed; the nav keeps the curated list");
+                CATALOGUE.to_vec()
+            }
         }
     }
 
@@ -934,6 +951,19 @@ fn namespace_counts(namespaces: &[Namespace], pods: &[Pod]) -> Vec<(String, usiz
         .collect()
 }
 
+/// Sidebar rows for a discovered catalogue: a kind served at several versions is one row.
+fn nav_kinds(entries: &[CatalogueEntry]) -> Vec<CatalogueKind> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kinds = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let kind = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural);
+        if seen.insert(kind.key.clone()) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +988,52 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn catalogue_entry(group: &str, version: &str, kind: &str, plural: &str) -> CatalogueEntry {
+        CatalogueEntry {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            kind: kind.to_owned(),
+            plural: plural.to_owned(),
+            singular: kind.to_lowercase(),
+            namespaced: true,
+            verbs: vec!["list".to_owned()],
+            short_names: Vec::new(),
+            categories: Vec::new(),
+            additional_printer_columns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn discovered_kinds_dedupe_versions_and_keep_curated_rows() {
+        let entries = vec![
+            catalogue_entry("apps", "v1", "Deployment", "deployments"),
+            catalogue_entry(
+                "autoscaling",
+                "v1",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry("example.com", "v1", "Widget", "widgets"),
+        ];
+
+        let kinds = nav_kinds(&entries);
+        let keys: Vec<&str> = kinds.iter().map(|kind| kind.key.as_ref()).collect();
+        assert_eq!(
+            keys,
+            ["deployments", "hpas", "widgets"],
+            "one row per kind, in served order"
+        );
+        assert_eq!(kinds[1].label, "HPA");
+        assert_eq!(kinds[2].group, "Other");
+        assert_eq!(kinds[2].icon, "cube");
     }
 
     #[test]
