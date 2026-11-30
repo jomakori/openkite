@@ -101,6 +101,8 @@ jobs:
       (needs.build.result == 'success' || needs.tag.outputs.doc_only == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      GH_REPO: ${{ github.repository }}
     outputs:
       published: ${{ steps.release.outputs.published }}
     steps:
