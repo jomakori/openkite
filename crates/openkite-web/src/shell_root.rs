@@ -1,32 +1,87 @@
 //! `ShellRoot`: re-renders the shell chrome (sidebar, nav, topbar, cluster and
-//! connection chrome) around a page body that stays plain server-rendered
-//! HTML. A hydration client only ever sees the wire [`crate::wire::ShellProps`]
-//! mirror, never the native `openkite-ui` page prop types, so this component
-//! takes the wire type and converts it back at the boundary.
+//! connection chrome) around the dashboard body. When the embedded
+//! `#openkite-overview` payload parses, the body is the live `Overview` board,
+//! driven by `openkite_ui::board::apply`; otherwise it falls back to the
+//! server-rendered `body_html` the hydration client read out of `#page-body`,
+//! so a missing or unparseable payload never panics or blanks the page.
 
 use dioxus::prelude::*;
-use openkite_ui::AppShell;
+use openkite_ui::nav::{entry_path, OTHER_GROUP};
+use openkite_ui::{apply, AppShell, BoardAction, Outcome, Overview, OverviewData, OverviewLayout};
 
 use crate::wire::{connection_from_label, to_counts, to_kinds, ShellProps};
+use crate::wire_overview::{OverviewLayoutWire, OverviewPageWire};
 
-/// Inputs for [`ShellRoot`]: the shell chrome props plus the page body,
-/// already rendered to HTML by the server (or, on the client, left over from
-/// the SSR response the hydration script read out of the DOM).
+// Only the wasm32 persistence functions below touch `localStorage`; the native
+// fallbacks are no-ops, so this constant is wasm32-only to avoid a dead_code
+// warning on the native (server) build.
+#[cfg(target_arch = "wasm32")]
+const OVERVIEW_LAYOUT_KEY: &str = "openkite.overview.layout";
+
+/// Inputs for [`ShellRoot`]: the shell chrome props, the server-rendered page
+/// body (the fallback), and the raw `#openkite-overview` JSON text if the
+/// hydration client found that script tag.
 #[derive(Props, Clone, PartialEq)]
 pub struct ShellRootProps {
     pub props: ShellProps,
     pub body_html: String,
+    pub overview_json: Option<String>,
 }
 
-/// Wraps `body_html` in a live `AppShell`, so the chrome can re-render on
-/// client-side state changes (nav, settings, cluster switch) without the
-/// page body itself becoming a Dioxus tree.
+/// Wraps the dashboard body in a live `AppShell`. When `overview_json` parses
+/// into an [`OverviewPageWire`], the body is the live `Overview` board, seeded
+/// from that payload and then overridden by any saved `localStorage` layout;
+/// any parse failure, or no payload at all, falls back to `body_html`
+/// rendered as opaque markup, exactly as before this slice.
 #[allow(non_snake_case)]
 pub fn ShellRoot(props: ShellRootProps) -> Element {
-    let ShellRootProps { props, body_html } = props;
+    let ShellRootProps {
+        props,
+        body_html,
+        overview_json,
+    } = props;
     let counts = to_counts(&props.counts);
     let kinds = to_kinds(&props.kinds);
     let connection = connection_from_label(&props.connection);
+
+    let parsed = overview_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<OverviewPageWire>(json).ok());
+    let data: Option<OverviewData> = parsed
+        .as_ref()
+        .map(|wire| OverviewData::from(wire.data.clone()));
+    let seed_layout: OverviewLayoutWire = parsed
+        .map(|wire| wire.layout)
+        .unwrap_or_else(default_layout_wire);
+
+    let mut layout = use_signal(move || {
+        load_persisted_layout().unwrap_or_else(|| OverviewLayout::from(seed_layout))
+    });
+
+    let on_action = use_callback(move |action: BoardAction| {
+        let outcome = apply(&mut layout.write(), action);
+        match outcome {
+            Outcome::None => persist_layout(&layout.read()),
+            Outcome::Navigate(path) => navigate_to(&path),
+            Outcome::OpenKind(key) => navigate_to(&entry_path(OTHER_GROUP, key)),
+            Outcome::ClearNamespaces => {}
+        }
+    });
+
+    let body = match data {
+        Some(data) => rsx! {
+            Overview {
+                layout: layout.read().clone(),
+                data,
+                namespaces: Vec::<String>::new(),
+                on_action,
+            }
+        },
+        None => rsx! {
+            div { dangerous_inner_html: "{body_html}" }
+        },
+    };
+
     rsx! {
         AppShell {
             counts,
@@ -34,12 +89,62 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
             kinds: Some(kinds),
             cluster: props.cluster.clone(),
             connection,
-            children: rsx! {
-                div { dangerous_inner_html: "{body_html}" }
-            },
+            children: body,
         }
     }
 }
+
+fn default_layout_wire() -> OverviewLayoutWire {
+    OverviewLayoutWire::from(&OverviewLayout::default())
+}
+
+/// Every `localStorage` access is guarded: no `window`, a thrown error, or
+/// unparseable JSON all fall back to defaults silently, never panicking.
+#[cfg(target_arch = "wasm32")]
+fn load_persisted_layout() -> Option<OverviewLayout> {
+    let window = web_sys::window()?;
+    let storage = window.local_storage().ok().flatten()?;
+    let raw = storage.get_item(OVERVIEW_LAYOUT_KEY).ok().flatten()?;
+    let wire: OverviewLayoutWire = serde_json::from_str(&raw).ok()?;
+    Some(OverviewLayout::from(wire))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_persisted_layout() -> Option<OverviewLayout> {
+    None
+}
+
+/// Persists `layout` under [`OVERVIEW_LAYOUT_KEY`], forcing `editing` false
+/// first — Customize is not a persisted mode. Every failure path (no
+/// `window`, storage denied, serialization error) is a silent no-op.
+#[cfg(target_arch = "wasm32")]
+fn persist_layout(layout: &OverviewLayout) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    let mut wire = OverviewLayoutWire::from(layout);
+    wire.editing = false;
+    let Ok(json) = serde_json::to_string(&wire) else {
+        return;
+    };
+    let _ = storage.set_item(OVERVIEW_LAYOUT_KEY, &json);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_layout(_layout: &OverviewLayout) {}
+
+#[cfg(target_arch = "wasm32")]
+fn navigate_to(path: &str) {
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().set_href(path);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn navigate_to(_path: &str) {}
 
 #[cfg(test)]
 mod tests {
@@ -59,12 +164,13 @@ mod tests {
     }
 
     #[test]
-    fn shell_root_wraps_the_body_html_untouched() {
+    fn shell_root_wraps_the_body_html_untouched_with_no_overview_payload() {
         let mut dom = VirtualDom::new_with_props(
             ShellRoot,
             ShellRootProps {
                 props: props(),
                 body_html: "<div class=\"page-body-stub\">page</div>".to_owned(),
+                overview_json: None,
             },
         );
         dom.rebuild_in_place();
@@ -72,5 +178,40 @@ mod tests {
         assert!(html.contains("page-body-stub"));
         assert!(html.contains("sidebar"));
         assert!(html.contains("prod-east"));
+    }
+
+    #[test]
+    fn shell_root_falls_back_to_body_html_on_unparseable_overview_json() {
+        let mut dom = VirtualDom::new_with_props(
+            ShellRoot,
+            ShellRootProps {
+                props: props(),
+                body_html: "<div class=\"page-body-stub\">page</div>".to_owned(),
+                overview_json: Some("not json".to_owned()),
+            },
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("page-body-stub"));
+    }
+
+    #[test]
+    fn shell_root_renders_the_live_overview_board_when_the_payload_parses() {
+        let data = openkite_ui::OverviewData::default();
+        let layout = openkite_ui::OverviewLayout::default();
+        let wire = crate::wire_overview::overview_page(&data, &layout);
+        let overview_json = serde_json::to_string(&wire).unwrap();
+        let mut dom = VirtualDom::new_with_props(
+            ShellRoot,
+            ShellRootProps {
+                props: props(),
+                body_html: "<div class=\"page-body-stub\">page</div>".to_owned(),
+                overview_json: Some(overview_json),
+            },
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(!html.contains("page-body-stub"));
+        assert!(html.contains("ovCustomize"));
     }
 }

@@ -38,11 +38,19 @@ pub fn mount() -> Result<(), String> {
 
     let props = read_props(&document)?;
     let body_html = read_page_body(&document)?;
+    let overview_json = read_overview_json(&document);
     if document.get_element_by_id("ok-shell-root").is_none() {
         return Err("missing #ok-shell-root mount container".to_owned());
     }
 
-    let vdom = VirtualDom::new_with_props(ShellRoot, ShellRootProps { props, body_html });
+    let vdom = VirtualDom::new_with_props(
+        ShellRoot,
+        ShellRootProps {
+            props,
+            body_html,
+            overview_json,
+        },
+    );
     let config = dioxus_web::Config::new().rootname("ok-shell-root");
     dioxus_web::launch::launch_virtual_dom(vdom, config);
 
@@ -77,6 +85,14 @@ fn read_page_body(document: &Document) -> Result<String, String> {
         .get_element_by_id("page-body")
         .ok_or("missing #page-body element")?;
     Ok(element.inner_html())
+}
+
+/// Reads the raw JSON text of `#openkite-overview`, if present. Missing tag is not
+/// an error here (most routes never emit it) — `ShellRoot` treats `None` the same
+/// as an unparseable payload and falls back to `body_html`.
+fn read_overview_json(document: &Document) -> Option<String> {
+    let element = document.get_element_by_id("openkite-overview")?;
+    Some(element.text_content().unwrap_or_default())
 }
 
 /// wasm entry point. A failed [`mount`] logs to the browser console (via

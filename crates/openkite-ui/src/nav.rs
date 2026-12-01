@@ -233,7 +233,10 @@ pub fn group_slug(group: &str) -> String {
         .join("-")
 }
 
-fn entry_path(group: &str, key: &str) -> String {
+/// Builds a nav route for `key` under `group`. Public so callers outside the nav
+/// tree (the hydration client's `BoardAction::OpenKind` handler) can route to the
+/// same place the sidebar does without hand-building a URL.
+pub fn entry_path(group: &str, key: &str) -> String {
     format!("/{}/{}", group_slug(group), key)
 }
 

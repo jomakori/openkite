@@ -69,7 +69,7 @@ wasm-bindgen = "=0.2.130"
 # "console" isn't in the ticket's requested feature list (Document/Element/
 # Window) but is required for `web_sys::console::error_1`, the only way to
 # log a failed mount without pulling in js_sys.
-web-sys = { version = "=0.3.107", features = ["Document", "Element", "Window", "console"] }
+web-sys = { version = "=0.3.107", features = ["Document", "Element", "Window", "Storage", "Location", "console"] }
 
 # Integration tests (tests/routes.rs, tests/fixtures.rs) only ever build for the host
 # target, but both pull tokio transitively (http-body-util/tower runtime glue), so they
