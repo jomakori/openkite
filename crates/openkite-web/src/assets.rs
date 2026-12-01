@@ -49,9 +49,11 @@ pub async fn serve(
     use axum::response::IntoResponse;
 
     match find(&path) {
-        Some(bytes) => {
-            ([(axum::http::header::CONTENT_TYPE, content_type(&path))], bytes).into_response()
-        }
+        Some(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, content_type(&path))],
+            bytes,
+        )
+            .into_response(),
         None => axum::http::StatusCode::NOT_FOUND.into_response(),
     }
 }

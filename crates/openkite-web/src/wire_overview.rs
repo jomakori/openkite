@@ -25,7 +25,9 @@ use openkite_ui::CATALOGUE;
 
 /// Serializable mirror of [`WidgetId`]. `Unknown` absorbs any tag this build does not
 /// recognise instead of failing to parse.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum WidgetIdWire {
     Attention,
@@ -157,7 +159,9 @@ impl From<LaneWire> for Lane {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum GroupWire {
-    Full { id: WidgetIdWire },
+    Full {
+        id: WidgetIdWire,
+    },
     Band {
         left: Vec<WidgetIdWire>,
         right: Vec<WidgetIdWire>,
@@ -539,7 +543,10 @@ fn static_count_key(key: &str) -> Option<&'static str> {
 }
 
 fn counts_wire(counts: &BTreeMap<&'static str, usize>) -> BTreeMap<String, usize> {
-    counts.iter().map(|(key, rows)| ((*key).to_owned(), *rows)).collect()
+    counts
+        .iter()
+        .map(|(key, rows)| ((*key).to_owned(), *rows))
+        .collect()
 }
 
 fn counts_from_wire(wire: &BTreeMap<String, usize>) -> BTreeMap<&'static str, usize> {
@@ -623,8 +630,18 @@ pub struct OverviewLayoutWire {
 impl From<&OverviewLayout> for OverviewLayoutWire {
     fn from(layout: &OverviewLayout) -> Self {
         OverviewLayoutWire {
-            order: layout.order.iter().copied().map(WidgetIdWire::from).collect(),
-            hidden: layout.hidden.iter().copied().map(WidgetIdWire::from).collect(),
+            order: layout
+                .order
+                .iter()
+                .copied()
+                .map(WidgetIdWire::from)
+                .collect(),
+            hidden: layout
+                .hidden
+                .iter()
+                .copied()
+                .map(WidgetIdWire::from)
+                .collect(),
             sizes: layout
                 .sizes
                 .iter()
@@ -809,8 +826,15 @@ mod tests {
             serde_json::from_str(&json).expect("wire layout parses back");
         let restored = OverviewLayout::from(parsed);
 
-        assert_eq!(restored.order.len(), layout.order.len(), "widget count must match");
-        assert_eq!(restored.order, layout.order, "widget order (ids) must match");
+        assert_eq!(
+            restored.order.len(),
+            layout.order.len(),
+            "widget count must match"
+        );
+        assert_eq!(
+            restored.order, layout.order,
+            "widget order (ids) must match"
+        );
         assert_eq!(restored.hidden, layout.hidden);
         assert_eq!(restored.sizes, layout.sizes, "per-widget sizes must match");
         assert_eq!(restored.lanes, layout.lanes, "lane assignment must match");
@@ -825,27 +849,41 @@ mod tests {
         let page = overview_page(&data, &layout);
 
         let json = serde_json::to_string(&page).expect("page payload serializes");
-        let parsed: OverviewPageWire = serde_json::from_str(&json).expect("page payload parses back");
+        let parsed: OverviewPageWire =
+            serde_json::from_str(&json).expect("page payload parses back");
 
         assert_eq!(parsed.data, page.data);
         assert_eq!(parsed.layout, page.layout);
-        assert_eq!(OverviewData::from(parsed.data).attention(layout.threshold), data.attention(layout.threshold));
+        assert_eq!(
+            OverviewData::from(parsed.data).attention(layout.threshold),
+            data.attention(layout.threshold)
+        );
     }
 
     #[test]
     fn unknown_widget_tag_is_dropped_not_panicked() {
         let json = r#"{"order":["attention","not-a-real-widget"],"hidden":[],"sizes":{},"lanes":{},"threshold":3,"editing":false}"#;
-        let wire: OverviewLayoutWire = serde_json::from_str(json).expect("unknown tag still parses");
-        assert_eq!(wire.order, vec![WidgetIdWire::Attention, WidgetIdWire::Unknown]);
+        let wire: OverviewLayoutWire =
+            serde_json::from_str(json).expect("unknown tag still parses");
+        assert_eq!(
+            wire.order,
+            vec![WidgetIdWire::Attention, WidgetIdWire::Unknown]
+        );
 
         let layout = OverviewLayout::from(wire);
-        assert_eq!(layout.order, vec![WidgetId::Attention], "unknown widget id is dropped");
+        assert_eq!(
+            layout.order,
+            vec![WidgetId::Attention],
+            "unknown widget id is dropped"
+        );
     }
 
     #[test]
     fn unknown_metric_source_falls_back_to_absent() {
-        let json = r#"{"source":"not-a-real-source","threshold":{"warn":70,"crit":85},"cpu":[],"mem":[]}"#;
-        let wire: MetricsViewWire = serde_json::from_str(json).expect("unknown source still parses");
+        let json =
+            r#"{"source":"not-a-real-source","threshold":{"warn":70,"crit":85},"cpu":[],"mem":[]}"#;
+        let wire: MetricsViewWire =
+            serde_json::from_str(json).expect("unknown source still parses");
         let view = MetricsView::from(wire);
         assert_eq!(view.source, MetricSource::Absent);
     }

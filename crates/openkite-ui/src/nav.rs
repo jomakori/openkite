@@ -46,7 +46,7 @@ pub const GROUP_ORDER: &[&str] = &[
 pub const OTHER_GROUP: &str = "Other";
 
 /// Sprite symbol a discovered kind falls back to when curation names no icon for it.
-pub const GENERIC_ICON: &str = "cube";
+pub const GENERIC_ICON: &str = "apps";
 
 /// The resource catalogue, in curated order.
 pub const CATALOGUE: &[CatalogueKind] = &[
@@ -317,7 +317,7 @@ mod tests {
     use super::*;
 
     fn other_kind() -> CatalogueKind {
-        curated("widgets", "Widgets", "Widgets", "cube")
+        curated("widgets", "Widgets", "Widgets", "apps")
     }
 
     #[test]

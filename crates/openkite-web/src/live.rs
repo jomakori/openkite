@@ -1033,7 +1033,7 @@ mod tests {
         );
         assert_eq!(kinds[1].label, "HPA");
         assert_eq!(kinds[2].group, "Other");
-        assert_eq!(kinds[2].icon, "cube");
+        assert_eq!(kinds[2].icon, openkite_ui::nav::GENERIC_ICON);
     }
 
     #[test]

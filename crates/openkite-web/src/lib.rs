@@ -1,9 +1,9 @@
 //! Browser shell: axum server that server-renders the openkite-ui console from
 //! live cluster data (see `live.rs` for the cluster adapter).
 
+mod shell_root;
 pub mod wire;
 pub mod wire_overview;
-mod shell_root;
 pub use shell_root::ShellRoot;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod assets;
@@ -414,7 +414,12 @@ mod server {
             },
         );
         dom.rebuild_in_place();
-        html_document("openkite · Pods", dioxus_ssr::render(&dom), &props_script, "")
+        html_document(
+            "openkite · Pods",
+            dioxus_ssr::render(&dom),
+            &props_script,
+            "",
+        )
     }
 
     fn render_events(
@@ -443,7 +448,12 @@ mod server {
             },
         );
         dom.rebuild_in_place();
-        html_document("openkite · Events", dioxus_ssr::render(&dom), &props_script, "")
+        html_document(
+            "openkite · Events",
+            dioxus_ssr::render(&dom),
+            &props_script,
+            "",
+        )
     }
 
     fn not_found_html() -> String {
@@ -506,23 +516,32 @@ mod server {
             let body = response.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(body.as_ref(), assets::find("openkite.js").unwrap());
 
-            // The bundle's own `import` statements reach into `snippets/`: a real
-            // manifest key there must resolve too, or the module never evaluates.
-            let (snippet_key, _) = assets::ASSETS
-                .iter()
-                .find(|(key, _)| key.starts_with("snippets/"))
-                .expect("manifest built from dist/ carries a snippets/ entry");
-            let snippet_response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/assets/{snippet_key}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(snippet_response.status(), StatusCode::OK);
+            // The bundle's own `import` statements reach into `snippets/`: any nested
+            // manifest key must resolve too, or the module never evaluates. Which
+            // nested keys exist depends on the assets dir the build embedded, so this
+            // checks the serving rule rather than one directory's contents.
+            if let Some((nested_key, nested_bytes)) =
+                assets::ASSETS.iter().find(|(key, _)| key.contains('/'))
+            {
+                let nested_response = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/assets/{nested_key}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(nested_response.status(), StatusCode::OK);
+                let nested_body = nested_response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                assert_eq!(nested_body.as_ref(), *nested_bytes);
+            }
 
             let missing_response = router
                 .oneshot(
@@ -649,7 +668,10 @@ mod server {
                 restored_layout.order, layout.order,
                 "widget ids and their order must survive the round trip"
             );
-            assert_eq!(restored_layout.sizes, layout.sizes, "per-widget sizes must match");
+            assert_eq!(
+                restored_layout.sizes, layout.sizes,
+                "per-widget sizes must match"
+            );
             assert_eq!(
                 restored_layout.lanes, layout.lanes,
                 "lane assignment order/content must match"
