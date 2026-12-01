@@ -47,3 +47,26 @@ async fn overview_counts_the_seeded_cluster() {
         "fixtures must not read as an empty console"
     );
 }
+
+#[tokio::test]
+async fn grouped_kinds_render_their_rows() {
+    let live = Arc::new(fixtures::connect().await);
+
+    for (uri, heading) in [
+        ("/workloads/deployments", "<h1>Deployments</h1>"),
+        ("/other/applications", "<h1>Application</h1>"),
+        ("/argocd", "<h1>Applications</h1>"),
+    ] {
+        let (status, body) = fetch(live.clone(), uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri} did not answer");
+        assert!(body.contains(heading), "{uri} lost its heading");
+        assert!(
+            !body.contains("You cannot read"),
+            "{uri} reviews the kind against the wrong API group"
+        );
+        assert!(
+            body.contains("<tr tabindex=\"0\""),
+            "{uri} rendered no rows"
+        );
+    }
+}
