@@ -1,545 +1,563 @@
 //! Browser shell: axum server that server-renders the openkite-ui console from
 //! live cluster data (see `live.rs` for the cluster adapter).
 
-use std::sync::Arc;
-
-use axum::{
-    extract::{Query, State},
-    http::{header, StatusCode},
-    response::{Html, IntoResponse},
-    routing::get,
-    Router,
-};
-use dioxus::prelude::*;
-use openkite_ui::overview::{BoardAction, OverviewData, OverviewLayout};
-use openkite_ui::table::{Row, TableState};
-use openkite_ui::{AppShell, CatalogueKind, Connection, Counts, Overview, ResourceTable};
-
-pub mod assets;
-#[cfg(feature = "fixtures")]
-pub mod fixtures;
-mod live;
-pub use live::Live;
+pub mod wire;
 mod shell_root;
 pub use shell_root::ShellRoot;
-pub mod wire;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod assets;
+#[cfg(all(not(target_arch = "wasm32"), feature = "fixtures"))]
+pub mod fixtures;
+#[cfg(not(target_arch = "wasm32"))]
+mod live;
+#[cfg(not(target_arch = "wasm32"))]
+pub use live::Live;
 #[cfg(target_arch = "wasm32")]
 pub mod hydrate;
 
-/// Version baked in at build time; the release workflow passes the git tag.
-const BUILD_VERSION: &str = match option_env!("OPENKITE_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
+// Everything below needs axum/tokio/dioxus-ssr, none of which build for wasm32
+// (mio has no net support on that target). The wasm hydration client only ever
+// reaches `wire`, `shell_root` and `hydrate` above, so the whole server
+// implementation lives in one native-only inner module instead of being gated
+// item-by-item.
+#[cfg(not(target_arch = "wasm32"))]
+pub use server::{router, serve, version};
 
-/// Console stylesheet, served verbatim at `/styles/console.css`.
-const CONSOLE_CSS: &str = include_str!("../../openkite-ui/assets/console.css");
-/// Chart stylesheet, served at `/styles/charts.css`. It lives beside the chart component
-/// rather than in the shared console sheet, and only adds the states the console lacks.
-const CHARTS_CSS: &str = include_str!("../../openkite-ui/src/chart/chart.css");
-/// Icon sprite the shell markup references by fragment id (`#i-name`).
-const ICONS_SVG: &str = include_str!("../../openkite-ui/assets/icons.svg");
-/// Absolute path the `asset!` macro bakes into icon hrefs at compile time inside
-/// `openkite-ui` (no bundler runs for this plain `cargo` build); stripped below so
-/// the inline sprite's fragment ids resolve instead of a dead filesystem link.
-const UI_CRATE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../openkite-ui");
+#[cfg(not(target_arch = "wasm32"))]
+mod server {
+    use std::sync::Arc;
 
-#[derive(Clone)]
-struct AppState {
-    live: Arc<Live>,
-}
-
-/// Routes served by the browser shell.
-pub fn router(live: Arc<Live>) -> Router {
-    let router = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/", get(overview))
-        .route("/table", get(table))
-        .route("/events", get(events))
-        .route("/styles/console.css", get(styles))
-        .route("/styles/charts.css", get(chart_styles));
-    #[cfg(feature = "hydrate")]
-    let router = router
-        .route(assets::JS_PATH, get(serve_hydration_js))
-        .route(assets::WASM_PATH, get(serve_hydration_wasm));
-    router.fallback(not_found).with_state(AppState { live })
-}
-
-/// Serve until the process receives SIGTERM or Ctrl-C.
-pub async fn serve() -> std::io::Result<()> {
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(8080);
-    let address = std::net::SocketAddr::from(([0, 0, 0, 0], port));
-
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    let live = Arc::new(Live::connect().await);
-    tracing::info!(%address, version = version(), "openkite-web listening");
-
-    axum::serve(listener, router(live))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-}
-
-/// Release tag from the environment, falling back to the build-time value.
-pub fn version() -> String {
-    std::env::var("OPENKITE_VERSION").unwrap_or_else(|_| BUILD_VERSION.to_owned())
-}
-
-async fn healthz() -> &'static str {
-    "ok"
-}
-
-async fn styles() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css")], CONSOLE_CSS)
-}
-
-async fn chart_styles() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css")], CHARTS_CSS)
-}
-
-#[cfg(feature = "hydrate")]
-async fn serve_hydration_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/javascript")],
-        assets::js_bytes(),
-    )
-}
-
-#[cfg(feature = "hydrate")]
-async fn serve_hydration_wasm() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/wasm")],
-        assets::wasm_bytes(),
-    )
-}
-
-async fn overview(State(state): State<AppState>) -> impl IntoResponse {
-    let data = state.live.overview().await;
-    let kinds = state.live.catalogue_kinds().await;
-    let connection = state.live.connection();
-    let cluster = state.live.cluster();
-    Html(render_overview(data, kinds, connection, cluster))
-}
-
-async fn table(State(state): State<AppState>) -> impl IntoResponse {
-    // The pods page renders the trend column by default, so this fetch asks for readings;
-    // hiding the column stops the drawing, and the feed pauses with it.
-    let rows = state.live.table(true).await;
-    let kinds = state.live.catalogue_kinds().await;
-    let connection = state.live.connection();
-    let cluster = state.live.cluster();
-    let permissions = state.live.permissions("", "pods", None).await;
-    Html(render_table(rows, kinds, connection, cluster, permissions))
-}
-
-/// Events page query: `?uid=<object uid>` scopes the list to one involved object, the same
-/// scope the per-object Events tab asks the apiserver for.
-#[derive(serde::Deserialize)]
-struct EventsQuery {
-    uid: Option<String>,
-}
-
-async fn events(
-    State(state): State<AppState>,
-    Query(query): Query<EventsQuery>,
-) -> impl IntoResponse {
-    let uid = query.uid.filter(|uid| !uid.is_empty());
-    let rows = state.live.events(uid.as_deref()).await;
-    let kinds = state.live.catalogue_kinds().await;
-    let connection = state.live.connection();
-    let cluster = state.live.cluster();
-    Html(render_events(rows, kinds, connection, cluster, uid))
-}
-
-async fn not_found() -> impl IntoResponse {
-    (StatusCode::NOT_FOUND, Html(not_found_html()))
-}
-
-async fn shutdown_signal() {
-    let interrupt = async {
-        let _ = tokio::signal::ctrl_c().await;
+    use axum::{
+        extract::{Query, State},
+        http::{header, StatusCode},
+        response::{Html, IntoResponse},
+        routing::get,
+        Router,
     };
-    let terminate = async {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            match signal(SignalKind::terminate()) {
-                Ok(mut stream) => {
-                    stream.recv().await;
+    use dioxus::prelude::*;
+    use openkite_ui::overview::{BoardAction, OverviewData, OverviewLayout};
+    use openkite_ui::table::{Row, TableState};
+    use openkite_ui::{AppShell, CatalogueKind, Connection, Counts, Overview, ResourceTable};
+
+    use crate::assets;
+    use crate::wire;
+    use crate::Live;
+
+    /// Version baked in at build time; the release workflow passes the git tag.
+    const BUILD_VERSION: &str = match option_env!("OPENKITE_VERSION") {
+        Some(version) => version,
+        None => env!("CARGO_PKG_VERSION"),
+    };
+
+    /// Console stylesheet, served verbatim at `/styles/console.css`.
+    const CONSOLE_CSS: &str = include_str!("../../openkite-ui/assets/console.css");
+    /// Chart stylesheet, served at `/styles/charts.css`. It lives beside the chart component
+    /// rather than in the shared console sheet, and only adds the states the console lacks.
+    const CHARTS_CSS: &str = include_str!("../../openkite-ui/src/chart/chart.css");
+    /// Icon sprite the shell markup references by fragment id (`#i-name`).
+    const ICONS_SVG: &str = include_str!("../../openkite-ui/assets/icons.svg");
+    /// Absolute path the `asset!` macro bakes into icon hrefs at compile time inside
+    /// `openkite-ui` (no bundler runs for this plain `cargo` build); stripped below so
+    /// the inline sprite's fragment ids resolve instead of a dead filesystem link.
+    const UI_CRATE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../openkite-ui");
+
+    #[derive(Clone)]
+    struct AppState {
+        live: Arc<Live>,
+    }
+
+    /// Routes served by the browser shell.
+    pub fn router(live: Arc<Live>) -> Router {
+        let router = Router::new()
+            .route("/healthz", get(healthz))
+            .route("/", get(overview))
+            .route("/table", get(table))
+            .route("/events", get(events))
+            .route("/styles/console.css", get(styles))
+            .route("/styles/charts.css", get(chart_styles));
+        #[cfg(feature = "hydrate")]
+        let router = router
+            .route(assets::JS_PATH, get(serve_hydration_js))
+            .route(assets::WASM_PATH, get(serve_hydration_wasm));
+        router.fallback(not_found).with_state(AppState { live })
+    }
+
+    /// Serve until the process receives SIGTERM or Ctrl-C.
+    pub async fn serve() -> std::io::Result<()> {
+        let port: u16 = std::env::var("PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(8080);
+        let address = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        let live = Arc::new(Live::connect().await);
+        tracing::info!(%address, version = version(), "openkite-web listening");
+
+        axum::serve(listener, router(live))
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    }
+
+    /// Release tag from the environment, falling back to the build-time value.
+    pub fn version() -> String {
+        std::env::var("OPENKITE_VERSION").unwrap_or_else(|_| BUILD_VERSION.to_owned())
+    }
+
+    async fn healthz() -> &'static str {
+        "ok"
+    }
+
+    async fn styles() -> impl IntoResponse {
+        ([(header::CONTENT_TYPE, "text/css")], CONSOLE_CSS)
+    }
+
+    async fn chart_styles() -> impl IntoResponse {
+        ([(header::CONTENT_TYPE, "text/css")], CHARTS_CSS)
+    }
+
+    #[cfg(feature = "hydrate")]
+    async fn serve_hydration_js() -> impl IntoResponse {
+        (
+            [(header::CONTENT_TYPE, "application/javascript")],
+            assets::js_bytes(),
+        )
+    }
+
+    #[cfg(feature = "hydrate")]
+    async fn serve_hydration_wasm() -> impl IntoResponse {
+        (
+            [(header::CONTENT_TYPE, "application/wasm")],
+            assets::wasm_bytes(),
+        )
+    }
+
+    async fn overview(State(state): State<AppState>) -> impl IntoResponse {
+        let data = state.live.overview().await;
+        let kinds = state.live.catalogue_kinds().await;
+        let connection = state.live.connection();
+        let cluster = state.live.cluster();
+        Html(render_overview(data, kinds, connection, cluster))
+    }
+
+    async fn table(State(state): State<AppState>) -> impl IntoResponse {
+        // The pods page renders the trend column by default, so this fetch asks for readings;
+        // hiding the column stops the drawing, and the feed pauses with it.
+        let rows = state.live.table(true).await;
+        let kinds = state.live.catalogue_kinds().await;
+        let connection = state.live.connection();
+        let cluster = state.live.cluster();
+        let permissions = state.live.permissions("", "pods", None).await;
+        Html(render_table(rows, kinds, connection, cluster, permissions))
+    }
+
+    /// Events page query: `?uid=<object uid>` scopes the list to one involved object, the same
+    /// scope the per-object Events tab asks the apiserver for.
+    #[derive(serde::Deserialize)]
+    struct EventsQuery {
+        uid: Option<String>,
+    }
+
+    async fn events(
+        State(state): State<AppState>,
+        Query(query): Query<EventsQuery>,
+    ) -> impl IntoResponse {
+        let uid = query.uid.filter(|uid| !uid.is_empty());
+        let rows = state.live.events(uid.as_deref()).await;
+        let kinds = state.live.catalogue_kinds().await;
+        let connection = state.live.connection();
+        let cluster = state.live.cluster();
+        Html(render_events(rows, kinds, connection, cluster, uid))
+    }
+
+    async fn not_found() -> impl IntoResponse {
+        (StatusCode::NOT_FOUND, Html(not_found_html()))
+    }
+
+    async fn shutdown_signal() {
+        let interrupt = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let terminate = async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                match signal(SignalKind::terminate()) {
+                    Ok(mut stream) => {
+                        stream.recv().await;
+                    }
+                    Err(error) => tracing::error!(%error, "cannot watch SIGTERM"),
                 }
-                Err(error) => tracing::error!(%error, "cannot watch SIGTERM"),
+            }
+            #[cfg(not(unix))]
+            std::future::pending::<()>().await;
+        };
+
+        tokio::select! {
+            () = interrupt => {}
+            () = terminate => {}
+        }
+        tracing::info!("shutdown signal received");
+    }
+
+    /// Builds `Counts` from the counts map `Live::overview` already filled.
+    fn counts_from_data(data: &OverviewData) -> Counts {
+        let mut counts = Counts::new();
+        for (kind, rows) in &data.counts {
+            counts = counts.with(kind, *rows);
+        }
+        counts
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct OverviewPageProps {
+        data: OverviewData,
+        kinds: Vec<CatalogueKind>,
+        cluster: String,
+        connection: Connection,
+    }
+
+    #[allow(non_snake_case)]
+    fn OverviewPage(props: OverviewPageProps) -> Element {
+        let on_action = use_callback(|_: BoardAction| {});
+        let counts = counts_from_data(&props.data);
+        rsx! {
+            AppShell {
+                counts,
+                active_path: "/overview".to_string(),
+                kinds: Some(props.kinds.clone()),
+                cluster: props.cluster.clone(),
+                connection: props.connection,
+                children: rsx! {
+                    Overview {
+                        layout: OverviewLayout::default(),
+                        data: props.data.clone(),
+                        namespaces: Vec::new(),
+                        on_action,
+                    }
+                },
             }
         }
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
-    };
-
-    tokio::select! {
-        () = interrupt => {}
-        () = terminate => {}
     }
-    tracing::info!("shutdown signal received");
-}
 
-/// Builds `Counts` from the counts map `Live::overview` already filled.
-fn counts_from_data(data: &OverviewData) -> Counts {
-    let mut counts = Counts::new();
-    for (kind, rows) in &data.counts {
-        counts = counts.with(kind, *rows);
+    #[derive(Props, Clone, PartialEq)]
+    struct TablePageProps {
+        rows: Vec<Row>,
+        kinds: Vec<CatalogueKind>,
+        cluster: String,
+        connection: Connection,
+        permissions: openkite_ui::access::Permissions,
     }
-    counts
-}
 
-#[derive(Props, Clone, PartialEq)]
-struct OverviewPageProps {
-    data: OverviewData,
-    kinds: Vec<CatalogueKind>,
-    cluster: String,
-    connection: Connection,
-}
-
-#[allow(non_snake_case)]
-fn OverviewPage(props: OverviewPageProps) -> Element {
-    let on_action = use_callback(|_: BoardAction| {});
-    let counts = counts_from_data(&props.data);
-    rsx! {
-        AppShell {
-            counts,
-            active_path: "/overview".to_string(),
-            kinds: Some(props.kinds.clone()),
-            cluster: props.cluster.clone(),
-            connection: props.connection,
-            children: rsx! {
-                Overview {
-                    layout: OverviewLayout::default(),
-                    data: props.data.clone(),
-                    namespaces: Vec::new(),
-                    on_action,
-                }
-            },
+    #[allow(non_snake_case)]
+    fn TablePage(props: TablePageProps) -> Element {
+        let on_open = use_callback(|_: String| {});
+        let on_state = use_callback(|_: TableState| {});
+        let on_scroll = use_callback(|_: f64| {});
+        let counts = Counts::new().with("pods", props.rows.len());
+        let state = TableState::default();
+        rsx! {
+            AppShell {
+                counts,
+                active_path: "/workloads/pods".to_string(),
+                kinds: Some(props.kinds.clone()),
+                cluster: props.cluster.clone(),
+                connection: props.connection,
+                children: rsx! {
+                    div { class: "page-head",
+                        div {
+                            h1 { "Pods" }
+                            p { "All pods in {props.cluster}" }
+                        }
+                    }
+                    ResourceTable {
+                        kind: "pods".to_string(),
+                        label: "Pods".to_string(),
+                        rows: props.rows.clone(),
+                        state: state.clone(),
+                        namespaces: Vec::new(),
+                        on_open,
+                        on_state,
+                        scroll_top: 0.0,
+                        on_scroll,
+                        permissions: props.permissions.clone(),
+                    }
+                },
+            }
         }
     }
-}
 
-#[derive(Props, Clone, PartialEq)]
-struct TablePageProps {
-    rows: Vec<Row>,
-    kinds: Vec<CatalogueKind>,
-    cluster: String,
-    connection: Connection,
-    permissions: openkite_ui::access::Permissions,
-}
-
-#[allow(non_snake_case)]
-fn TablePage(props: TablePageProps) -> Element {
-    let on_open = use_callback(|_: String| {});
-    let on_state = use_callback(|_: TableState| {});
-    let on_scroll = use_callback(|_: f64| {});
-    let counts = Counts::new().with("pods", props.rows.len());
-    let state = TableState::default();
-    rsx! {
-        AppShell {
-            counts,
-            active_path: "/workloads/pods".to_string(),
-            kinds: Some(props.kinds.clone()),
-            cluster: props.cluster.clone(),
-            connection: props.connection,
-            children: rsx! {
-                div { class: "page-head",
-                    div {
-                        h1 { "Pods" }
-                        p { "All pods in {props.cluster}" }
-                    }
-                }
-                ResourceTable {
-                    kind: "pods".to_string(),
-                    label: "Pods".to_string(),
-                    rows: props.rows.clone(),
-                    state: state.clone(),
-                    namespaces: Vec::new(),
-                    on_open,
-                    on_state,
-                    scroll_top: 0.0,
-                    on_scroll,
-                    permissions: props.permissions.clone(),
-                }
-            },
-        }
+    #[derive(Props, Clone, PartialEq)]
+    struct EventsPageProps {
+        rows: Vec<openkite_ui::inspector::Event>,
+        kinds: Vec<CatalogueKind>,
+        cluster: String,
+        connection: Connection,
+        object_uid: Option<String>,
     }
-}
 
-#[derive(Props, Clone, PartialEq)]
-struct EventsPageProps {
-    rows: Vec<openkite_ui::inspector::Event>,
-    kinds: Vec<CatalogueKind>,
-    cluster: String,
-    connection: Connection,
-    object_uid: Option<String>,
-}
-
-#[allow(non_snake_case)]
-fn EventsPage(props: EventsPageProps) -> Element {
-    let subtitle = match &props.object_uid {
-        Some(uid) => format!("Events involving object {uid} in {}", props.cluster),
-        None => format!("All events in {}", props.cluster),
-    };
-    let counts = Counts::new().with("events", props.rows.len());
-    rsx! {
-        AppShell {
-            counts,
-            active_path: "/events".to_string(),
-            kinds: Some(props.kinds.clone()),
-            cluster: props.cluster.clone(),
-            connection: props.connection,
-            children: rsx! {
-                div { class: "page-head",
-                    div {
-                        h1 { "Events" }
-                        p { "{subtitle}" }
+    #[allow(non_snake_case)]
+    fn EventsPage(props: EventsPageProps) -> Element {
+        let subtitle = match &props.object_uid {
+            Some(uid) => format!("Events involving object {uid} in {}", props.cluster),
+            None => format!("All events in {}", props.cluster),
+        };
+        let counts = Counts::new().with("events", props.rows.len());
+        rsx! {
+            AppShell {
+                counts,
+                active_path: "/events".to_string(),
+                kinds: Some(props.kinds.clone()),
+                cluster: props.cluster.clone(),
+                connection: props.connection,
+                children: rsx! {
+                    div { class: "page-head",
+                        div {
+                            h1 { "Events" }
+                            p { "{subtitle}" }
+                        }
                     }
-                }
-                if props.rows.is_empty() {
-                    p { class: "empty-hint", "No events in the last 15 minutes." }
-                }
-                ul { class: "ev-list",
-                    for event in props.rows.iter() {
-                        li { class: if event.kind == "Warning" { "ev warn" } else { "ev" },
-                            span { class: "dot" }
-                            span { class: "ev-reason mono", "{event.reason}" }
-                            if event.count > 1 {
-                                span { class: "ev-count muted mono", "x{event.count}" }
-                            }
-                            span { class: "ev-msg", "{event.message}" }
-                            span { class: "muted mono",
-                                if event.span.is_empty() {
-                                    "{event.age}"
-                                } else {
-                                    "{event.span} / {event.age}"
+                    if props.rows.is_empty() {
+                        p { class: "empty-hint", "No events in the last 15 minutes." }
+                    }
+                    ul { class: "ev-list",
+                        for event in props.rows.iter() {
+                            li { class: if event.kind == "Warning" { "ev warn" } else { "ev" },
+                                span { class: "dot" }
+                                span { class: "ev-reason mono", "{event.reason}" }
+                                if event.count > 1 {
+                                    span { class: "ev-count muted mono", "x{event.count}" }
+                                }
+                                span { class: "ev-msg", "{event.message}" }
+                                span { class: "muted mono",
+                                    if event.span.is_empty() {
+                                        "{event.age}"
+                                    } else {
+                                        "{event.span} / {event.age}"
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            },
+                },
+            }
         }
     }
-}
 
-/// Renders a page component to a full HTML document, patching the icon sprite's
-/// hrefs the same way `openkite-ui`'s `dump_*` examples do.
-fn html_document(title: &str, body_inner: String, props_script: &str) -> String {
-    let mut body = body_inner;
-    body = body.replace(&format!("{UI_CRATE_DIR}/assets/icons.svg#"), "#");
-    body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
-    let script_tag = assets::script_tag();
-    format!(
-        "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_script}\n{script_tag}\n</body>\n</html>\n"
-    )
-}
-
-fn render_overview(
-    data: OverviewData,
-    kinds: Vec<CatalogueKind>,
-    connection: Connection,
-    cluster: String,
-) -> String {
-    let counts = counts_from_data(&data);
-    let props_script = wire::props_script(&wire::shell_props(
-        &counts,
-        &kinds,
-        "/overview",
-        cluster.clone(),
-        connection,
-    ));
-    let mut dom = VirtualDom::new_with_props(
-        OverviewPage,
-        OverviewPageProps {
-            data,
-            kinds,
-            cluster,
-            connection,
-        },
-    );
-    dom.rebuild_in_place();
-    html_document(
-        "openkite · Overview",
-        dioxus_ssr::render(&dom),
-        &props_script,
-    )
-}
-
-fn render_table(
-    rows: Vec<Row>,
-    kinds: Vec<CatalogueKind>,
-    connection: Connection,
-    cluster: String,
-    permissions: openkite_ui::access::Permissions,
-) -> String {
-    let counts = Counts::new().with("pods", rows.len());
-    let props_script = wire::props_script(&wire::shell_props(
-        &counts,
-        &kinds,
-        "/workloads/pods",
-        cluster.clone(),
-        connection,
-    ));
-    let mut dom = VirtualDom::new_with_props(
-        TablePage,
-        TablePageProps {
-            rows,
-            kinds,
-            cluster,
-            connection,
-            permissions,
-        },
-    );
-    dom.rebuild_in_place();
-    html_document("openkite · Pods", dioxus_ssr::render(&dom), &props_script)
-}
-
-fn render_events(
-    rows: Vec<openkite_ui::inspector::Event>,
-    kinds: Vec<CatalogueKind>,
-    connection: Connection,
-    cluster: String,
-    object_uid: Option<String>,
-) -> String {
-    let counts = Counts::new().with("events", rows.len());
-    let props_script = wire::props_script(&wire::shell_props(
-        &counts,
-        &kinds,
-        "/events",
-        cluster.clone(),
-        connection,
-    ));
-    let mut dom = VirtualDom::new_with_props(
-        EventsPage,
-        EventsPageProps {
-            rows,
-            kinds,
-            cluster,
-            connection,
-            object_uid,
-        },
-    );
-    dom.rebuild_in_place();
-    html_document("openkite · Events", dioxus_ssr::render(&dom), &props_script)
-}
-
-fn not_found_html() -> String {
-    "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Not found</title></head><body><main><h1>Not found</h1><p><a href=\"/\">Back to the console</a></p></main></body></html>\n".to_owned()
-}
-
-#[cfg(test)]
-mod asset_route_tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::Request;
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
-
-    #[cfg(not(feature = "hydrate"))]
-    #[tokio::test]
-    async fn default_build_has_no_hydration_route_or_script_tag() {
-        let router = router(Arc::new(Live::unavailable()));
-
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(assets::JS_PATH)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-        let page = router
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = page.into_body().collect().await.unwrap().to_bytes();
-        let html = String::from_utf8(body.to_vec()).unwrap();
-        assert!(
-            !html.contains("<script"),
-            "SSR-only page must not reference the hydration bundle"
-        );
+    /// Renders a page component to a full HTML document, patching the icon sprite's
+    /// hrefs the same way `openkite-ui`'s `dump_*` examples do.
+    fn html_document(title: &str, body_inner: String, props_script: &str) -> String {
+        let mut body = body_inner;
+        body = body.replace(&format!("{UI_CRATE_DIR}/assets/icons.svg#"), "#");
+        body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
+        let script_tag = assets::script_tag();
+        format!(
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_script}\n{script_tag}\n</body>\n</html>\n"
+        )
     }
 
-    #[cfg(feature = "hydrate")]
-    #[tokio::test]
-    async fn hydrate_build_serves_the_hydration_bundle() {
-        let router = router(Arc::new(Live::unavailable()));
-
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri(assets::JS_PATH)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body.as_ref(), assets::js_bytes());
+    fn render_overview(
+        data: OverviewData,
+        kinds: Vec<CatalogueKind>,
+        connection: Connection,
+        cluster: String,
+    ) -> String {
+        let counts = counts_from_data(&data);
+        let props_script = wire::props_script(&wire::shell_props(
+            &counts,
+            &kinds,
+            "/overview",
+            cluster.clone(),
+            connection,
+        ));
+        let mut dom = VirtualDom::new_with_props(
+            OverviewPage,
+            OverviewPageProps {
+                data,
+                kinds,
+                cluster,
+                connection,
+            },
+        );
+        dom.rebuild_in_place();
+        html_document(
+            "openkite · Overview",
+            dioxus_ssr::render(&dom),
+            &props_script,
+        )
     }
 
-    #[cfg(feature = "hydrate")]
-    #[tokio::test]
-    async fn hydrate_build_embeds_shell_props_for_the_route() {
-        let router = router(Arc::new(Live::unavailable()));
-
-        let page = router
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = page.into_body().collect().await.unwrap().to_bytes();
-        let html = String::from_utf8(body.to_vec()).unwrap();
-
-        let open_tag = "<script id=\"openkite-props\" type=\"application/json\">";
-        let start = html
-            .find(open_tag)
-            .expect("hydrate build must embed the shell props script")
-            + open_tag.len();
-        let end = html[start..]
-            .find("</script>")
-            .expect("props script must have a closing tag");
-        let json = &html[start..start + end];
-
-        let props: wire::ShellProps =
-            serde_json::from_str(json).expect("props script must parse back to ShellProps");
-        assert_eq!(props.active_path, "/overview");
+    fn render_table(
+        rows: Vec<Row>,
+        kinds: Vec<CatalogueKind>,
+        connection: Connection,
+        cluster: String,
+        permissions: openkite_ui::access::Permissions,
+    ) -> String {
+        let counts = Counts::new().with("pods", rows.len());
+        let props_script = wire::props_script(&wire::shell_props(
+            &counts,
+            &kinds,
+            "/workloads/pods",
+            cluster.clone(),
+            connection,
+        ));
+        let mut dom = VirtualDom::new_with_props(
+            TablePage,
+            TablePageProps {
+                rows,
+                kinds,
+                cluster,
+                connection,
+                permissions,
+            },
+        );
+        dom.rebuild_in_place();
+        html_document("openkite · Pods", dioxus_ssr::render(&dom), &props_script)
     }
 
-    #[cfg(feature = "hydrate")]
-    #[tokio::test]
-    async fn hydrate_build_wraps_ssr_chrome_with_a_mount_root() {
-        let router = router(Arc::new(Live::unavailable()));
-
-        let page = router
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = page.into_body().collect().await.unwrap().to_bytes();
-        let html = String::from_utf8(body.to_vec()).unwrap();
-
-        assert!(
-            html.contains("<div id=\"ok-shell-root\"></div>"),
-            "document must carry an empty #ok-shell-root mount container"
+    fn render_events(
+        rows: Vec<openkite_ui::inspector::Event>,
+        kinds: Vec<CatalogueKind>,
+        connection: Connection,
+        cluster: String,
+        object_uid: Option<String>,
+    ) -> String {
+        let counts = Counts::new().with("events", rows.len());
+        let props_script = wire::props_script(&wire::shell_props(
+            &counts,
+            &kinds,
+            "/events",
+            cluster.clone(),
+            connection,
+        ));
+        let mut dom = VirtualDom::new_with_props(
+            EventsPage,
+            EventsPageProps {
+                rows,
+                kinds,
+                cluster,
+                connection,
+                object_uid,
+            },
         );
-        let shell_start = html
-            .find("<div id=\"ok-shell\">")
-            .expect("document must wrap the SSR chrome in #ok-shell");
-        let shell_end = html
-            .find("</div>\n<div id=\"ok-shell-root\"></div>")
-            .expect("#ok-shell must close immediately before #ok-shell-root");
-        assert!(
-            shell_start < shell_end,
-            "#ok-shell-root must come after the #ok-shell chrome it wraps"
-        );
+        dom.rebuild_in_place();
+        html_document("openkite · Events", dioxus_ssr::render(&dom), &props_script)
+    }
+
+    fn not_found_html() -> String {
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Not found</title></head><body><main><h1>Not found</h1><p><a href=\"/\">Back to the console</a></p></main></body></html>\n".to_owned()
+    }
+
+    #[cfg(test)]
+    mod asset_route_tests {
+        use super::*;
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        #[cfg(not(feature = "hydrate"))]
+        #[tokio::test]
+        async fn default_build_has_no_hydration_route_or_script_tag() {
+            let router = router(Arc::new(Live::unavailable()));
+
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(assets::JS_PATH)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+            let page = router
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = page.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            assert!(
+                !html.contains("<script"),
+                "SSR-only page must not reference the hydration bundle"
+            );
+        }
+
+        #[cfg(feature = "hydrate")]
+        #[tokio::test]
+        async fn hydrate_build_serves_the_hydration_bundle() {
+            let router = router(Arc::new(Live::unavailable()));
+
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri(assets::JS_PATH)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), assets::js_bytes());
+        }
+
+        #[cfg(feature = "hydrate")]
+        #[tokio::test]
+        async fn hydrate_build_embeds_shell_props_for_the_route() {
+            let router = router(Arc::new(Live::unavailable()));
+
+            let page = router
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = page.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+
+            let open_tag = "<script id=\"openkite-props\" type=\"application/json\">";
+            let start = html
+                .find(open_tag)
+                .expect("hydrate build must embed the shell props script")
+                + open_tag.len();
+            let end = html[start..]
+                .find("</script>")
+                .expect("props script must have a closing tag");
+            let json = &html[start..start + end];
+
+            let props: wire::ShellProps =
+                serde_json::from_str(json).expect("props script must parse back to ShellProps");
+            assert_eq!(props.active_path, "/overview");
+        }
+
+        #[cfg(feature = "hydrate")]
+        #[tokio::test]
+        async fn hydrate_build_wraps_ssr_chrome_with_a_mount_root() {
+            let router = router(Arc::new(Live::unavailable()));
+
+            let page = router
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = page.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+
+            assert!(
+                html.contains("<div id=\"ok-shell-root\"></div>"),
+                "document must carry an empty #ok-shell-root mount container"
+            );
+            let shell_start = html
+                .find("<div id=\"ok-shell\">")
+                .expect("document must wrap the SSR chrome in #ok-shell");
+            let shell_end = html
+                .find("</div>\n<div id=\"ok-shell-root\"></div>")
+                .expect("#ok-shell must close immediately before #ok-shell-root");
+            assert!(
+                shell_start < shell_end,
+                "#ok-shell-root must come after the #ok-shell chrome it wraps"
+            );
+        }
     }
 }
