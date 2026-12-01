@@ -208,7 +208,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         }
                     }
                 }
-                div { class: "page-body", {children} }
+                div { id: "page-body", class: "page-body", {children} }
             }
         }
     }

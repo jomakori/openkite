@@ -7,6 +7,15 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[lib]
+# No explicit `name`: the implicit lib target already resolves to
+# `openkite_web` (package name with `-` -> `_`), which `main.rs` and the
+# integration tests import as `openkite_web::...` today. Adding `cdylib`
+# lets the wasm32 build produce a loadable module; `rlib` keeps the native
+# axum binary/tests linking exactly as before.
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "openkite-web"
 path = "src/main.rs"
@@ -34,6 +43,23 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+# Hydration bundle entry point (src/hydrate.rs). wasm32-only: the native axum
+# server/binary and every test here build for the host target, so none of
+# this reaches their dependency graph. `dioxus_web` (Config/launch) is not
+# listed here: `openkite-ui = { ..., features = ["web"] }` above already
+# turns on `dioxus`'s "web" feature for every target via Cargo's feature
+# unification, so `dioxus::web::...` is already reachable; adding a second,
+# target-gated `dioxus-web`/`dioxus` entry here would just be a no-op on top
+# of that pre-existing, already-landed wiring.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Pinned to exactly what's already in Cargo.lock so cargo doesn't need to
+# resolve a second, divergent copy alongside dioxus-web's own requirement.
+wasm-bindgen = "=0.2.130"
+# "console" isn't in the ticket's requested feature list (Document/Element/
+# Window) but is required for `web_sys::console::error_1`, the only way to
+# log a failed mount without pulling in js_sys.
+web-sys = { version = "=0.3.107", features = ["Document", "Element", "Window", "console"] }
 
 [dev-dependencies]
 http-body-util.workspace = true

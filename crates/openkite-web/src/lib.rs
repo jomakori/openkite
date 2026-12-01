@@ -23,6 +23,8 @@ pub use live::Live;
 mod shell_root;
 pub use shell_root::ShellRoot;
 pub mod wire;
+#[cfg(target_arch = "wasm32")]
+pub mod hydrate;
 
 /// Version baked in at build time; the release workflow passes the git tag.
 const BUILD_VERSION: &str = match option_env!("OPENKITE_VERSION") {
@@ -333,7 +335,7 @@ fn html_document(title: &str, body_inner: String, props_script: &str) -> String 
     body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
     let script_tag = assets::script_tag();
     format!(
-        "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n{body}\n{props_script}\n{script_tag}\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_script}\n{script_tag}\n</body>\n</html>\n"
     )
 }
 
@@ -511,5 +513,33 @@ mod asset_route_tests {
         let props: wire::ShellProps =
             serde_json::from_str(json).expect("props script must parse back to ShellProps");
         assert_eq!(props.active_path, "/overview");
+    }
+
+    #[cfg(feature = "hydrate")]
+    #[tokio::test]
+    async fn hydrate_build_wraps_ssr_chrome_with_a_mount_root() {
+        let router = router(Arc::new(Live::unavailable()));
+
+        let page = router
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = page.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(
+            html.contains("<div id=\"ok-shell-root\"></div>"),
+            "document must carry an empty #ok-shell-root mount container"
+        );
+        let shell_start = html
+            .find("<div id=\"ok-shell\">")
+            .expect("document must wrap the SSR chrome in #ok-shell");
+        let shell_end = html
+            .find("</div>\n<div id=\"ok-shell-root\"></div>")
+            .expect("#ok-shell must close immediately before #ok-shell-root");
+        assert!(
+            shell_start < shell_end,
+            "#ok-shell-root must come after the #ok-shell chrome it wraps"
+        );
     }
 }
