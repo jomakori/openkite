@@ -76,9 +76,7 @@ mod server {
             .route("/styles/console.css", get(styles))
             .route("/styles/charts.css", get(chart_styles));
         #[cfg(feature = "hydrate")]
-        let router = router
-            .route(assets::JS_PATH, get(serve_hydration_js))
-            .route(assets::WASM_PATH, get(serve_hydration_wasm));
+        let router = router.route("/assets/{*path}", get(assets::serve));
         router.fallback(not_found).with_state(AppState { live })
     }
 
@@ -114,22 +112,6 @@ mod server {
 
     async fn chart_styles() -> impl IntoResponse {
         ([(header::CONTENT_TYPE, "text/css")], CHARTS_CSS)
-    }
-
-    #[cfg(feature = "hydrate")]
-    async fn serve_hydration_js() -> impl IntoResponse {
-        (
-            [(header::CONTENT_TYPE, "application/javascript")],
-            assets::js_bytes(),
-        )
-    }
-
-    #[cfg(feature = "hydrate")]
-    async fn serve_hydration_wasm() -> impl IntoResponse {
-        (
-            [(header::CONTENT_TYPE, "application/wasm")],
-            assets::wasm_bytes(),
-        )
     }
 
     async fn overview(State(state): State<AppState>) -> impl IntoResponse {
@@ -492,6 +474,7 @@ mod server {
             let router = router(Arc::new(Live::unavailable()));
 
             let response = router
+                .clone()
                 .oneshot(
                     Request::builder()
                         .uri(assets::JS_PATH)
@@ -502,7 +485,36 @@ mod server {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(body.as_ref(), assets::js_bytes());
+            assert_eq!(body.as_ref(), assets::find("openkite.js").unwrap());
+
+            // The bundle's own `import` statements reach into `snippets/`: a real
+            // manifest key there must resolve too, or the module never evaluates.
+            let (snippet_key, _) = assets::ASSETS
+                .iter()
+                .find(|(key, _)| key.starts_with("snippets/"))
+                .expect("manifest built from dist/ carries a snippets/ entry");
+            let snippet_response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/assets/{snippet_key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(snippet_response.status(), StatusCode::OK);
+
+            let missing_response = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/assets/does-not-exist.js")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing_response.status(), StatusCode::NOT_FOUND);
         }
 
         #[cfg(feature = "hydrate")]
@@ -557,6 +569,10 @@ mod server {
             assert!(
                 shell_start < shell_end,
                 "#ok-shell-root must come after the #ok-shell chrome it wraps"
+            );
+            assert!(
+                html.contains("import init from \"/assets/openkite.js\""),
+                "document must boot the wasm module via an explicit init() call: {html}"
             );
         }
     }

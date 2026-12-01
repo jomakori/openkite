@@ -19,8 +19,9 @@ ARG OPENKITE_VERSION=dev
 ENV OPENKITE_VERSION=${OPENKITE_VERSION}
 WORKDIR /src
 COPY . .
-# assets.rs's js_bytes()/wasm_bytes() bake these in via include_bytes! at
-# compile time, so the hydration bundle must exist before this build runs.
+# build.rs bakes the whole dist/ tree in via include_bytes! (see
+# assets.rs's generated manifest), so the hydration bundle must exist
+# before this build runs.
 COPY --from=hydrate-assets /assets /src-assets
 ENV OPENKITE_WEB_ASSETS=/src-assets
 RUN cargo build --release -p openkite-web --features hydrate,fixtures
