@@ -20,6 +20,9 @@ pub mod assets;
 pub mod fixtures;
 mod live;
 pub use live::Live;
+mod shell_root;
+pub use shell_root::ShellRoot;
+pub mod wire;
 
 /// Version baked in at build time; the release workflow passes the git tag.
 const BUILD_VERSION: &str = match option_env!("OPENKITE_VERSION") {
@@ -324,13 +327,13 @@ fn EventsPage(props: EventsPageProps) -> Element {
 
 /// Renders a page component to a full HTML document, patching the icon sprite's
 /// hrefs the same way `openkite-ui`'s `dump_*` examples do.
-fn html_document(title: &str, body_inner: String) -> String {
+fn html_document(title: &str, body_inner: String, props_script: &str) -> String {
     let mut body = body_inner;
     body = body.replace(&format!("{UI_CRATE_DIR}/assets/icons.svg#"), "#");
     body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
     let script_tag = assets::script_tag();
     format!(
-        "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n{body}\n{script_tag}\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n{body}\n{props_script}\n{script_tag}\n</body>\n</html>\n"
     )
 }
 
@@ -340,6 +343,14 @@ fn render_overview(
     connection: Connection,
     cluster: String,
 ) -> String {
+    let counts = counts_from_data(&data);
+    let props_script = wire::props_script(&wire::shell_props(
+        &counts,
+        &kinds,
+        "/overview",
+        cluster.clone(),
+        connection,
+    ));
     let mut dom = VirtualDom::new_with_props(
         OverviewPage,
         OverviewPageProps {
@@ -350,7 +361,11 @@ fn render_overview(
         },
     );
     dom.rebuild_in_place();
-    html_document("openkite · Overview", dioxus_ssr::render(&dom))
+    html_document(
+        "openkite · Overview",
+        dioxus_ssr::render(&dom),
+        &props_script,
+    )
 }
 
 fn render_table(
@@ -360,6 +375,14 @@ fn render_table(
     cluster: String,
     permissions: openkite_ui::access::Permissions,
 ) -> String {
+    let counts = Counts::new().with("pods", rows.len());
+    let props_script = wire::props_script(&wire::shell_props(
+        &counts,
+        &kinds,
+        "/workloads/pods",
+        cluster.clone(),
+        connection,
+    ));
     let mut dom = VirtualDom::new_with_props(
         TablePage,
         TablePageProps {
@@ -371,7 +394,7 @@ fn render_table(
         },
     );
     dom.rebuild_in_place();
-    html_document("openkite · Pods", dioxus_ssr::render(&dom))
+    html_document("openkite · Pods", dioxus_ssr::render(&dom), &props_script)
 }
 
 fn render_events(
@@ -381,6 +404,14 @@ fn render_events(
     cluster: String,
     object_uid: Option<String>,
 ) -> String {
+    let counts = Counts::new().with("events", rows.len());
+    let props_script = wire::props_script(&wire::shell_props(
+        &counts,
+        &kinds,
+        "/events",
+        cluster.clone(),
+        connection,
+    ));
     let mut dom = VirtualDom::new_with_props(
         EventsPage,
         EventsPageProps {
@@ -392,7 +423,7 @@ fn render_events(
         },
     );
     dom.rebuild_in_place();
-    html_document("openkite · Events", dioxus_ssr::render(&dom))
+    html_document("openkite · Events", dioxus_ssr::render(&dom), &props_script)
 }
 
 fn not_found_html() -> String {
@@ -453,5 +484,32 @@ mod asset_route_tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), assets::js_bytes());
+    }
+
+    #[cfg(feature = "hydrate")]
+    #[tokio::test]
+    async fn hydrate_build_embeds_shell_props_for_the_route() {
+        let router = router(Arc::new(Live::unavailable()));
+
+        let page = router
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = page.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+
+        let open_tag = "<script id=\"openkite-props\" type=\"application/json\">";
+        let start = html
+            .find(open_tag)
+            .expect("hydrate build must embed the shell props script")
+            + open_tag.len();
+        let end = html[start..]
+            .find("</script>")
+            .expect("props script must have a closing tag");
+        let json = &html[start..start + end];
+
+        let props: wire::ShellProps =
+            serde_json::from_str(json).expect("props script must parse back to ShellProps");
+        assert_eq!(props.active_path, "/overview");
     }
 }
