@@ -11,8 +11,9 @@ use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{Event, Namespace, Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::api::{Api, ListParams};
+use kube::core::discovery::v2::GroupVersionKind as DiscoveryGvk;
 use kube::core::{ApiResource, DynamicObject, GroupVersionKind};
-use openkite_engine::catalogue::CatalogueEntry;
+use openkite_engine::catalogue::{columns_for, CatalogueEntry};
 use openkite_engine::Engine;
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
 use openkite_ui::overview::{
@@ -30,6 +31,12 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Live {
     Connected(Arc<Engine>),
     Unavailable,
+}
+
+/// Rows for one kind's table, or an empty set with the reason the caller can show instead.
+pub struct KindRows {
+    pub rows: Vec<Row>,
+    pub degraded: Option<String>,
 }
 
 impl Live {
@@ -235,6 +242,82 @@ impl Live {
             &usage.unwrap_or_default(),
             trends,
         )
+    }
+
+    /// One row per object of `kind_key` (a [`CatalogueEntry::plural`]), scoped to
+    /// `namespace` when given. Any failure — no cluster, unknown kind, discovery
+    /// gap, or a failed/timed-out list — degrades to an empty table and a reason
+    /// the caller can show, instead of erroring the page.
+    pub async fn rows_for(&self, kind_key: &str, namespace: Option<&str>) -> KindRows {
+        let Live::Connected(engine) = self else {
+            return KindRows {
+                rows: Vec::new(),
+                degraded: Some("engine unavailable".to_owned()),
+            };
+        };
+
+        let snapshot = match engine.catalogue().await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return KindRows {
+                    rows: Vec::new(),
+                    degraded: Some(format!("catalogue discovery failed: {error}")),
+                };
+            }
+        };
+
+        let Some(entry) = snapshot
+            .catalogue
+            .entries
+            .iter()
+            .find(|entry| entry.plural == kind_key)
+        else {
+            return KindRows {
+                rows: Vec::new(),
+                degraded: Some(format!("unknown kind: {kind_key}")),
+            };
+        };
+
+        let columns = columns_for(
+            &snapshot.catalogue,
+            &DiscoveryGvk {
+                group: Some(entry.group.clone()),
+                version: Some(entry.version.clone()),
+                kind: Some(entry.kind.clone()),
+            },
+        );
+        let resource = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind {
+                group: entry.group.clone(),
+                version: entry.version.clone(),
+                kind: entry.kind.clone(),
+            },
+            &entry.plural,
+        );
+
+        let client = engine.client();
+        let api: Api<DynamicObject> = match (entry.namespaced, namespace) {
+            (true, Some(ns)) => Api::namespaced_with(client, ns, &resource),
+            _ => Api::all_with(client, &resource),
+        };
+
+        match timed(api.list(&ListParams::default())).await {
+            Some(list) => {
+                let objects: Vec<serde_json::Value> = list
+                    .items
+                    .iter()
+                    .filter_map(|item| serde_json::to_value(item).ok())
+                    .collect();
+                KindRows {
+                    rows: crate::kinds::rows_from_objects(&objects, &columns),
+                    degraded: None,
+                }
+            }
+            None => KindRows {
+                rows: Vec::new(),
+                degraded: Some(format!("{kind_key} query failed or timed out")),
+            },
+        }
     }
 }
 
