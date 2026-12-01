@@ -265,6 +265,47 @@ jobs:
       - name: Check the desktop shell
         run: cargo check -p openkite-desktop --all-targets
 
+  build-hydration:
+    name: Build Hydration
+    needs: require-label
+    if: needs.require-label.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      WASM_BINDGEN_VERSION: 0.2.130
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Add the wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Restore the Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore the cached wasm-bindgen-cli binary
+        id: cache-wasm-bindgen
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}-${{ runner.os }}
+      - name: Install wasm-bindgen-cli
+        if: steps.cache-wasm-bindgen.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
+      - name: Build the release wasm hydration bundle
+        run: cargo build --release -p openkite-web --target wasm32-unknown-unknown --features hydrate
+      - name: Generate the JS bindings with wasm-bindgen
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          wasm-bindgen --target web --out-dir dist --out-name openkite --no-typescript \
+            target/wasm32-unknown-unknown/release/openkite_web.wasm
+      - name: Run the hydrate feature tests against the built bundle
+        run: OPENKITE_WEB_ASSETS="$PWD/dist" cargo test -p openkite-web --features hydrate
+
   resolve-version:
     name: Resolve Version
     needs: require-label

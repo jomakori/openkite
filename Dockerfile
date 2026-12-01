@@ -1,11 +1,29 @@
 # syntax=docker/dockerfile:1
 
+# Hydration bundle: a wasm32 release build of openkite-web plus the
+# wasm-bindgen glue, pinned to the version crates/openkite-web/Cargo.toml
+# pins for its wasm32 dependency table. Lives in its own stage so the
+# native build stage below never needs the wasm32 target or toolchain.
+FROM rust:1.100-bookworm AS hydrate-assets
+WORKDIR /src
+COPY . .
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install wasm-bindgen-cli --version 0.2.130 --locked \
+    && cargo build --release -p openkite-web --target wasm32-unknown-unknown --features hydrate \
+    && mkdir -p /assets \
+    && wasm-bindgen --target web --out-dir /assets --out-name openkite --no-typescript \
+        target/wasm32-unknown-unknown/release/openkite_web.wasm
+
 FROM rust:1.100-bookworm AS build
 ARG OPENKITE_VERSION=dev
 ENV OPENKITE_VERSION=${OPENKITE_VERSION}
 WORKDIR /src
 COPY . .
-RUN cargo build --release -p openkite-web --features fixtures
+# assets.rs's js_bytes()/wasm_bytes() bake these in via include_bytes! at
+# compile time, so the hydration bundle must exist before this build runs.
+COPY --from=hydrate-assets /assets /src-assets
+ENV OPENKITE_WEB_ASSETS=/src-assets
+RUN cargo build --release -p openkite-web --features hydrate,fixtures
 
 FROM debian:bookworm-slim
 # Upgrade the base packages so the image scan starts from the current point release.
