@@ -429,11 +429,12 @@ impl From<CapacityGaugeWire> for CapacityGauge {
 /// Serializable mirror of [`MetricSource`]. An unknown tag falls back to `Absent`, the
 /// type's own default — a client that cannot confirm a source should show the empty
 /// state, not claim metrics it cannot back.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MetricSourceWire {
     MetricsServer,
     Prometheus,
+    #[default]
     Absent,
     #[serde(other)]
     Unknown,
@@ -492,12 +493,6 @@ pub struct MetricsViewWire {
     pub threshold: ThresholdWire,
     pub cpu: Vec<u8>,
     pub mem: Vec<u8>,
-}
-
-impl Default for MetricSourceWire {
-    fn default() -> Self {
-        MetricSourceWire::Absent
-    }
 }
 
 impl Default for ThresholdWire {

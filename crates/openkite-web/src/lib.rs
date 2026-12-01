@@ -42,6 +42,7 @@ mod server {
 
     use crate::assets;
     use crate::wire;
+    use crate::wire_overview;
     use crate::Live;
 
     /// Version baked in at build time; the release workflow passes the git tag.
@@ -328,14 +329,27 @@ mod server {
     }
 
     /// Renders a page component to a full HTML document, patching the icon sprite's
-    /// hrefs the same way `openkite-ui`'s `dump_*` examples do.
-    fn html_document(title: &str, body_inner: String, props_script: &str) -> String {
+    /// hrefs the same way `openkite-ui`'s `dump_*` examples do. `overview_script` is the
+    /// `#openkite-overview` payload tag for the overview route (empty string for every
+    /// other route, and empty under a default SSR build), inserted right after the
+    /// shell props script so it never disturbs the SSR body markup.
+    fn html_document(
+        title: &str,
+        body_inner: String,
+        props_script: &str,
+        overview_script: &str,
+    ) -> String {
         let mut body = body_inner;
         body = body.replace(&format!("{UI_CRATE_DIR}/assets/icons.svg#"), "#");
         body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
         let script_tag = assets::script_tag();
+        let props_block = if overview_script.is_empty() {
+            format!("{props_script}\n")
+        } else {
+            format!("{props_script}\n{overview_script}\n")
+        };
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_script}\n{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{script_tag}\n</body>\n</html>\n"
         )
     }
 
@@ -353,6 +367,9 @@ mod server {
             cluster.clone(),
             connection,
         ));
+        let layout = OverviewLayout::default();
+        let overview_script =
+            wire_overview::overview_script(&wire_overview::overview_page(&data, &layout));
         let mut dom = VirtualDom::new_with_props(
             OverviewPage,
             OverviewPageProps {
@@ -367,6 +384,7 @@ mod server {
             "openkite · Overview",
             dioxus_ssr::render(&dom),
             &props_script,
+            &overview_script,
         )
     }
 
@@ -396,7 +414,7 @@ mod server {
             },
         );
         dom.rebuild_in_place();
-        html_document("openkite · Pods", dioxus_ssr::render(&dom), &props_script)
+        html_document("openkite · Pods", dioxus_ssr::render(&dom), &props_script, "")
     }
 
     fn render_events(
@@ -425,7 +443,7 @@ mod server {
             },
         );
         dom.rebuild_in_place();
-        html_document("openkite · Events", dioxus_ssr::render(&dom), &props_script)
+        html_document("openkite · Events", dioxus_ssr::render(&dom), &props_script, "")
     }
 
     fn not_found_html() -> String {
@@ -574,6 +592,124 @@ mod server {
             assert!(
                 html.contains("import init from \"/assets/openkite.js\""),
                 "document must boot the wasm module via an explicit init() call: {html}"
+            );
+        }
+
+        /// Round-trip through the wire types with a hand-built fixture that exercises
+        /// a non-default layout (hidden widget, custom size/lane, raised threshold),
+        /// mirroring what `overview_script` embeds for a live render.
+        #[cfg(feature = "hydrate")]
+        #[test]
+        fn overview_script_round_trips_fixture_data_and_layout() {
+            let mut data = OverviewData::from_counts("fixture-cluster", &Counts::new());
+            data.pods_total = 5;
+            data.pods_running = 4;
+            data.problems.push(openkite_ui::overview::ProblemRow {
+                id: "pod-1".to_owned(),
+                name: "web-1".to_owned(),
+                namespace: "default".to_owned(),
+                status: "CrashLoopBackOff".to_owned(),
+                restarts: 9,
+            });
+            data.nodes.push(openkite_ui::overview::NodeRow {
+                id: "node-1".to_owned(),
+                name: "node-1".to_owned(),
+                cpu_pct: 80,
+                mem_pct: 60,
+                note: "ok".to_owned(),
+                degraded: true,
+            });
+
+            let mut layout = OverviewLayout::default();
+            layout.hidden.push(openkite_ui::overview::WidgetId::Health);
+            layout.sizes.insert(
+                openkite_ui::overview::WidgetId::Nodes,
+                openkite_ui::overview::Size::Full,
+            );
+            layout.lanes.insert(
+                openkite_ui::overview::WidgetId::Argo,
+                openkite_ui::overview::Lane::Right,
+            );
+            layout.threshold = 5;
+
+            let page = wire_overview::overview_page(&data, &layout);
+            let json = serde_json::to_string(&page).expect("fixture page serializes");
+            let parsed: wire_overview::OverviewPageWire =
+                serde_json::from_str(&json).expect("fixture page parses back");
+
+            let restored_layout = OverviewLayout::from(parsed.layout);
+            let restored_data = OverviewData::from(parsed.data);
+
+            assert_eq!(
+                restored_layout.order.len(),
+                layout.order.len(),
+                "widget count must survive the round trip"
+            );
+            assert_eq!(
+                restored_layout.order, layout.order,
+                "widget ids and their order must survive the round trip"
+            );
+            assert_eq!(restored_layout.sizes, layout.sizes, "per-widget sizes must match");
+            assert_eq!(
+                restored_layout.lanes, layout.lanes,
+                "lane assignment order/content must match"
+            );
+            assert_eq!(
+                restored_data.attention(layout.threshold),
+                data.attention(layout.threshold),
+                "attention entries must match"
+            );
+        }
+
+        /// The overview route must embed exactly one `#openkite-overview` payload, it
+        /// must parse as JSON, and the widget ids it carries must be the same ids the
+        /// SSR markup rendered (one `data-w="<id>"` card per visible widget).
+        #[cfg(feature = "hydrate")]
+        #[tokio::test]
+        async fn hydrate_build_embeds_overview_script_matching_ssr_widget_ids() {
+            let router = router(Arc::new(Live::unavailable()));
+
+            let page = router
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = page.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+
+            let open_tag = "<script id=\"openkite-overview\" type=\"application/json\">";
+            assert_eq!(
+                html.matches(open_tag).count(),
+                1,
+                "document must embed exactly one #openkite-overview script"
+            );
+            let start = html.find(open_tag).unwrap() + open_tag.len();
+            let end = html[start..]
+                .find("</script>")
+                .expect("overview script must have a closing tag");
+            let json = &html[start..start + end];
+
+            let parsed_page: wire_overview::OverviewPageWire =
+                serde_json::from_str(json).expect("overview script must parse back to JSON");
+            let mut wire_ids: Vec<&str> = parsed_page
+                .layout
+                .order
+                .iter()
+                .map(|id| id.as_id())
+                .collect();
+            wire_ids.sort_unstable();
+
+            let mut ssr_ids: Vec<&str> = html
+                .match_indices("data-w=\"")
+                .map(|(idx, _)| {
+                    let rest = &html[idx + "data-w=\"".len()..];
+                    &rest[..rest.find('"').expect("data-w attribute must close")]
+                })
+                .collect();
+            ssr_ids.sort_unstable();
+
+            assert_eq!(
+                wire_ids, ssr_ids,
+                "overview script widget ids must match the SSR widget cards"
             );
         }
     }
