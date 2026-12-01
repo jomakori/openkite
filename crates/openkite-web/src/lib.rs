@@ -10,6 +10,8 @@ pub mod assets;
 #[cfg(all(not(target_arch = "wasm32"), feature = "fixtures"))]
 pub mod fixtures;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod kinds;
+#[cfg(not(target_arch = "wasm32"))]
 mod live;
 #[cfg(not(target_arch = "wasm32"))]
 pub use live::Live;
