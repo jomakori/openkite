@@ -4063,6 +4063,7 @@ dependencies = [
  "openkite-engine-testkit",
  "openkite-ui",
  "serde",
+ "serde_json",
  "tokio",
  "tower",
  "tracing",
