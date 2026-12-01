@@ -2,6 +2,7 @@
 //! live cluster data (see `live.rs` for the cluster adapter).
 
 pub mod wire;
+pub mod wire_overview;
 mod shell_root;
 pub use shell_root::ShellRoot;
 #[cfg(not(target_arch = "wasm32"))]
