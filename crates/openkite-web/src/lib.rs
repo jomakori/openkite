@@ -15,6 +15,7 @@ use openkite_ui::overview::{BoardAction, OverviewData, OverviewLayout};
 use openkite_ui::table::{Row, TableState};
 use openkite_ui::{AppShell, CatalogueKind, Connection, Counts, Overview, ResourceTable};
 
+pub mod assets;
 #[cfg(feature = "fixtures")]
 pub mod fixtures;
 mod live;
@@ -45,15 +46,18 @@ struct AppState {
 
 /// Routes served by the browser shell.
 pub fn router(live: Arc<Live>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(overview))
         .route("/table", get(table))
         .route("/events", get(events))
         .route("/styles/console.css", get(styles))
-        .route("/styles/charts.css", get(chart_styles))
-        .fallback(not_found)
-        .with_state(AppState { live })
+        .route("/styles/charts.css", get(chart_styles));
+    #[cfg(feature = "hydrate")]
+    let router = router
+        .route(assets::JS_PATH, get(serve_hydration_js))
+        .route(assets::WASM_PATH, get(serve_hydration_wasm));
+    router.fallback(not_found).with_state(AppState { live })
 }
 
 /// Serve until the process receives SIGTERM or Ctrl-C.
@@ -88,6 +92,22 @@ async fn styles() -> impl IntoResponse {
 
 async fn chart_styles() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css")], CHARTS_CSS)
+}
+
+#[cfg(feature = "hydrate")]
+async fn serve_hydration_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript")],
+        assets::js_bytes(),
+    )
+}
+
+#[cfg(feature = "hydrate")]
+async fn serve_hydration_wasm() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/wasm")],
+        assets::wasm_bytes(),
+    )
 }
 
 async fn overview(State(state): State<AppState>) -> impl IntoResponse {
@@ -308,8 +328,9 @@ fn html_document(title: &str, body_inner: String) -> String {
     let mut body = body_inner;
     body = body.replace(&format!("{UI_CRATE_DIR}/assets/icons.svg#"), "#");
     body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
+    let script_tag = assets::script_tag();
     format!(
-        "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n{body}\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n{body}\n{script_tag}\n</body>\n</html>\n"
     )
 }
 
@@ -376,4 +397,61 @@ fn render_events(
 
 fn not_found_html() -> String {
     "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Not found</title></head><body><main><h1>Not found</h1><p><a href=\"/\">Back to the console</a></p></main></body></html>\n".to_owned()
+}
+
+#[cfg(test)]
+mod asset_route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[cfg(not(feature = "hydrate"))]
+    #[tokio::test]
+    async fn default_build_has_no_hydration_route_or_script_tag() {
+        let router = router(Arc::new(Live::unavailable()));
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(assets::JS_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let page = router
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = page.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            !html.contains("<script"),
+            "SSR-only page must not reference the hydration bundle"
+        );
+    }
+
+    #[cfg(feature = "hydrate")]
+    #[tokio::test]
+    async fn hydrate_build_serves_the_hydration_bundle() {
+        let router = router(Arc::new(Live::unavailable()));
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri(assets::JS_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), assets::js_bytes());
+    }
 }

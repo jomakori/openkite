@@ -15,6 +15,10 @@ path = "src/main.rs"
 # Fixture-backed data source: staging and preview render a seeded cluster instead of
 # reaching for one they have no credential for. Production leaves this off.
 fixtures = ["dep:openkite-engine-testkit"]
+# Serves the WASM hydration bundle (crates/openkite-web/src/assets.rs) and injects its
+# <script> tag into SSR pages. Off by default: the asset bytes are baked in via
+# include_bytes! from OPENKITE_WEB_ASSETS, which only CI's hydrate build sets.
+hydrate = []
 
 [dependencies]
 axum.workspace = true
