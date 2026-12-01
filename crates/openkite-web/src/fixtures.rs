@@ -26,6 +26,22 @@ pub async fn connect() -> Live {
     }
     let apiserver = APISERVER.get().expect("fixture apiserver was just set");
 
+    // The seeded store answers every access review with a denial unless a rule says
+    // otherwise, which would leave every table behind an RBAC wall. Grant read on the
+    // kinds the scenario seeds so the preview shows rows, and leave the rest denied.
+    for (group, resource) in [
+        ("", "namespaces"),
+        ("", "nodes"),
+        ("", "pods"),
+        ("", "events"),
+        ("apps", "deployments"),
+        ("argoproj.io", "applications"),
+    ] {
+        for verb in ["list", "get", "watch"] {
+            apiserver.allow_access(verb, group, resource, None);
+        }
+    }
+
     tracing::info!(
         base_url = apiserver.base_url(),
         namespace = demo::NAMESPACE,

@@ -65,12 +65,40 @@ pub fn format_age_secs(age_secs: Option<i64>) -> String {
     }
 }
 
+/// The `openkite-ui` column id a printer column feeds. The table reads cells by
+/// column id (`ns`, `age`, …), while the API names columns as a human label
+/// (`Namespace`, `Age`), so the projection has to translate between the two.
+pub fn column_id(name: &str) -> String {
+    let mut words = name.split_whitespace().map(str::to_ascii_lowercase);
+    let mut id = words.next().unwrap_or_default().to_string();
+    for word in words {
+        id.push('-');
+        id.push_str(&word);
+    }
+    if id == "namespace" {
+        id = "ns".to_string();
+    }
+    id
+}
+
+/// A `date` printer column carries an RFC 3339 timestamp; the table shows an age.
+/// Anything that does not parse keeps its raw text rather than claiming `-`.
+pub fn age_from_timestamp(timestamp: &str, now_secs: i64) -> String {
+    use time::format_description::well_known::Rfc3339;
+    use time::OffsetDateTime;
+
+    match OffsetDateTime::parse(timestamp, &Rfc3339) {
+        Ok(when) => format_age_secs(Some(now_secs - when.unix_timestamp())),
+        Err(_) => timestamp.to_string(),
+    }
+}
+
 /// Build one `Row` per object: `id` is `metadata.uid` (falling back to
 /// `metadata.name` for objects that have no uid, e.g. fixtures), `name` is
 /// `metadata.name`, `namespace` is `metadata.namespace` (`None` for cluster-scoped
 /// kinds), and each cell is resolved from the matching printer column's jsonPath. A
 /// column whose path is empty or fails to resolve renders as `-`.
-pub fn rows_from_objects(objects: &[Value], columns: &[PrinterColumn]) -> Vec<Row> {
+pub fn rows_from_objects(objects: &[Value], columns: &[PrinterColumn], now_secs: i64) -> Vec<Row> {
     objects
         .iter()
         .map(|obj| {
@@ -86,9 +114,14 @@ pub fn rows_from_objects(objects: &[Value], columns: &[PrinterColumn]) -> Vec<Ro
                 let value = if column.json_path.is_empty() {
                     "-".to_string()
                 } else {
-                    cell(obj, &column.json_path).unwrap_or_else(|| "-".to_string())
+                    let raw = cell(obj, &column.json_path).unwrap_or_else(|| "-".to_string());
+                    if column.column_type == "date" {
+                        age_from_timestamp(&raw, now_secs)
+                    } else {
+                        raw
+                    }
                 };
-                row.cells.insert(column.name.clone(), value);
+                row.cells.insert(column_id(&column.name), value);
             }
 
             row
@@ -160,14 +193,14 @@ mod tests {
             printer_column("Empty", ""),
         ];
 
-        let rows = rows_from_objects(&objects, &columns);
+        let rows = rows_from_objects(&objects, &columns, 1_800_000_000);
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.id, "abc-123");
         assert_eq!(row.name, "web-0");
         assert_eq!(row.namespace, Some("default".to_string()));
-        assert_eq!(row.cells.get("Replicas"), Some(&"3".to_string()));
-        assert_eq!(row.cells.get("Empty"), Some(&"-".to_string()));
+        assert_eq!(row.cells.get("replicas"), Some(&"3".to_string()));
+        assert_eq!(row.cells.get("empty"), Some(&"-".to_string()));
     }
 
     #[test]
@@ -177,7 +210,7 @@ mod tests {
         })];
         let columns: Vec<PrinterColumn> = vec![];
 
-        let rows = rows_from_objects(&objects, &columns);
+        let rows = rows_from_objects(&objects, &columns, 1_800_000_000);
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.id, "default");

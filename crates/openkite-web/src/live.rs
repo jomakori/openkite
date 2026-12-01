@@ -179,6 +179,29 @@ impl Live {
     ///
     /// A review that fails leaves the console as it was rather than blanking a working
     /// screen; the failure is logged so it can be seen.
+    /// Access decisions for `kind_key` (a [`CatalogueEntry::plural`]), reviewed against
+    /// the kind's own API group. Reviewing with an empty group denies every grouped kind,
+    /// which reads as "you cannot read Deployments" on a cluster that allows it.
+    pub async fn permissions_for_kind(&self, kind_key: &str) -> openkite_ui::access::Permissions {
+        let Live::Connected(engine) = self else {
+            return openkite_ui::access::Permissions::default();
+        };
+        let group = engine
+            .catalogue()
+            .await
+            .ok()
+            .and_then(|snapshot| {
+                snapshot
+                    .catalogue
+                    .entries
+                    .iter()
+                    .find(|entry| entry.plural == kind_key)
+                    .map(|entry| entry.group.clone())
+            })
+            .unwrap_or_default();
+        self.permissions(&group, kind_key, None).await
+    }
+
     pub async fn permissions(
         &self,
         group: &str,
@@ -256,6 +279,15 @@ impl Live {
             };
         };
 
+        // Pods already have a typed projection that fills the table's health, restarts,
+        // controller and QoS columns; the generic printer-column path cannot derive them.
+        if kind_key == "pods" && namespace.is_none() {
+            return KindRows {
+                rows: self.table(false).await,
+                degraded: None,
+            };
+        }
+
         let snapshot = match engine.catalogue().await {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -309,7 +341,7 @@ impl Live {
                     .filter_map(|item| serde_json::to_value(item).ok())
                     .collect();
                 KindRows {
-                    rows: crate::kinds::rows_from_objects(&objects, &columns),
+                    rows: crate::kinds::rows_from_objects(&objects, &columns, now_secs()),
                     degraded: None,
                 }
             }
@@ -319,6 +351,14 @@ impl Live {
             },
         }
     }
+}
+
+/// Seconds since the epoch, for turning `date` printer columns into an age.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Runs `fut`, turning a timeout or a cluster error into `None` and logging the reason.

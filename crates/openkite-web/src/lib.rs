@@ -31,16 +31,19 @@ mod server {
     use std::sync::Arc;
 
     use axum::{
-        extract::{Query, State},
+        extract::{Path, Query, State},
         http::{header, StatusCode},
-        response::{Html, IntoResponse},
+        response::{Html, IntoResponse, Response},
         routing::get,
         Router,
     };
     use dioxus::prelude::*;
     use openkite_ui::overview::{BoardAction, OverviewData, OverviewLayout};
     use openkite_ui::table::{Row, TableState};
-    use openkite_ui::{AppShell, CatalogueKind, Connection, Counts, Overview, ResourceTable};
+    use openkite_ui::{
+        build_nav, entry_for_path, AppShell, CatalogueKind, Connection, Counts, Overview,
+        ResourceTable, VIEWS,
+    };
 
     use crate::assets;
     use crate::wire;
@@ -75,8 +78,11 @@ mod server {
         let router = Router::new()
             .route("/healthz", get(healthz))
             .route("/", get(overview))
+            .route("/overview", get(overview))
             .route("/table", get(table))
             .route("/events", get(events))
+            .route("/argocd", get(argocd_page))
+            .route("/{group}/{kind}", get(kind_page))
             .route("/styles/console.css", get(styles))
             .route("/styles/charts.css", get(chart_styles));
         #[cfg(feature = "hydrate")]
@@ -154,6 +160,34 @@ mod server {
         let connection = state.live.connection();
         let cluster = state.live.cluster();
         Html(render_events(rows, kinds, connection, cluster, uid))
+    }
+
+    async fn kind_page(
+        State(state): State<AppState>,
+        Path((group, kind)): Path<(String, String)>,
+    ) -> Response {
+        let kinds = state.live.catalogue_kinds().await;
+        let groups = build_nav(&kinds, VIEWS);
+        let path = format!("/{group}/{kind}");
+        let Some((_, entry)) = entry_for_path(&groups, &path) else {
+            return (StatusCode::NOT_FOUND, Html(not_found_html())).into_response();
+        };
+        let key = entry.badge_kind.clone().unwrap_or_else(|| kind.clone());
+        kind_view(&state, path, key, entry.label.clone(), kinds).await
+    }
+
+    /// `/argocd` is the Argo CD "Applications" view in the nav; the same rows the
+    /// discovered `applications` kind serves, under the label the nav shows.
+    async fn argocd_page(State(state): State<AppState>) -> Response {
+        let kinds = state.live.catalogue_kinds().await;
+        kind_view(
+            &state,
+            "/argocd".to_string(),
+            "applications".to_string(),
+            "Applications".to_string(),
+            kinds,
+        )
+        .await
     }
 
     async fn not_found() -> impl IntoResponse {
@@ -259,6 +293,61 @@ mod server {
                     ResourceTable {
                         kind: "pods".to_string(),
                         label: "Pods".to_string(),
+                        rows: props.rows.clone(),
+                        state: state.clone(),
+                        namespaces: Vec::new(),
+                        on_open,
+                        on_state,
+                        scroll_top: 0.0,
+                        on_scroll,
+                        permissions: props.permissions.clone(),
+                    }
+                },
+            }
+        }
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct KindPageProps {
+        kind: String,
+        label: String,
+        rows: Vec<Row>,
+        degraded: Option<String>,
+        kinds: Vec<CatalogueKind>,
+        cluster: String,
+        connection: Connection,
+        permissions: openkite_ui::access::Permissions,
+        active_path: String,
+    }
+
+    #[allow(non_snake_case)]
+    fn KindPage(props: KindPageProps) -> Element {
+        let on_open = use_callback(|_: String| {});
+        let on_state = use_callback(|_: TableState| {});
+        let on_scroll = use_callback(|_: f64| {});
+        let counts = Counts::new();
+        let state = TableState::default();
+        let subtitle = format!("All {} in {}", props.label.to_lowercase(), props.cluster);
+        rsx! {
+            AppShell {
+                counts,
+                active_path: props.active_path.clone(),
+                kinds: Some(props.kinds.clone()),
+                cluster: props.cluster.clone(),
+                connection: props.connection,
+                children: rsx! {
+                    div { class: "page-head",
+                        div {
+                            h1 { "{props.label}" }
+                            p { "{subtitle}" }
+                        }
+                    }
+                    if let Some(reason) = props.degraded.clone() {
+                        p { class: "page-note", "{reason}" }
+                    }
+                    ResourceTable {
+                        kind: props.kind.clone(),
+                        label: props.label.clone(),
                         rows: props.rows.clone(),
                         state: state.clone(),
                         namespaces: Vec::new(),
@@ -424,6 +513,53 @@ mod server {
         )
     }
 
+    /// Loads one kind's rows and renders the shared kind page. Kept as a free function so
+    /// both `/{group}/{kind}` and `/argocd` build the page the same way.
+    async fn kind_view(
+        state: &AppState,
+        path: String,
+        key: String,
+        label: String,
+        kinds: Vec<CatalogueKind>,
+    ) -> Response {
+        let found = state.live.rows_for(&key, None).await;
+        let connection = state.live.connection();
+        let cluster = state.live.cluster();
+        let permissions = state.live.permissions_for_kind(&key).await;
+        Html(render_kind(KindPageProps {
+            kind: key,
+            label,
+            rows: found.rows,
+            degraded: found.degraded,
+            kinds,
+            cluster,
+            connection,
+            permissions,
+            active_path: path,
+        }))
+        .into_response()
+    }
+
+    fn render_kind(props: KindPageProps) -> String {
+        let counts = Counts::new();
+        let props_script = wire::props_script(&wire::shell_props(
+            &counts,
+            &props.kinds,
+            &props.active_path,
+            props.cluster.clone(),
+            props.connection,
+        ));
+        let label = props.label.clone();
+        let mut dom = VirtualDom::new_with_props(KindPage, props);
+        dom.rebuild_in_place();
+        html_document(
+            &format!("openkite · {label}"),
+            dioxus_ssr::render(&dom),
+            &props_script,
+            "",
+        )
+    }
+
     fn render_events(
         rows: Vec<openkite_ui::inspector::Event>,
         kinds: Vec<CatalogueKind>,
@@ -460,6 +596,73 @@ mod server {
 
     fn not_found_html() -> String {
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Not found</title></head><body><main><h1>Not found</h1><p><a href=\"/\">Back to the console</a></p></main></body></html>\n".to_owned()
+    }
+
+    #[cfg(test)]
+    mod nav_route_tests {
+        use super::*;
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use openkite_ui::nav::{entry_path, CATALOGUE};
+        use tower::ServiceExt;
+
+        async fn body_of(uri: &str) -> (StatusCode, String) {
+            let response = router(Arc::new(Live::unavailable()))
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+
+        #[tokio::test]
+        async fn overview_path_serves_the_dashboard() {
+            let (status, html) = body_of("/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let (root_status, root_html) = body_of("/").await;
+            assert_eq!(root_status, StatusCode::OK);
+            assert_eq!(
+                html, root_html,
+                "the alias must serve the same document as /"
+            );
+        }
+
+        #[tokio::test]
+        async fn pods_path_serves_the_pods_table() {
+            let (status, html) = body_of("/workloads/pods").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains("<h1>Pods</h1>"), "kind heading missing");
+            assert!(
+                html.contains("engine unavailable"),
+                "an unreachable cluster must say so instead of rendering a blank page"
+            );
+        }
+
+        #[tokio::test]
+        async fn every_catalogue_kind_has_a_served_path() {
+            for kind in CATALOGUE {
+                if kind.key == "events" {
+                    // Events has its own list surface at /events.
+                    continue;
+                }
+                let path = entry_path(kind.group, &kind.key);
+                let (status, html) = body_of(&path).await;
+                assert_eq!(status, StatusCode::OK, "{path} did not resolve");
+                assert!(
+                    html.contains(kind.label.as_ref()),
+                    "{path} does not name the {} it lists",
+                    kind.label
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn unknown_kind_path_is_not_found() {
+            let (status, _) = body_of("/nonsense/thing").await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
     }
 
     #[cfg(test)]
