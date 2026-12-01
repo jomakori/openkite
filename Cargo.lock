@@ -4056,6 +4056,7 @@ dependencies = [
  "axum",
  "dioxus",
  "dioxus-ssr",
+ "dioxus-web",
  "http-body-util",
  "k8s-openapi",
  "kube",
@@ -4063,10 +4064,13 @@ dependencies = [
  "openkite-engine-testkit",
  "openkite-ui",
  "serde",
+ "serde_json",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

@@ -46,7 +46,7 @@ pub const GROUP_ORDER: &[&str] = &[
 pub const OTHER_GROUP: &str = "Other";
 
 /// Sprite symbol a discovered kind falls back to when curation names no icon for it.
-pub const GENERIC_ICON: &str = "cube";
+pub const GENERIC_ICON: &str = "apps";
 
 /// The resource catalogue, in curated order.
 pub const CATALOGUE: &[CatalogueKind] = &[
@@ -233,7 +233,10 @@ pub fn group_slug(group: &str) -> String {
         .join("-")
 }
 
-fn entry_path(group: &str, key: &str) -> String {
+/// Builds a nav route for `key` under `group`. Public so callers outside the nav
+/// tree (the hydration client's `BoardAction::OpenKind` handler) can route to the
+/// same place the sidebar does without hand-building a URL.
+pub fn entry_path(group: &str, key: &str) -> String {
     format!("/{}/{}", group_slug(group), key)
 }
 
@@ -317,7 +320,7 @@ mod tests {
     use super::*;
 
     fn other_kind() -> CatalogueKind {
-        curated("widgets", "Widgets", "Widgets", "cube")
+        curated("widgets", "Widgets", "Widgets", "apps")
     }
 
     #[test]

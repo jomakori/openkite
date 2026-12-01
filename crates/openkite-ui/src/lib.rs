@@ -2,10 +2,12 @@
 
 pub mod access;
 pub mod actions_view;
+pub mod board;
 pub mod nav;
 pub mod shell;
 
 pub use access::{DeniedPanel, Permissions, Verb as AccessVerb};
+pub use board::{apply, Outcome};
 pub use nav::{
     build_nav, coverage_gaps, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS,
 };

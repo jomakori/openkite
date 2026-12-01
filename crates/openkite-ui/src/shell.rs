@@ -4,11 +4,6 @@ use dioxus::prelude::*;
 
 use crate::nav::{build_nav, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS};
 
-/// Token stylesheet for surfaces 1, 2 and 18.
-const CONSOLE_CSS: Asset = asset!("/assets/console.css");
-/// Sprite the nav and topbar icons reference.
-const ICONS: Asset = asset!("/assets/icons.svg");
-
 /// Per-kind row counts behind the nav badges; filled from counts frames, never from full rows.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Counts {
@@ -69,7 +64,7 @@ impl Connection {
 /// Icon reference into the console sprite.
 #[component]
 fn Icon(name: &'static str) -> Element {
-    let href = format!("{ICONS}#i-{name}");
+    let href = format!("#i-{name}");
     rsx! {
         svg { class: "icon", use { href: "{href}" } }
     }
@@ -133,7 +128,6 @@ pub fn AppShell(props: AppShellProps) -> Element {
     };
 
     rsx! {
-        document::Stylesheet { href: CONSOLE_CSS }
         div { class: "app",
             aside { class: "sidebar",
                 div { class: "brand",
@@ -208,7 +202,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         }
                     }
                 }
-                div { class: "page-body", {children} }
+                div { id: "page-body", class: "page-body", {children} }
             }
         }
     }

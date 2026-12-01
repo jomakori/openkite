@@ -1,7 +1,15 @@
 //! Process entry point for the browser shell.
+//!
+//! wasm32 never runs this binary (the hydration client is loaded as a
+//! `<script type="module">`, not spawned as a process), and `openkite_web::serve`
+//! is gated out of that target entirely, so the real `main` below is native-only;
+//! a stub keeps `cargo check --target wasm32-unknown-unknown` building the `[[bin]]`
+//! target without reaching axum/tokio.
 
+#[cfg(not(target_arch = "wasm32"))]
 use openkite_web::serve;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--version") {
@@ -22,3 +30,6 @@ async fn main() -> std::io::Result<()> {
 
     serve().await
 }
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}
