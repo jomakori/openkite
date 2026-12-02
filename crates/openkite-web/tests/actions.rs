@@ -97,21 +97,95 @@ async fn unknown_verb_is_rejected() {
     assert!(body["error"].as_str().unwrap().contains("frobnicate"));
 }
 
+// The demo fixture puts 3 of its 6 pods on `demo-a` (none owned, mirrored, or
+// carrying emptyDir/hostPath volumes), so draining it evicts all 3 and skips none.
 #[tokio::test]
-async fn drain_is_rejected_as_not_wired_yet() {
-    let (_apiserver, live) = live_with_access(&[("update", "", "pods")]).await;
+async fn drain_reaches_the_engine_and_evicts_the_nodes_pods() {
+    let (_apiserver, live) = live_with_access(&[("update", "", "nodes")]).await;
     let (status, body) = post_action(
         live,
         json!({
-            "group": "", "version": "v1", "plural": "pods",
-            "namespace": "demo", "name": "api-7d9f-abcde", "verb": "drain",
+            "group": "", "version": "v1", "plural": "nodes",
+            "name": "demo-a", "verb": "drain",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"].as_bool(), Some(true));
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains("drained 3 pods from node demo-a"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn drain_without_permission_is_refused_before_it_reaches_the_apiserver() {
+    let (apiserver, live) = live_with_access(&[]).await;
+    let pods_before = pods_on_node(&apiserver, "demo-a").await;
+    assert!(
+        !pods_before.is_empty(),
+        "scenario must schedule pods on demo-a for this test to mean anything"
+    );
+    let (status, body) = post_action(
+        live,
+        json!({
+            "group": "", "version": "v1", "plural": "nodes",
+            "name": "demo-a", "verb": "drain",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["ok"].as_bool(), Some(false));
+    let message = body["error"].as_str().unwrap();
+    assert!(message.contains("drain"), "{message}");
+    assert!(message.contains("demo-a"), "{message}");
+    // Nothing mutated: the node keeps every pod it had, so the denied drain never
+    // reached a cordon or an eviction. The access-review counter is not a usable
+    // assertion here — resolving the node's pods is itself a set of reviews.
+    assert_eq!(
+        pods_on_node(&apiserver, "demo-a").await,
+        pods_before,
+        "a refused drain must not evict anything from the node"
+    );
+}
+
+/// Names of the pods the fixture apiserver currently schedules onto `node`.
+async fn pods_on_node(apiserver: &FakeApiserver, node: &str) -> Vec<String> {
+    use k8s_openapi::api::core::v1::Pod;
+    use kube::Api;
+
+    let api: Api<Pod> = Api::all(apiserver.client());
+    let mut names: Vec<String> = api
+        .list(&Default::default())
+        .await
+        .expect("pods list")
+        .items
+        .into_iter()
+        .filter(|pod| pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref()) == Some(node))
+        .filter_map(|pod| pod.metadata.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn drain_without_a_node_name_is_a_bad_request() {
+    let (_apiserver, live) = live_with_access(&[("update", "", "nodes")]).await;
+    let (status, body) = post_action(
+        live,
+        json!({
+            "group": "", "version": "v1", "plural": "nodes",
+            "name": "", "verb": "drain",
         }),
     )
     .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["ok"].as_bool(), Some(false));
-    assert!(body["error"].as_str().unwrap().contains("not wired yet"));
+    assert!(body["error"].as_str().unwrap().contains("node"));
 }
 
 // Cordon patches a node directly and the fixtures apiserver serves PATCH for
