@@ -48,6 +48,41 @@ async fn overview_counts_the_seeded_cluster() {
     );
 }
 
+/// The pods nav badge on `/table` must read the cluster-wide count the overview
+/// endpoint reports, not the number of rows the table page itself renders — the two
+/// happen to agree on the seeded scenario, but the badge must be wired to the former.
+#[tokio::test]
+async fn table_nav_badge_pod_count_matches_overview_count() {
+    let live = Arc::new(fixtures::connect().await);
+    let expected_pods = *live
+        .overview()
+        .await
+        .counts
+        .get("pods")
+        .expect("overview counts the seeded pods");
+
+    let (status, body) = fetch(live, "/table").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let marker = "data-count=\"pods\"";
+    let marker_at = body
+        .find(marker)
+        .expect("pods nav badge carries data-count");
+    let after_marker = &body[marker_at + marker.len()..];
+    let open = after_marker.find('>').expect("badge attribute closes");
+    let rest = &after_marker[open + 1..];
+    let close = rest.find('<').expect("badge span has a closing tag");
+    let rendered: usize = rest[..close]
+        .trim()
+        .parse()
+        .expect("badge text is the pod count");
+
+    assert_eq!(
+        rendered, expected_pods,
+        "nav badge must show the overview's cluster-wide pod total, not the page's own row count"
+    );
+}
+
 #[tokio::test]
 async fn grouped_kinds_render_their_rows() {
     let live = Arc::new(fixtures::connect().await);

@@ -13,7 +13,6 @@
 //! dropping an unrecognised key (matching `wire::to_counts`'s fallback) or substituting
 //! a safe default value.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use openkite_ui::metrics::{MetricSource, MetricsView, Series, Threshold};
@@ -21,7 +20,6 @@ use openkite_ui::overview::{
     ArgoRow, Attention, CapacityGauge, EventRow, Group, Lane, NodeRow, OverviewData,
     OverviewLayout, ProblemRow, Size, WidgetId,
 };
-use openkite_ui::CATALOGUE;
 
 /// Serializable mirror of [`WidgetId`]. `Unknown` absorbs any tag this build does not
 /// recognise instead of failing to parse.
@@ -527,34 +525,6 @@ impl From<MetricsViewWire> for MetricsView {
     }
 }
 
-/// Looks up the `&'static` catalogue key behind a wire count key, the same fallback
-/// `wire::to_counts` uses: a kind with no curated match is dropped rather than leaked
-/// into a `'static` string that does not exist.
-fn static_count_key(key: &str) -> Option<&'static str> {
-    CATALOGUE.iter().find_map(|candidate| {
-        if candidate.key.as_ref() != key {
-            return None;
-        }
-        match &candidate.key {
-            Cow::Borrowed(static_key) => Some(*static_key),
-            Cow::Owned(_) => None,
-        }
-    })
-}
-
-fn counts_wire(counts: &BTreeMap<&'static str, usize>) -> BTreeMap<String, usize> {
-    counts
-        .iter()
-        .map(|(key, rows)| ((*key).to_owned(), *rows))
-        .collect()
-}
-
-fn counts_from_wire(wire: &BTreeMap<String, usize>) -> BTreeMap<&'static str, usize> {
-    wire.iter()
-        .filter_map(|(key, rows)| static_count_key(key).map(|key| (key, *rows)))
-        .collect()
-}
-
 /// Serializable mirror of [`OverviewData`]: everything the overview page renders from,
 /// with every `&'static str` field or key turned into an owned `String`.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Default)]
@@ -578,7 +548,7 @@ impl From<&OverviewData> for OverviewWire {
     fn from(data: &OverviewData) -> Self {
         OverviewWire {
             cluster: data.cluster.clone(),
-            counts: counts_wire(&data.counts),
+            counts: data.counts.clone(),
             pods_total: data.pods_total,
             pods_running: data.pods_running,
             pods_by_status: data.pods_by_status.clone(),
@@ -598,7 +568,7 @@ impl From<OverviewWire> for OverviewData {
     fn from(wire: OverviewWire) -> Self {
         OverviewData {
             cluster: wire.cluster,
-            counts: counts_from_wire(&wire.counts),
+            counts: wire.counts,
             pods_total: wire.pods_total,
             pods_running: wire.pods_running,
             pods_by_status: wire.pods_by_status,
@@ -775,7 +745,7 @@ mod tests {
             },
             ..OverviewData::default()
         };
-        data.counts.insert("pods", 12);
+        data.counts.insert("pods".to_owned(), 12);
         data
     }
 

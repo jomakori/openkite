@@ -568,7 +568,7 @@ pub struct ProblemRow {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct OverviewData {
     pub cluster: String,
-    pub counts: BTreeMap<&'static str, usize>,
+    pub counts: BTreeMap<String, usize>,
     pub pods_total: usize,
     pub pods_running: usize,
     pub pods_by_status: Vec<(String, usize)>,
