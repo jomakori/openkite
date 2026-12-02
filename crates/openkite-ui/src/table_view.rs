@@ -47,6 +47,13 @@ pub struct ResourceTableProps {
     /// Bands a trend reading is marked against. Defaults to the reference gauges' 70/85.
     #[props(default)]
     pub threshold: Threshold,
+    /// Page path the namespace chips point at, so each chip is a real link the console
+    /// script can turn into a server round-trip. Empty keeps the chips button-only.
+    #[props(default)]
+    pub path: String,
+    /// Cluster label named by the empty state when no namespace is selected.
+    #[props(default)]
+    pub scope: String,
 }
 
 /// Direction glyph for a column, empty when it is not the active sort column.

@@ -123,6 +123,11 @@ async fn drain_reaches_the_engine_and_evicts_the_nodes_pods() {
 #[tokio::test]
 async fn drain_without_permission_is_refused_before_it_reaches_the_apiserver() {
     let (apiserver, live) = live_with_access(&[]).await;
+    let pods_before = pods_on_node(&apiserver, "demo-a").await;
+    assert!(
+        !pods_before.is_empty(),
+        "scenario must schedule pods on demo-a for this test to mean anything"
+    );
     let (status, body) = post_action(
         live,
         json!({
@@ -137,9 +142,33 @@ async fn drain_without_permission_is_refused_before_it_reaches_the_apiserver() {
     let message = body["error"].as_str().unwrap();
     assert!(message.contains("drain"), "{message}");
     assert!(message.contains("demo-a"), "{message}");
-    // No cordon/evict call ever reached the apiserver: the only access review
-    // it answered is the one the denial itself required.
-    assert_eq!(apiserver.access_review_count(), 1);
+    // Nothing mutated: the node keeps every pod it had, so the denied drain never
+    // reached a cordon or an eviction. The access-review counter is not a usable
+    // assertion here — resolving the node's pods is itself a set of reviews.
+    assert_eq!(
+        pods_on_node(&apiserver, "demo-a").await,
+        pods_before,
+        "a refused drain must not evict anything from the node"
+    );
+}
+
+/// Names of the pods the fixture apiserver currently schedules onto `node`.
+async fn pods_on_node(apiserver: &FakeApiserver, node: &str) -> Vec<String> {
+    use k8s_openapi::api::core::v1::Pod;
+    use kube::Api;
+
+    let api: Api<Pod> = Api::all(apiserver.client());
+    let mut names: Vec<String> = api
+        .list(&Default::default())
+        .await
+        .expect("pods list")
+        .items
+        .into_iter()
+        .filter(|pod| pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref()) == Some(node))
+        .filter_map(|pod| pod.metadata.name)
+        .collect();
+    names.sort();
+    names
 }
 
 #[tokio::test]

@@ -4,10 +4,13 @@ use dioxus::prelude::*;
 
 use crate::nav::{build_nav, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS};
 
-/// Per-kind row counts behind the nav badges; filled from counts frames, never from full rows.
+/// Per-kind row counts behind the nav badges; filled from the cluster, never guessed.
+///
+/// Keys are owned because the sidebar shows discovered kinds as well as curated ones, so a
+/// count can arrive for a kind that has no `&'static str` spelling in this crate.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Counts {
-    counts: std::collections::BTreeMap<&'static str, usize>,
+    counts: std::collections::BTreeMap<String, usize>,
 }
 
 impl Counts {
@@ -17,13 +20,13 @@ impl Counts {
     }
 
     /// Adds one kind count.
-    pub fn with(mut self, kind: &'static str, rows: usize) -> Self {
-        self.counts.insert(kind, rows);
+    pub fn with(mut self, kind: &str, rows: usize) -> Self {
+        self.counts.insert(kind.to_owned(), rows);
         self
     }
 
     /// The whole map, for callers that hand counts on to a view.
-    pub fn as_map(&self) -> &std::collections::BTreeMap<&'static str, usize> {
+    pub fn as_map(&self) -> &std::collections::BTreeMap<String, usize> {
         &self.counts
     }
 
@@ -71,6 +74,9 @@ fn Icon(name: &'static str) -> Element {
 }
 
 /// One nav row; badges read the counts map instead of the row set.
+///
+/// Kind rows carry `data-swap-kind` so the console script can re-query just the page body
+/// instead of navigating; the `href` stays as the no-script fallback.
 #[component]
 fn NavRow(entry: NavEntry, count: usize, active: bool) -> Element {
     let class = if active {
@@ -78,15 +84,18 @@ fn NavRow(entry: NavEntry, count: usize, active: bool) -> Element {
     } else {
         "nav-item"
     };
+    let badge_kind = entry.badge_kind.clone().unwrap_or_default();
     rsx! {
         a {
             class: "{class}",
             href: "{entry.path}",
+            "data-swap-kind": "{badge_kind}",
+            "data-swap-label": "{entry.label}",
             aria_current: if active { "page" } else { "false" },
             Icon { name: entry.icon }
             span { "{entry.label}" }
             if entry.badge_kind.is_some() {
-                span { class: "nav-badge", "{count}" }
+                span { class: "nav-badge", "data-count": "{badge_kind}", "{count}" }
             }
         }
     }
