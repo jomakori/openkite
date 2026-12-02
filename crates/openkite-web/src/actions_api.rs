@@ -21,6 +21,8 @@ pub struct ActionRequest {
     pub plural: String,
     #[serde(default)]
     pub namespace: Option<String>,
+    /// Resource name; for `drain` this is the node the request drains.
+    #[serde(default)]
     pub name: String,
     pub verb: String,
     #[serde(default)]
