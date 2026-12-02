@@ -75,6 +75,17 @@ impl Row {
     }
 }
 
+/// Node a row's kebab menu should target for `drain`: only pods carry a node to
+/// evict, so every other kind's menu omits the Drain item (the JS gates on this
+/// attribute being non-empty).
+pub fn verb_menu_node<'a>(kind: &str, row: &'a Row) -> &'a str {
+    if kind == "pods" {
+        row.cell("node")
+    } else {
+        ""
+    }
+}
+
 pub const DEFAULT_COLUMNS: &[Column] = &[
     Column {
         id: "name",
@@ -543,6 +554,55 @@ pub fn effect_for(part: RowPart) -> RowEffect {
             RowEffect::Ignore
         }
     }
+}
+
+/// HTML attribute value escape (quotes, backslashes).
+fn escape_attr(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "&quot;")
+}
+
+/// Render one data row with a trailing kebab-menu button.
+pub fn render_row(
+    kind: &str,
+    plural: &str,
+    row: &Row,
+    ns: &str,
+) -> String {
+    let node = verb_menu_node(kind, row);
+    let name = match row.namespace.as_deref() {
+        Some(n) => format!("{}/{}", n, escape_attr(&row.id)),
+        None => escape_attr(&row.id),
+    };
+    if node.is_empty() {
+        format!(
+            "<tr class=\"{}\"><td>{}</td><td><button class=\"icon-btn row-kebab\" type=\"button\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-label=\"Row actions\" data-verb-menu data-plural=\"{}\" data-namespace=\"{}\" data-name=\"{}\"></button></td></tr>",
+            "row {} {}",
+            escape_attr(row.cell("status")),
+            plural,
+            escape_attr(ns),
+            name,
+        )
+    } else {
+        format!(
+            "<tr class=\"{}\"><td>{}</td><td><button class=\"icon-btn row-kebab\" type=\"button\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-label=\"Row actions\" data-verb-menu data-plural=\"{}\" data-namespace=\"{}\" data-name=\"{}\" data-node=\"{}\"></button></td></tr>",
+            "row {} {}",
+            escape_attr(row.cell("status")),
+            plural,
+            escape_attr(ns),
+            name,
+            escape_attr(node),
+        )
+    }
+}
+
+/// Table shell wrapping rows in a container with row-menu and confirm-dialog.
+pub fn table_shell(kind: &str, plural: &str, ns: &str, rows_html: String) -> String {
+    format!(
+        "<table class=\"table {}\">{}</table><div class=\"row-menu\" id=\"rowMenu\" role=\"menu\" hidden></div><div class=\"dlg-scrim\" id=\"dlgScrim\" hidden><div class=\"dlg\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"dlgTitle\"><h3 id=\"dlgTitle\"></h3><div class=\"dlg-body\" id=\"dlgBody\"></div><div class=\"dlg-actions\"><button class=\"btn btn-secondary\" type=\"button\" id=\"dlgCancel\">Cancel</button><button class=\"btn btn-primary\" type=\"button\" id=\"dlgOk\">Confirm</button></div></div></div>",
+        "table {} {}",
+        kind,
+        rows_html
+    )
 }
 
 #[cfg(test)]
