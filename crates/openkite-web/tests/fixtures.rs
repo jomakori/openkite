@@ -48,6 +48,46 @@ async fn overview_counts_the_seeded_cluster() {
     );
 }
 
+/// Regression for the fixture apiserver race: every concurrent `connect()` call must
+/// share the single server the module starts, not race to start (and drop) its own.
+/// `multi_thread` is required here — a `current_thread` runtime would serialize the
+/// connects and never reproduce the race the old check-then-set `OnceLock` had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_connects_share_one_apiserver() {
+    let handles: Vec<_> = (0..32)
+        .map(|_| {
+            tokio::spawn(async {
+                let live = fixtures::connect().await;
+                let base_url = fixtures::base_url().await;
+                (base_url, live)
+            })
+        })
+        .collect();
+
+    let mut base_urls = Vec::with_capacity(32);
+    let mut lives = Vec::with_capacity(32);
+    for handle in handles {
+        let (base_url, live) = handle.await.expect("connect task panicked");
+        base_urls.push(base_url);
+        lives.push(live);
+    }
+
+    let first = base_urls[0].clone();
+    assert!(
+        base_urls.iter().all(|url| url == &first),
+        "every concurrent connect() must land on the same fixture apiserver, got {base_urls:?}"
+    );
+
+    for live in lives {
+        let (status, body) = fetch(Arc::new(live), "/table").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("api-7d9f-abcde"),
+            "seeded pod missing from the table on one of the 32 concurrent connections"
+        );
+    }
+}
+
 #[tokio::test]
 async fn grouped_kinds_render_their_rows() {
     let live = Arc::new(fixtures::connect().await);
