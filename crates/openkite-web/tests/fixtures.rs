@@ -110,3 +110,35 @@ async fn grouped_kinds_render_their_rows() {
         );
     }
 }
+
+#[tokio::test]
+async fn table_rows_carry_the_action_menu_and_its_script() {
+    let live = Arc::new(fixtures::connect().await);
+    let (status, body) = fetch(live, "/table").await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert!(
+        body.contains("data-verb-menu=\"true\""),
+        "no row carries a kebab that opens the action menu"
+    );
+    assert!(
+        body.contains("data-plural=\"pods\""),
+        "the kebab does not name the kind it would act on"
+    );
+    assert!(
+        body.contains("data-node=\""),
+        "pod rows do not carry the node a drain would target"
+    );
+    assert!(
+        body.contains("id=\"rowMenu\""),
+        "the page has no menu container for the kebab to fill"
+    );
+    assert!(
+        body.contains("id=\"dlgScrim\""),
+        "the page has no confirmation dialog"
+    );
+    assert!(
+        body.contains("<script id=\"openkite-actions\">"),
+        "the page serves the menu markup but no script to drive it"
+    );
+}
