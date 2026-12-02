@@ -152,7 +152,17 @@ mod server {
         let connection = state.live.connection();
         let cluster = state.live.cluster();
         let permissions = state.live.permissions("", "pods", None).await;
-        Html(render_table(rows, kinds, connection, cluster, permissions))
+        // Nav badges show real cluster-wide counts (pods/deployments/events/namespaces/
+        // nodes), not just this page's own row count.
+        let counts = counts_from_data(&state.live.overview().await);
+        Html(render_table(
+            rows,
+            kinds,
+            connection,
+            cluster,
+            permissions,
+            counts,
+        ))
     }
 
     /// Events page query: `?uid=<object uid>` scopes the list to one involved object, the same
@@ -497,8 +507,8 @@ mod server {
         connection: Connection,
         cluster: String,
         permissions: openkite_ui::access::Permissions,
+        counts: Counts,
     ) -> String {
-        let counts = Counts::new().with("pods", rows.len());
         let props_script = wire::props_script(&wire::shell_props(
             &counts,
             &kinds,
@@ -511,7 +521,7 @@ mod server {
             TablePageProps {
                 rows,
                 kinds,
-                cluster,
+                cluster: cluster.clone(),
                 connection,
                 permissions,
             },
