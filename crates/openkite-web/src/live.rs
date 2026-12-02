@@ -13,7 +13,10 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::api::{Api, ListParams};
 use kube::core::discovery::v2::GroupVersionKind as DiscoveryGvk;
 use kube::core::{ApiResource, DynamicObject, GroupVersionKind};
-use openkite_engine::actions::{Actions, DeleteRequest, Propagation};
+use openkite_engine::actions::{
+    ActionError, Actions, DeleteRequest, DrainOptions, DrainStep, DrainTarget, Propagation,
+    SkipReason,
+};
 use openkite_engine::catalogue::{columns_for, CatalogueEntry};
 use openkite_engine::Engine;
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
@@ -351,7 +354,30 @@ impl Live {
                 actions.cordon(&request.name, true).await?;
                 Ok(format!("cordon {kind} '{}' requested", request.name))
             }
-            "drain" => Err(ActionFailure::bad_request("drain is not wired yet")),
+            "drain" => {
+                let node = request.name.trim().to_owned();
+                if node.is_empty() {
+                    return Err(ActionFailure::bad_request(
+                        "drain requires the node name in `name`",
+                    ));
+                }
+                // Read first: a failed list leaves the cluster exactly as it was.
+                let pods = list_all::<Pod>(engine.client())
+                    .await
+                    .map_err(ActionError::Request)?;
+                let targets: Vec<DrainTarget> = pods
+                    .iter()
+                    .filter(|pod| {
+                        pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref())
+                            == Some(node.as_str())
+                    })
+                    .map(drain_target)
+                    .collect();
+                // `kubectl drain` order: the node stops taking pods before its pods leave.
+                actions.cordon(&node, true).await?;
+                let plan = actions.drain(&targets, &DrainOptions::default()).await?;
+                Ok(drain_message(&node, &plan))
+            }
             other => Err(ActionFailure::bad_request(format!(
                 "unknown verb '{other}'"
             ))),
@@ -457,6 +483,81 @@ impl Live {
                 degraded: Some(format!("{kind_key} query failed or timed out")),
             },
         }
+    }
+}
+
+/// What a drain needs to know about one pod, read off the pod itself.
+fn drain_target(pod: &Pod) -> DrainTarget {
+    let mut target = DrainTarget::new(
+        pod.metadata.name.clone().unwrap_or_default(),
+        pod.metadata.namespace.clone().unwrap_or_default(),
+    );
+    if let Some(owner) = pod
+        .metadata
+        .owner_references
+        .as_ref()
+        .and_then(|owners| owners.first())
+    {
+        target = target.owned_by(owner.kind.clone());
+    }
+    let volumes = pod.spec.as_ref().and_then(|spec| spec.volumes.as_ref());
+    if volumes.is_some_and(|volumes| volumes.iter().any(|volume| volume.empty_dir.is_some())) {
+        target = target.with_empty_dir();
+    }
+    // A pod mounting the node's own filesystem cannot follow itself elsewhere. kubelet
+    // mirrors carry the annotation instead of an owner, so they read as unmanaged pods.
+    if volumes.is_some_and(|volumes| volumes.iter().any(|volume| volume.host_path.is_some())) {
+        target = target.with_local_storage();
+    }
+    if pod
+        .metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|annotations| annotations.contains_key("kubernetes.io/config.mirror"))
+    {
+        target = target.as_mirror();
+    }
+    target
+}
+
+/// The toast a finished drain shows: how many pods left, and what stayed behind.
+fn drain_message(node: &str, plan: &[(String, DrainStep)]) -> String {
+    let mut evicted = 0usize;
+    let mut skips: Vec<(SkipReason, usize)> = Vec::new();
+    for (_, step) in plan {
+        match step {
+            DrainStep::Evict => evicted += 1,
+            DrainStep::Skip(reason) => match skips.iter_mut().find(|(seen, _)| seen == reason) {
+                Some((_, count)) => *count += 1,
+                None => skips.push((*reason, 1)),
+            },
+        }
+    }
+    let mut message = format!(
+        "drained {evicted} {} from node {node}",
+        if evicted == 1 { "pod" } else { "pods" }
+    );
+    if !skips.is_empty() {
+        let skipped: Vec<String> = skips
+            .iter()
+            .map(|(reason, count)| format!("{count} {}", skip_noun(*reason, *count)))
+            .collect();
+        message.push_str(&format!(", skipped {}", skipped.join(", ")));
+    }
+    message
+}
+
+/// How one skip reason is named in the toast, singular for a count of one.
+fn skip_noun(reason: SkipReason, count: usize) -> &'static str {
+    match (reason, count == 1) {
+        (SkipReason::DaemonSet, true) => "DaemonSet pod",
+        (SkipReason::DaemonSet, false) => "DaemonSet pods",
+        (SkipReason::MirrorPod, true) => "mirror pod",
+        (SkipReason::MirrorPod, false) => "mirror pods",
+        (SkipReason::EmptyDirData, true) => "pod holding emptyDir data",
+        (SkipReason::EmptyDirData, false) => "pods holding emptyDir data",
+        (SkipReason::LocalStorage, true) => "pod mounting local storage",
+        (SkipReason::LocalStorage, false) => "pods mounting local storage",
     }
 }
 
