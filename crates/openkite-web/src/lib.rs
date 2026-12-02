@@ -6,6 +6,8 @@ pub mod wire;
 pub mod wire_overview;
 pub use shell_root::ShellRoot;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod actions_api;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod assets;
 #[cfg(all(not(target_arch = "wasm32"), feature = "fixtures"))]
 pub mod fixtures;
@@ -34,7 +36,7 @@ mod server {
         extract::{Path, Query, State},
         http::{header, StatusCode},
         response::{Html, IntoResponse, Response},
-        routing::get,
+        routing::{get, post},
         Router,
     };
     use dioxus::prelude::*;
@@ -87,7 +89,17 @@ mod server {
             .route("/styles/charts.css", get(chart_styles));
         #[cfg(feature = "hydrate")]
         let router = router.route("/assets/{*path}", get(assets::serve));
-        router.fallback(not_found).with_state(AppState { live })
+        // The action route has its own, narrower state (`Arc<Live>`, not the whole
+        // `AppState`) so `openkite-web/src/actions_api.rs` stays decoupled from this
+        // module's page-rendering state; both halves erase their state via
+        // `with_state` before merging back into one `Router`.
+        let actions = Router::new()
+            .route("/api/actions", post(crate::actions_api::act))
+            .with_state(Arc::clone(&live));
+        router
+            .fallback(not_found)
+            .with_state(AppState { live })
+            .merge(actions)
     }
 
     /// Serve until the process receives SIGTERM or Ctrl-C.

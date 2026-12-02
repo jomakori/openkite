@@ -13,6 +13,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::api::{Api, ListParams};
 use kube::core::discovery::v2::GroupVersionKind as DiscoveryGvk;
 use kube::core::{ApiResource, DynamicObject, GroupVersionKind};
+use openkite_engine::actions::{Actions, DeleteRequest, Propagation};
 use openkite_engine::catalogue::{columns_for, CatalogueEntry};
 use openkite_engine::Engine;
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
@@ -22,6 +23,8 @@ use openkite_ui::overview::{
 use openkite_ui::shell::{Connection, Counts};
 use openkite_ui::table::Row;
 use openkite_ui::{CatalogueKind, CATALOGUE};
+
+use crate::actions_api::{ActionFailure, ActionRequest};
 
 /// Budget for any single cluster list call; a slower query yields an empty result, not a hang.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -248,6 +251,110 @@ impl Live {
                 tracing::warn!(%error, resource, "authorization review failed; showing controls");
                 openkite_ui::access::Permissions::default()
             }
+        }
+    }
+
+    /// Runs one gated workload action: the access review decides first.
+    pub async fn act(&self, request: &ActionRequest) -> Result<String, ActionFailure> {
+        let Live::Connected(engine) = self else {
+            return Err(ActionFailure::upstream("engine unavailable"));
+        };
+
+        let kind = match engine.catalogue().await {
+            Ok(snapshot) => snapshot
+                .catalogue
+                .entries
+                .iter()
+                .find(|entry| entry.group == request.group && entry.plural == request.plural)
+                .map(|entry| entry.kind.clone())
+                .unwrap_or_else(|| crate::actions_api::guess_kind(&request.plural)),
+            Err(_) => crate::actions_api::guess_kind(&request.plural),
+        };
+
+        let ui_verb = openkite_ui::access::verb_for_action(&request.verb);
+        let permissions = self
+            .permissions(
+                &request.group,
+                &request.plural,
+                request.namespace.as_deref(),
+            )
+            .await;
+        if !permissions.allows(ui_verb) {
+            let scope = request
+                .namespace
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "cluster scope".to_owned());
+            return Err(ActionFailure::forbidden(format!(
+                "{verb} {kind} '{name}' is not permitted: no rule allows {verb} on {group}/{plural} in {scope}",
+                verb = request.verb,
+                kind = kind,
+                name = request.name,
+                group = request.group,
+                plural = request.plural,
+                scope = scope,
+            )));
+        }
+
+        let resource = ApiResource {
+            group: request.group.clone(),
+            version: request.version.clone(),
+            api_version: if request.group.is_empty() {
+                request.version.clone()
+            } else {
+                format!("{}/{}", request.group, request.version)
+            },
+            kind: kind.clone(),
+            plural: request.plural.clone(),
+        };
+        let actions = Actions::new(engine.client());
+
+        match request.verb.as_str() {
+            "delete" => {
+                let propagation = match request.propagation.as_deref() {
+                    Some("foreground") => Propagation::Foreground,
+                    Some("orphan") => Propagation::Orphan,
+                    _ => Propagation::Background,
+                };
+                let delete_request = DeleteRequest {
+                    name: request.name.clone(),
+                    typed: request.typed.clone().unwrap_or_default(),
+                    propagation,
+                };
+                actions
+                    .delete(&resource, request.namespace.as_deref(), &delete_request)
+                    .await?;
+                Ok(format!("delete {kind} '{}' requested", request.name))
+            }
+            "scale" => {
+                let namespace = request
+                    .namespace
+                    .as_deref()
+                    .ok_or_else(|| ActionFailure::bad_request("scale requires a namespace"))?;
+                let replicas = request
+                    .replicas
+                    .ok_or_else(|| ActionFailure::bad_request("scale requires replicas"))?;
+                actions
+                    .scale(&resource, namespace, &request.name, replicas)
+                    .await?;
+                Ok(format!("scale {kind} '{}' requested", request.name))
+            }
+            "restart" => {
+                let namespace = request
+                    .namespace
+                    .as_deref()
+                    .ok_or_else(|| ActionFailure::bad_request("restart requires a namespace"))?;
+                actions.restart(&resource, namespace, &request.name).await?;
+                Ok(format!("restart {kind} '{}' requested", request.name))
+            }
+            "cordon" => {
+                actions.cordon(&request.name, true).await?;
+                Ok(format!("cordon {kind} '{}' requested", request.name))
+            }
+            "drain" => Err(ActionFailure::bad_request("drain is not wired yet")),
+            other => Err(ActionFailure::bad_request(format!(
+                "unknown verb '{other}'"
+            ))),
         }
     }
 
