@@ -401,8 +401,21 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                                 on_open: open,
                                 on_state: emit,
                                 threshold: props.threshold,
+                                kind: props.kind.clone(),
                             }
                         }
+                    }
+                }
+            }
+
+            div { class: "row-menu", id: "rowMenu", role: "menu", hidden: true }
+            div { class: "dlg-scrim", id: "dlgScrim", hidden: true,
+                div { class: "dlg", role: "dialog", "aria-modal": "true", "aria-labelledby": "dlgTitle",
+                    h3 { id: "dlgTitle" }
+                    div { class: "dlg-body", id: "dlgBody" }
+                    div { class: "dlg-actions",
+                        button { class: "btn btn-secondary", r#type: "button", id: "dlgCancel", "Cancel" }
+                        button { class: "btn btn-primary", r#type: "button", id: "dlgOk", "Confirm" }
                     }
                 }
             }
@@ -433,6 +446,9 @@ pub struct RowViewProps {
     pub on_state: EventHandler<TableState>,
     #[props(default)]
     pub threshold: Threshold,
+    /// Catalogue kind, so a row's action menu can decide what it may target.
+    #[props(default)]
+    pub kind: String,
 }
 
 #[allow(non_snake_case)]
@@ -464,6 +480,10 @@ fn RowView(props: RowViewProps) -> Element {
     let orb = row.cells.get("orb").cloned().unwrap_or_default();
     let icon = format!("#i-{}", props.icon);
     let name = row.name.clone();
+    let menu_plural = props.kind.clone();
+    let menu_namespace = row.namespace.clone().unwrap_or_default();
+    let menu_node = crate::table::verb_menu_node(&props.kind, &row).to_string();
+    let menu_name = row.name.clone();
 
     rsx! {
         tr {
@@ -567,9 +587,16 @@ fn RowView(props: RowViewProps) -> Element {
                 button {
                     r#type: "button",
                     class: "row-act",
+                    "data-row-kebab": "true",
                     "data-part": "action",
+                    "data-verb-menu": "true",
+                    "data-plural": "{menu_plural}",
+                    "data-namespace": "{menu_namespace}",
+                    "data-name": "{menu_name}",
+                    "data-node": "{menu_node}",
                     "aria-label": "Actions for {name}",
                     "aria-haspopup": "menu",
+                    "aria-expanded": "false",
                     onclick: move |event| {
                         event.stop_propagation();
                     },

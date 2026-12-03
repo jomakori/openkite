@@ -75,6 +75,17 @@ impl Row {
     }
 }
 
+/// Node a row's kebab menu should target for `drain`: only pods carry a node to
+/// evict, so every other kind's menu omits the Drain item (the JS gates on this
+/// attribute being non-empty).
+pub fn verb_menu_node<'a>(kind: &str, row: &'a Row) -> &'a str {
+    if kind == "pods" {
+        row.cell("node")
+    } else {
+        ""
+    }
+}
+
 pub const DEFAULT_COLUMNS: &[Column] = &[
     Column {
         id: "name",

@@ -3,6 +3,7 @@
 
 mod shell_root;
 pub mod wire;
+pub mod wire_actions;
 pub mod wire_overview;
 pub use shell_root::ShellRoot;
 #[cfg(not(target_arch = "wasm32"))]
@@ -531,7 +532,7 @@ mod server {
             "openkite · Pods",
             dioxus_ssr::render(&dom),
             &props_script,
-            "",
+            &crate::wire_actions::actions_script(),
         )
     }
 
@@ -578,7 +579,7 @@ mod server {
             &format!("openkite · {label}"),
             dioxus_ssr::render(&dom),
             &props_script,
-            "",
+            &crate::wire_actions::actions_script(),
         )
     }
 
