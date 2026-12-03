@@ -175,6 +175,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                     }
                 }
             }
+            button { class: "sidebar-backdrop", r#type: "button", aria_label: "Close navigation" }
             main { class: "main",
                 header { class: "topbar",
                     button { class: "icon-btn menu-toggle", r#type: "button", aria_label: "Toggle navigation",
@@ -213,13 +214,54 @@ pub fn AppShell(props: AppShellProps) -> Element {
                 }
                 div { id: "page-body", class: "page-body", {children} }
             }
+            nav { class: "bottom-nav", aria_label: "Mobile navigation",
+                div { class: "bottom-tabs",
+                    a { class: tab_class(!is_workloads(&active_path) && !active_path.starts_with("/argocd"), ""), href: "/",
+                        Icon { name: "kite" }
+                        span { "Overview" }
+                    }
+                    a { class: tab_class(is_workloads(&active_path), ""), href: "/table",
+                        Icon { name: "workloads" }
+                        span { "Workloads" }
+                    }
+                    a { class: tab_class(active_path.starts_with("/argocd"), " argo"), href: "/argocd",
+                        Icon { name: "argo" }
+                        span { "Argo CD" }
+                    }
+                }
+            }
         }
+    }
+}
+
+/// True on the views the Workloads tab stands for; every other non-Argo view is Overview.
+fn is_workloads(active_path: &str) -> bool {
+    active_path == "/table" || active_path.starts_with("/workloads")
+}
+
+/// Class for one mobile tab: `bottom-tab` plus `active` when it names the current view.
+fn tab_class(active: bool, extra: &str) -> String {
+    if active {
+        format!("bottom-tab active{extra}")
+    } else {
+        format!("bottom-tab{extra}")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_open_view_tab_is_active() {
+        assert_eq!(tab_class(true, " argo"), "bottom-tab active argo");
+        assert_eq!(tab_class(false, ""), "bottom-tab");
+        assert!(is_workloads("/workloads/pods"));
+        assert!(is_workloads("/table"));
+        assert!(!is_workloads("/overview"));
+        assert!(!is_workloads("/cluster/events"));
+        assert!(!is_workloads("/argocd"));
+    }
 
     #[test]
     fn counts_read_missing_kinds_as_zero() {
