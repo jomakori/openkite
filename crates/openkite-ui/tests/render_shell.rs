@@ -37,9 +37,19 @@ fn shell_renders_every_surface_anchor() {
         "class=\"cluster-btn\"",
         "class=\"nav\"",
         "class=\"nav-section\"",
-        "class=\"nav-title\"",
-        "class=\"nav-item",
+        "class=\"nav-group\"",
+        "class=\"nav-grid\"",
+        "class=\"nav-tile",
         "class=\"nav-badge\"",
+        "class=\"sidebar-footer\"",
+        "class=\"foot-row\"",
+        "class=\"foot-meta\"",
+        "class=\"profile-btn\"",
+        "class=\"profile-text\"",
+        "class=\"version\"",
+        "class=\"status-line\"",
+        "class=\"bottom-nav\"",
+        "class=\"bottom-tab",
         "class=\"topbar\"",
         "class=\"breadcrumbs\"",
         "class=\"crumb-cluster\"",
@@ -52,16 +62,72 @@ fn shell_renders_every_surface_anchor() {
 }
 
 #[test]
-fn shell_renders_one_nav_row_per_catalogue_kind() {
+fn nav_sections_are_a_group_header_over_a_tile_grid() {
+    let html = render("/workloads/pods", Counts::new());
+    // Header button, then the grid that follows it in the markup the collapse script reads.
+    let group = html
+        .find("class=\"nav-group\"")
+        .expect("a nav group header");
+    let grid = html.find("class=\"nav-grid\"").expect("a nav tile grid");
+    assert!(group < grid, "the group header comes before its grid");
+    assert!(
+        html.contains("aria-expanded=\"true\""),
+        "the group header states whether it is open"
+    );
+    assert!(
+        html.contains("#i-chevron"),
+        "the group header carries the chevron the sheet rotates"
+    );
+}
+
+#[test]
+fn the_footer_is_two_rows_and_still_reports_the_connection() {
+    let html = render("/workloads/pods", Counts::new());
+    let row = html.find("class=\"foot-row\"").expect("a profile row");
+    let meta = html.find("class=\"foot-meta\"").expect("a meta row");
+    assert!(row < meta, "the profile row sits above the meta row");
+    assert!(html.contains("class=\"avatar sm\""), "the cluster avatar");
+    assert!(
+        html.contains("#i-settings"),
+        "the footer keeps its settings control"
+    );
+    assert!(
+        html.contains("Watching cluster"),
+        "the footer still names the watch state"
+    );
+    assert!(
+        html.contains("class=\"dot ok\""),
+        "the footer still carries the connection tone"
+    );
+}
+
+#[test]
+fn every_bottom_tab_pairs_an_icon_with_a_label() {
+    let html = render("/workloads/pods", Counts::new());
+    let tabs = html.matches("<a class=\"bottom-tab").count();
+    assert_eq!(tabs, 3, "three tabs in the mockup's order: {html}");
+    for label in ["Workloads", "Argo CD", "Console"] {
+        assert!(
+            html.contains(&format!("<span>{label}</span>")),
+            "missing tab label {label}"
+        );
+    }
+    for icon in ["#i-workloads", "#i-argo", "#i-dock"] {
+        assert!(html.contains(icon), "missing tab icon {icon}");
+    }
+}
+
+#[test]
+fn shell_renders_one_nav_tile_per_catalogue_kind() {
     let html = render("/overview", Counts::new());
     for kind in CATALOGUE {
         assert!(
             html.contains(&format!(
-                "class=\"nav-item\" href=\"/{}/{}\"",
+                "class=\"nav-tile\" href=\"/{}/{}\"",
                 kind.group.to_lowercase().replace(' ', "-"),
                 kind.key.as_ref()
             )),
-            "missing nav row for {}",
+            "missing nav tile for {}",
             kind.key.as_ref()
         );
     }
@@ -74,8 +140,8 @@ fn badges_come_from_counts_not_from_rows() {
     assert!(html.contains(">12<"), "pod badge missing");
     assert!(html.contains(">3<"), "secret badge missing");
     assert!(
-        html.contains(">0<"),
-        "kinds without a frame must render zero"
+        !html.contains(">0<"),
+        "a kind with no count renders no badge, not a zero"
     );
 }
 

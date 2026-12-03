@@ -376,6 +376,9 @@ body.ov-dragging{user-select:none;-webkit-user-select:none;cursor:grabbing}
 .nav-section.argo .nav-tile.active .icon{color:var(--argo)}
 .nt-l{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nav-tile .nav-badge{position:absolute;top:4px;right:4px;margin:0;min-width:0;padding:0 5px;font-size:9.5px;line-height:15px}
+/* The shell keeps tiles as anchors so navigation survives without the hydrate script; the
+   button base supplies flex/centring for the reference's buttons, so anchors get it here. */
+a.nav-tile{display:flex;align-items:center;justify-content:center;text-decoration:none}
 
 
 .ns-pill{display:inline-flex;align-items:center;flex:0 0 auto;margin-left:auto;margin-right:4px;border:1px solid color-mix(in oklab,var(--accent) 55%, var(--border));border-radius:99px;background:color-mix(in oklab,var(--accent) 12%, var(--mix));overflow:hidden}

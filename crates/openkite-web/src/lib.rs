@@ -310,8 +310,9 @@ mod server {
                 children: rsx! {
                     div { class: "page-head",
                         div {
+                            div { class: "eyebrow", "Workloads" }
                             h1 { "Pods" }
-                            p { "All pods in {props.cluster}" }
+                            p { class: "page-sub", "All pods in {props.cluster}" }
                         }
                     }
                     ResourceTable {
@@ -352,6 +353,11 @@ mod server {
         let counts = Counts::new();
         let state = TableState::default();
         let subtitle = format!("All {} in {}", props.label.to_lowercase(), props.cluster);
+        let eyebrow = props
+            .kinds
+            .iter()
+            .find(|kind| kind.key == props.kind)
+            .map(|kind| kind.group.to_string());
         rsx! {
             AppShell {
                 counts,
@@ -362,8 +368,11 @@ mod server {
                 children: rsx! {
                     div { class: "page-head",
                         div {
+                            if let Some(group) = eyebrow.clone() {
+                                div { class: "eyebrow", "{group}" }
+                            }
                             h1 { "{props.label}" }
-                            p { "{subtitle}" }
+                            p { class: "page-sub", "{subtitle}" }
                         }
                     }
                     if let Some(reason) = props.degraded.clone() {
@@ -412,8 +421,9 @@ mod server {
                 children: rsx! {
                     div { class: "page-head",
                         div {
+                            div { class: "eyebrow", "Cluster" }
                             h1 { "Events" }
-                            p { "{subtitle}" }
+                            p { class: "page-sub", "{subtitle}" }
                         }
                     }
                     if props.rows.is_empty() {

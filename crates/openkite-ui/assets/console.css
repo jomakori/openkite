@@ -299,6 +299,8 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{
   font-weight:600;
 }
 .view{display:none;padding:20px}
+/* Pages render into .page-body here rather than a .view section, so it carries the same inset. */
+.page-body{padding:20px}
 .view.active{display:block}
 .page-head{
   display:flex;
@@ -686,6 +688,9 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{
   height:100%;
 }
 .bottom-tab{
+  display:flex;
+  align-items:center;
+  justify-content:center;
   flex-direction:column;
   gap:3px;
   min-height:66px;
@@ -697,6 +702,8 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{
 .bottom-tab.active{color:var(--fg)}
 .bottom-tab.active .icon{color:var(--accent)}
 .bottom-tab.argo.active .icon{color:var(--argo)}
+/* Tabs are anchors in the shell: drop the browser's underline, keep the sheet's flex column. */
+a.bottom-tab{text-decoration:none}
 .sidebar-backdrop,.inspector-scrim{--scrim-tint:rgba(15,23,42,0.18)}
 [data-appearance="dark"] .sidebar-backdrop,[data-appearance="dark"] .inspector-scrim,
 [data-theme="dark"] .sidebar-backdrop,[data-theme="dark"] .inspector-scrim{--scrim-tint:rgba(15,23,42,0.32)}
@@ -864,6 +871,7 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{
   .app-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .topbar{padding-left:12px;padding-right:16px}
   .view{padding:16px}
+  .page-body{padding:16px}
 }
 
 
@@ -896,6 +904,7 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{
   .breadcrumbs{font-size:11px}
   .breadcrumbs .crumb-hide{display:none}
   .view{padding:14px 12px 12px}
+  .page-body{padding:14px 12px 12px}
   .page-head{flex-direction:column;align-items:stretch;gap:12px}
   .page-actions{width:100%}
   .page-actions .btn{flex:1}
@@ -1823,6 +1832,9 @@ body.ov-dragging{user-select:none;-webkit-user-select:none;cursor:grabbing}
 .nav-section.argo .nav-tile.active .icon{color:var(--argo)}
 .nt-l{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nav-tile .nav-badge{position:absolute;top:4px;right:4px;margin:0;min-width:0;padding:0 5px;font-size:9.5px;line-height:15px}
+/* The shell keeps tiles as anchors so navigation survives without the hydrate script; the
+   button base supplies flex/centring for the reference's buttons, so anchors get it here. */
+a.nav-tile{display:flex;align-items:center;justify-content:center;text-decoration:none}
 
 
 .ns-pill{display:inline-flex;align-items:center;flex:0 0 auto;margin-left:auto;margin-right:4px;border:1px solid color-mix(in oklab,var(--accent) 55%, var(--border));border-radius:99px;background:color-mix(in oklab,var(--accent) 12%, var(--mix));overflow:hidden}
