@@ -586,7 +586,8 @@ fn RowView(props: RowViewProps) -> Element {
                 }
                 button {
                     r#type: "button",
-                    class: "row-act row-kebab",
+                    class: "row-act",
+                    "data-row-kebab": "true",
                     "data-part": "action",
                     "data-verb-menu": "true",
                     "data-plural": "{menu_plural}",

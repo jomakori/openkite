@@ -81,7 +81,7 @@ pub fn actions_script() -> String {
   }
 
   document.addEventListener('click', function (event) {
-    var button = event.target.closest ? event.target.closest('.row-kebab') : null;
+    var button = event.target.closest ? event.target.closest('[data-row-kebab]') : null;
     if (button) {
       event.preventDefault();
       event.stopPropagation();
