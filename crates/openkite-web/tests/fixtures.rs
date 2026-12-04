@@ -177,3 +177,44 @@ async fn table_rows_carry_the_action_menu_and_its_script() {
         "the page serves the menu markup but no script to drive it"
     );
 }
+
+#[tokio::test]
+async fn every_page_carries_the_mobile_drawer_and_tab_bar() {
+    let live = Arc::new(fixtures::connect().await);
+    for path in ["/", "/table", "/argocd"] {
+        let (status, body) = fetch(live.clone(), path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(
+            body.contains("class=\"sidebar-backdrop\""),
+            "{path} has no scrim for the drawer to sit on"
+        );
+        assert!(
+            body.contains("class=\"bottom-nav\""),
+            "{path} serves no phone tab bar"
+        );
+        assert!(
+            body.contains("<script id=\"openkite-shell\">"),
+            "{path} renders the drawer button but nothing to open it"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_phone_tab_bar_marks_the_open_view() {
+    let live = Arc::new(fixtures::connect().await);
+    let (_, overview) = fetch(live.clone(), "/").await;
+    assert!(
+        overview.contains("class=\"bottom-tab active\" href=\"/\""),
+        "the overview tab is not marked on the overview page"
+    );
+    let (_, table) = fetch(live.clone(), "/table").await;
+    assert!(
+        table.contains("class=\"bottom-tab active\" href=\"/table\""),
+        "the workloads tab is not marked while a workload table is open"
+    );
+    let (_, argo) = fetch(live, "/argocd").await;
+    assert!(
+        argo.contains("class=\"bottom-tab active argo\" href=\"/argocd\""),
+        "the Argo tab is not marked on the Argo view"
+    );
+}

@@ -5,6 +5,7 @@ mod shell_root;
 pub mod wire;
 pub mod wire_actions;
 pub mod wire_overview;
+pub mod wire_shell;
 pub use shell_root::ShellRoot;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod actions_api;
@@ -309,8 +310,9 @@ mod server {
                 children: rsx! {
                     div { class: "page-head",
                         div {
+                            div { class: "eyebrow", "Workloads" }
                             h1 { "Pods" }
-                            p { "All pods in {props.cluster}" }
+                            p { class: "page-sub", "All pods in {props.cluster}" }
                         }
                     }
                     ResourceTable {
@@ -351,6 +353,11 @@ mod server {
         let counts = Counts::new();
         let state = TableState::default();
         let subtitle = format!("All {} in {}", props.label.to_lowercase(), props.cluster);
+        let eyebrow = props
+            .kinds
+            .iter()
+            .find(|kind| kind.key == props.kind)
+            .map(|kind| kind.group.to_string());
         rsx! {
             AppShell {
                 counts,
@@ -361,8 +368,11 @@ mod server {
                 children: rsx! {
                     div { class: "page-head",
                         div {
+                            if let Some(group) = eyebrow.clone() {
+                                div { class: "eyebrow", "{group}" }
+                            }
                             h1 { "{props.label}" }
-                            p { "{subtitle}" }
+                            p { class: "page-sub", "{subtitle}" }
                         }
                     }
                     if let Some(reason) = props.degraded.clone() {
@@ -411,8 +421,9 @@ mod server {
                 children: rsx! {
                     div { class: "page-head",
                         div {
+                            div { class: "eyebrow", "Cluster" }
                             h1 { "Events" }
-                            p { "{subtitle}" }
+                            p { class: "page-sub", "{subtitle}" }
                         }
                     }
                     if props.rows.is_empty() {
@@ -457,13 +468,14 @@ mod server {
         body = body.replace(&format!("{UI_CRATE_DIR}/assets/icons.svg#"), "#");
         body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
         let script_tag = assets::script_tag();
+        let shell_script = crate::wire_shell::shell_script();
         let props_block = if overview_script.is_empty() {
             format!("{props_script}\n")
         } else {
             format!("{props_script}\n{overview_script}\n")
         };
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{script_tag}\n</body>\n</html>\n"
         )
     }
 
@@ -720,7 +732,7 @@ mod server {
             let body = page.into_body().collect().await.unwrap().to_bytes();
             let html = String::from_utf8(body.to_vec()).unwrap();
             assert!(
-                !html.contains("<script"),
+                !html.contains(assets::JS_PATH) && !html.contains("openkite hydration failed"),
                 "SSR-only page must not reference the hydration bundle"
             );
         }

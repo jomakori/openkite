@@ -7,7 +7,7 @@
 
 /// Script that opens the row menu, asks for confirmation, and posts the action.
 pub fn actions_script() -> String {
-    r#"<script id="openkite-actions">
+    r##"<script id="openkite-actions">
 (function () {
   var menu = document.getElementById('rowMenu');
   var scrim = document.getElementById('dlgScrim');
@@ -30,6 +30,14 @@ pub fn actions_script() -> String {
     pending = null;
   }
 
+  var VERB_ICON = { delete: 'trash', restart: 'refresh', drain: 'refresh' };
+
+  function label(verb) { return verb.charAt(0).toUpperCase() + verb.slice(1); }
+
+  function icon(verb) {
+    return '<svg class="icon"><use href="#i-' + (VERB_ICON[verb] || 'kebab') + '"></use></svg>';
+  }
+
   function openMenu(button) {
     var plural = button.getAttribute('data-plural') || '';
     var namespace = button.getAttribute('data-namespace') || '';
@@ -41,20 +49,28 @@ pub fn actions_script() -> String {
     verbs.forEach(function (verb) {
       var item = document.createElement('button');
       item.type = 'button';
-      item.className = 'row-menu-item';
+      item.className = verb === 'delete' ? 'rm-item danger' : 'rm-item';
       item.setAttribute('role', 'menuitem');
       item.setAttribute('data-verb', verb);
-      item.textContent = verb.charAt(0).toUpperCase() + verb.slice(1);
+      item.innerHTML = icon(verb) + label(verb);
       item.addEventListener('click', function (event) {
         event.stopPropagation();
         ask(verb, plural, namespace, name, node);
       });
       menu.appendChild(item);
     });
-    var rect = button.getBoundingClientRect();
-    menu.style.top = (window.scrollY + rect.bottom + 4) + 'px';
-    menu.style.left = (window.scrollX + rect.right - 160) + 'px';
     menu.hidden = false;
+    var rect = button.getBoundingClientRect();
+    var phone = window.innerWidth < 768;
+    menu.style.width = phone ? (window.innerWidth - 16) + 'px' : '';
+    var width = phone ? window.innerWidth - 16 : menu.offsetWidth;
+    var height = menu.offsetHeight;
+    menu.style.left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width)) + 'px';
+    menu.style.top = (rect.bottom + height + 8 > window.innerHeight
+      ? Math.max(8, rect.top - height - 4)
+      : rect.bottom + 4) + 'px';
+    var first = menu.querySelector('.rm-item');
+    if (first) first.focus();
     picker = button;
     button.setAttribute('aria-expanded', 'true');
   }
@@ -132,6 +148,6 @@ pub fn actions_script() -> String {
       });
   });
 })();
-</script>"#
+</script>"##
         .to_string()
 }

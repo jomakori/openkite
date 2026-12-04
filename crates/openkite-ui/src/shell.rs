@@ -73,16 +73,16 @@ fn Icon(name: &'static str) -> Element {
     }
 }
 
-/// One nav row; badges read the counts map instead of the row set.
+/// One nav tile; badges read the counts map instead of the row set.
 ///
-/// Kind rows carry `data-swap-kind` so the console script can re-query just the page body
-/// instead of navigating; the `href` stays as the no-script fallback.
+/// Tiles stay anchors so the sidebar navigates without the hydration script; the active
+/// tile carries `aria-current` and the `active` class the stylesheet keys off.
 #[component]
-fn NavRow(entry: NavEntry, count: usize, active: bool) -> Element {
+fn NavTile(entry: NavEntry, count: usize, active: bool) -> Element {
     let class = if active {
-        "nav-item active"
+        "nav-tile active"
     } else {
-        "nav-item"
+        "nav-tile"
     };
     let badge_kind = entry.badge_kind.clone().unwrap_or_default();
     rsx! {
@@ -93,12 +93,29 @@ fn NavRow(entry: NavEntry, count: usize, active: bool) -> Element {
             "data-swap-label": "{entry.label}",
             aria_current: if active { "page" } else { "false" },
             Icon { name: entry.icon }
-            span { "{entry.label}" }
-            if entry.badge_kind.is_some() {
+            span { class: "nt-l", "{entry.label}" }
+            if entry.badge_kind.is_some() && count > 0 {
                 span { class: "nav-badge", "data-count": "{badge_kind}", "{count}" }
             }
         }
     }
+}
+
+/// Up to two initials from the connected context, for the footer avatar.
+///
+/// The console has no signed-in person, so the avatar names the cluster instead: segments
+/// split on any non-alphanumeric character ("prod-east-1" -> "PE").
+fn initials(context: &str) -> String {
+    let mut out = String::new();
+    for segment in context.split(|c: char| !c.is_alphanumeric()) {
+        if let Some(first) = segment.chars().next() {
+            out.extend(first.to_uppercase());
+            if out.chars().count() == 2 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Inputs for the shell frame.
@@ -151,13 +168,13 @@ pub fn AppShell(props: AppShellProps) -> Element {
                 nav { class: "nav", aria_label: "Resource navigation",
                     for group in groups.iter() {
                         div { class: "nav-section", key: "{group.title}",
-                            button { class: "nav-title", r#type: "button", aria_expanded: "true",
+                            button { class: "nav-group", r#type: "button", aria_expanded: "true",
                                 span { "{group.title}" }
                                 Icon { name: "chevron" }
                             }
-                            div { class: "nav-items",
+                            div { class: "nav-grid",
                                 for entry in group.entries.iter() {
-                                    NavRow {
+                                    NavTile {
                                         key: "{entry.path}",
                                         entry: entry.clone(),
                                         count: entry.badge_kind.as_deref().map(|kind| counts.get(kind)).unwrap_or(0),
@@ -169,12 +186,38 @@ pub fn AppShell(props: AppShellProps) -> Element {
                     }
                 }
                 div { class: "sidebar-footer",
-                    div { class: "status-line",
-                        span { class: "dot {connection.tone()}" }
-                        span { "{connection.label()}" }
+                    div { class: "foot-row",
+                        button { class: "profile-btn", r#type: "button", aria_label: "Cluster context",
+                            span { class: "avatar sm", "{initials(&cluster)}" }
+                            span { class: "profile-text",
+                                b { "{cluster}" }
+                                small { "kube context" }
+                            }
+                            svg { class: "icon up", use { href: "#i-chevron" } }
+                        }
+                        button {
+                            class: "icon-btn",
+                            r#type: "button",
+                            aria_label: "Settings",
+                            "data-action": "settings",
+                            onclick: move |_| {
+                                if let Some(handler) = open_settings {
+                                    handler.call(());
+                                }
+                            },
+                            Icon { name: "settings" }
+                        }
+                    }
+                    div { class: "foot-meta",
+                        span { class: "version", "v{env!(\"CARGO_PKG_VERSION\")}" }
+                        span { class: "status-line",
+                            span { class: "dot {connection.tone()}" }
+                            span { "{connection.label()}" }
+                        }
                     }
                 }
             }
+            button { class: "sidebar-backdrop", r#type: "button", aria_label: "Close navigation" }
             main { class: "main",
                 header { class: "topbar",
                     button { class: "icon-btn menu-toggle", r#type: "button", aria_label: "Toggle navigation",
@@ -213,13 +256,54 @@ pub fn AppShell(props: AppShellProps) -> Element {
                 }
                 div { id: "page-body", class: "page-body", {children} }
             }
+            nav { class: "bottom-nav", aria_label: "Mobile navigation",
+                div { class: "bottom-tabs",
+                    a { class: tab_class(is_workloads(&active_path), ""), href: "/table",
+                        Icon { name: "workloads" }
+                        span { "Workloads" }
+                    }
+                    a { class: tab_class(active_path.starts_with("/argocd"), " argo"), href: "/argocd",
+                        Icon { name: "argo" }
+                        span { "Argo CD" }
+                    }
+                    a { class: tab_class(!is_workloads(&active_path) && !active_path.starts_with("/argocd"), ""), href: "/",
+                        Icon { name: "dock" }
+                        span { "Console" }
+                    }
+                }
+            }
         }
+    }
+}
+
+/// True on the views the Workloads tab stands for; every other non-Argo view is Overview.
+fn is_workloads(active_path: &str) -> bool {
+    active_path == "/table" || active_path.starts_with("/workloads")
+}
+
+/// Class for one mobile tab: `bottom-tab` plus `active` when it names the current view.
+fn tab_class(active: bool, extra: &str) -> String {
+    if active {
+        format!("bottom-tab active{extra}")
+    } else {
+        format!("bottom-tab{extra}")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_open_view_tab_is_active() {
+        assert_eq!(tab_class(true, " argo"), "bottom-tab active argo");
+        assert_eq!(tab_class(false, ""), "bottom-tab");
+        assert!(is_workloads("/workloads/pods"));
+        assert!(is_workloads("/table"));
+        assert!(!is_workloads("/overview"));
+        assert!(!is_workloads("/cluster/events"));
+        assert!(!is_workloads("/argocd"));
+    }
 
     #[test]
     fn counts_read_missing_kinds_as_zero() {
