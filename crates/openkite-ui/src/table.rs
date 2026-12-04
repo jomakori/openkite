@@ -243,6 +243,10 @@ pub struct TableState {
     pub page: usize,
     pub selected: BTreeSet<String>,
     pub hidden: BTreeSet<String>,
+    /// Value filters keyed by column id. The prototype's event-type chips are the only
+    /// user of this: an id absent from the map means "all", and the map is view-local
+    /// state exactly like `query`.
+    pub filters: BTreeMap<String, String>,
     /// View-local column order set from the column menu; empty means catalogue order.
     /// Only the pinned identity column and the columns this kind actually has are honoured.
     pub order: Vec<String>,
@@ -260,6 +264,7 @@ impl Default for TableState {
             page: 0,
             selected: BTreeSet::new(),
             hidden: BTreeSet::new(),
+            filters: BTreeMap::new(),
             order: Vec::new(),
             expanded: BTreeSet::new(),
         }
@@ -489,7 +494,8 @@ impl TableState {
         self.any_selected(rows) && !self.all_selected(rows)
     }
 
-    /// Rows matching the query and namespace chip, sorted by [`Self::sort`].
+    /// Rows matching the query, the namespace chip and every value filter, sorted by
+    /// [`Self::sort`].
     pub fn visible<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
         let query = self.query.trim().to_lowercase();
         let mut out: Vec<&Row> = rows
@@ -499,10 +505,29 @@ impl TableState {
                     .as_ref()
                     .is_none_or(|ns| row.namespace.as_deref() == Some(ns.as_str()))
             })
+            .filter(|row| {
+                self.filters
+                    .iter()
+                    .all(|(column, value)| row.cell(column).eq_ignore_ascii_case(value))
+            })
             .filter(|row| query.is_empty() || row_matches(row, &query))
             .collect();
         sort_rows(&mut out, &self.sort);
         out
+    }
+
+    /// The active filter for `column`, if any. `None` means the column is unfiltered.
+    pub fn filter(&self, column: &str) -> Option<&str> {
+        self.filters.get(column).map(String::as_str)
+    }
+
+    /// Sets (or, for an empty value, clears) one column's filter.
+    pub fn set_filter(&mut self, column: &str, value: &str) {
+        if value.is_empty() {
+            self.filters.remove(column);
+        } else {
+            self.filters.insert(column.to_owned(), value.to_owned());
+        }
     }
 
     /// Page slice for the pager, clamped to the available rows.
@@ -636,6 +661,39 @@ pub fn pill_class(status: &str) -> &'static str {
         "Pending" | "ContainerCreating" | "Terminating" | "Progressing" | "Suspended" => "warn",
         "Failed" | "Error" | "CrashLoopBackOff" | "Evicted" | "Unknown" | "Unhealthy" => "err",
         _ => "neutral",
+    }
+}
+
+/// Severity tone for a state or event-type value, spelled the way the prototype's
+/// `tone()` and the stylesheet spell it (`success` / `warn` / `danger`). Used by the
+/// `pill`-styled cells; [`pill_class`] keeps the older status vocabulary.
+pub fn severity_tone(value: &str) -> &'static str {
+    const WARN: [&str; 7] = [
+        "Disabled",
+        "Pending",
+        "Warning",
+        "Released",
+        "Progressing",
+        "Unknown",
+        "Superseded",
+    ];
+    const DANGER: [&str; 6] = ["Fail", "NotReady", "Lost", "Error", "Degraded", "False"];
+    if DANGER.iter().any(|needle| value.contains(needle)) {
+        "danger"
+    } else if WARN.iter().any(|needle| value.contains(needle)) {
+        "warn"
+    } else {
+        "success"
+    }
+}
+
+/// The dot class that pairs with [`severity_tone`]; the stylesheet names the dots
+/// `ok`/`warn`/`err`, not `success`/`warn`/`danger`.
+pub fn severity_dot(tone: &str) -> &'static str {
+    match tone {
+        "danger" => "err",
+        "warn" => "warn",
+        _ => "ok",
     }
 }
 

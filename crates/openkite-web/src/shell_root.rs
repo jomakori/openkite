@@ -84,10 +84,12 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
     // The table payload wins over the overview payload, and over `body_html`: a route
     // never carries both, and a route with neither keeps the server's markup.
     let group = table.as_ref().and_then(|table| {
-        kinds
-            .iter()
-            .find(|kind| kind.key == table.kind)
-            .map(|kind| kind.group.to_string())
+        table.group.clone().or_else(|| {
+            kinds
+                .iter()
+                .find(|kind| kind.key == table.kind)
+                .map(|kind| kind.group.to_string())
+        })
     });
     let table_body = table.map(|table| {
         let rows = table.rows();
@@ -99,9 +101,11 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
                 label: table.label.clone(),
                 group: group.clone(),
                 cluster: table.cluster.clone(),
+                degraded: table.degraded.clone(),
                 rows,
                 state,
                 permissions,
+                targets: table.targets.clone(),
             }
         }
     });
@@ -275,6 +279,7 @@ mod tests {
             &rows,
             &openkite_ui::Sort::default(),
             &openkite_ui::Permissions::allow_all(),
+            None,
         );
         serde_json::to_string(&wire).expect("table payload serializes")
     }

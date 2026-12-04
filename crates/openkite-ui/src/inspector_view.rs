@@ -410,10 +410,15 @@ pub fn Inspector(props: InspectorProps) -> Element {
     let ns = props.namespace.clone().unwrap_or_else(|| "—".to_string());
 
     rsx! {
+        // The scrim is a phone-only presentation. Markup cannot decide that: the server does
+        // not know the viewport, and a `show` baked into the open state would put a
+        // z-index 65 blocker over the table at desktop width, where a row click has to reach
+        // the row and switch the panel. `wire_inspector` adds `show` below the shell's
+        // narrow breakpoint, the same breakpoint that makes the panel a full-bleed sheet.
         button {
             r#type: "button",
             id: "inspectorScrim",
-            class: if open { "inspector-scrim show" } else { "inspector-scrim" },
+            class: "inspector-scrim",
             "data-part": "scrim",
             aria_label: "Close the inspector",
             onclick: move |_| on_close.call(()),

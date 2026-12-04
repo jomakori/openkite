@@ -13,8 +13,8 @@ use crate::metrics::Threshold;
 use crate::menu::PopupMenu;
 use crate::nav::icon_for;
 use crate::table::{
-    effect_for, health_dots, key_opens_row, pill_class, virtual_window, Row, RowEffect, RowPart,
-    Sort, TableState,
+    effect_for, health_dots, key_opens_row, pill_class, severity_dot, severity_tone,
+    virtual_window, Row, RowEffect, RowPart, Sort, TableState,
 };
 
 /// Rows above this count render through a virtual window instead of all at once.
@@ -33,6 +33,10 @@ pub struct ResourceTableProps {
     /// Namespaces with row counts, for the chip row. Empty hides the row, as the
     /// prototype does for kinds that are not namespaced in practice.
     pub namespaces: Vec<(String, usize)>,
+    /// Id of the row the inspector is showing. That row carries the `selected` class so the
+    /// table tells the reader which object the panel belongs to, including after a switch.
+    #[props(default)]
+    pub inspected: Option<String>,
     /// Emitted when a row body is clicked or activated from the keyboard.
     pub on_open: EventHandler<String>,
     /// Emitted with the complete next state after any interaction.
@@ -55,6 +59,16 @@ pub struct ResourceTableProps {
     /// Cluster label named by the empty state when no namespace is selected.
     #[props(default)]
     pub scope: String,
+}
+
+/// Empty-state line: events name their aggregation window, every other kind points at the
+/// filters. A filtered events table is empty for the same reason as any other kind.
+fn empty_hint(kind: &str, query: &str) -> &'static str {
+    if kind == "events" && query.is_empty() {
+        "No events in the last 15 minutes."
+    } else {
+        "No resources match the current filters."
+    }
 }
 
 /// Direction glyph for a column, empty when it is not the active sort column.
@@ -123,6 +137,21 @@ fn cell_body(row: &Row, column: &str, threshold: Threshold) -> Element {
                 }
             }
         },
+        // The prototype flags one column per kind as `pill`-styled, and for `events`
+        // that column is `type`, whose only values are severities. Every other kind's
+        // `type` cell (a service's `ClusterIP`, say) is plain mono text there, so the
+        // severity vocabulary is what decides the pill here.
+        "type" if value == "Warning" || value == "Normal" => rsx! {
+            span { class: "cell-value",
+                span { class: "pill {severity_tone(value)}",
+                    span { class: "dot {severity_dot(severity_tone(value))}" }
+                    "{value}"
+                }
+            }
+        },
+        "type" => rsx! {
+            span { class: "cell-value", span { class: "qos", "{value}" } }
+        },
         _ => rsx! {
             span { class: "cell-value", "{value}" }
         },
@@ -183,45 +212,86 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
     };
 
     rsx! {
-        div { class: "chip-row", id: "nsChips", role: "group", "aria-label": "Namespace filter",
-            hidden: props.namespaces.is_empty(),
-            button {
-                class: if state.namespace.is_none() { "chip active" } else { "chip" },
-                r#type: "button",
-                "data-part": "ns-all",
-                "aria-pressed": if state.namespace.is_none() { "true" } else { "false" },
-                onclick: {
-                    let st = state.clone();
-                    move |_| {
-                        let mut next = st.clone();
-                        next.namespace = None;
-                        next.page = 0;
-                        emit.call(next);
+        // The prototype's event-type segment: `span.seg > button.chip[data-evtype]` with a
+        // count span and `aria-pressed`, replacing the namespace chips for `/events`.
+        if props.kind == "events" {
+            {
+                let count_of = |want: Option<&str>| props.rows.iter().filter(|row| {
+                    want.is_none_or(|w| row.cell("type").eq_ignore_ascii_case(w))
+                }).count();
+                let chips = [
+                    ("all", "All", None),
+                    ("Warning", "Warnings", Some("Warning")),
+                    ("Normal", "Normal", Some("Normal")),
+                ];
+                rsx! {
+                    span { class: "seg", role: "group", "aria-label": "Event type",
+                        for (value, label, want) in chips.iter().copied() {
+                            button {
+                                class: if state.filter("type") == want { "chip active" } else { "chip" },
+                                r#type: "button",
+                                "data-evtype": value,
+                                "aria-pressed": if state.filter("type") == want { "true" } else { "false" },
+                                onclick: {
+                                    let st = state.clone();
+                                    move |_| {
+                                        let mut next = st.clone();
+                                        next.set_filter("type", if value == "all" { "" } else { value });
+                                        next.page = 0;
+                                        emit.call(next);
+                                    }
+                                },
+                                "{label}"
+                                span { class: "cnt", "{count_of(want)}" }
+                            }
+                        }
                     }
-                },
-                "All"
-                span { class: "chip-count", "{total}" }
+                }
             }
-            for (ns, count) in props.namespaces.iter().cloned() {
+        }
+        // Events are cluster-scoped: their filter row is the event-type segment above, so
+        // the namespace chips would be a second, always-All group.
+        if props.kind != "events" {
+            div { class: "chip-row", id: "nsChips", role: "group", "aria-label": "Namespace filter",
+                hidden: props.namespaces.is_empty(),
                 button {
-                    class: if state.namespace.as_deref() == Some(ns.as_str()) { "chip active" } else { "chip" },
+                    class: if state.namespace.is_none() { "chip active" } else { "chip" },
                     r#type: "button",
-                    "data-part": "ns-chip",
-                    "aria-pressed": if state.namespace.as_deref() == Some(ns.as_str()) { "true" } else { "false" },
+                    "data-part": "ns-all",
+                    "aria-pressed": if state.namespace.is_none() { "true" } else { "false" },
                     onclick: {
-                        let ns = ns.clone();
                         let st = state.clone();
                         move |_| {
                             let mut next = st.clone();
-                            next.namespace = Some(ns.clone());
+                            next.namespace = None;
                             next.page = 0;
                             emit.call(next);
                         }
                     },
-                    "{ns}"
-                    span { class: "chip-count", "{count}" }
+                    "All"
+                    span { class: "chip-count", "{total}" }
                 }
-            }
+                for (ns, count) in props.namespaces.iter().cloned() {
+                    button {
+                        class: if state.namespace.as_deref() == Some(ns.as_str()) { "chip active" } else { "chip" },
+                        r#type: "button",
+                        "data-part": "ns-chip",
+                        "aria-pressed": if state.namespace.as_deref() == Some(ns.as_str()) { "true" } else { "false" },
+                        onclick: {
+                            let ns = ns.clone();
+                            let st = state.clone();
+                            move |_| {
+                                let mut next = st.clone();
+                                next.namespace = Some(ns.clone());
+                                next.page = 0;
+                                emit.call(next);
+                            }
+                        },
+                        "{ns}"
+                        span { class: "chip-count", "{count}" }
+                    }
+                }
+        }
         }
 
         if selected_count > 0 {
@@ -441,6 +511,7 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                                 icon: icon.to_string(),
                                 row: row.clone(),
                                 state: state.clone(),
+                                inspected: props.inspected.clone(),
                                 on_open: open,
                                 on_state: emit,
                                 threshold: props.threshold,
@@ -464,7 +535,9 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
             }
 
             if visible.is_empty() {
-                div { class: "empty-state", id: "wlEmpty", "No resources match the current filters." }
+                // Events name their aggregation window, as the static page did; every other
+                // kind points at the filters instead.
+                div { class: "empty-state", id: "wlEmpty", "{empty_hint(&props.kind, &state.query)}" }
             }
 
             div { class: "panel-footer",
@@ -493,6 +566,9 @@ pub struct RowViewProps {
     /// Catalogue kind, so a row's action menu can decide what it may target.
     #[props(default)]
     pub kind: String,
+    /// Set when the inspector is showing this row; the row keeps the `selected` state.
+    #[props(default)]
+    pub inspected: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -502,6 +578,7 @@ fn RowView(props: RowViewProps) -> Element {
     let state = props.state.clone();
     let selected = state.selected.contains(&row.id);
     let expanded = state.expanded.contains(&row.id);
+    let inspected = props.inspected.as_deref() == Some(row.id.as_str());
     let has_kids = !row.kids.is_empty();
     let on_open = props.on_open;
     let emit = props.on_state;
@@ -512,6 +589,11 @@ fn RowView(props: RowViewProps) -> Element {
     }
     if selected {
         class.push_str("checked ");
+    }
+    // The row the panel is showing keeps the prototype's `selected` state, and styles
+    // from `.resource-table tbody tr.selected` — it has to follow the inspector on a switch.
+    if inspected {
+        class.push_str("selected");
     }
 
     let row_for_click = row.clone();

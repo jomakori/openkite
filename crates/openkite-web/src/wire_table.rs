@@ -1,7 +1,7 @@
-//! The pods table page as the hydration client receives it.
+//! The resource table page as the hydration client receives it.
 //!
 //! `#openkite-table` carries the rows the server already loaded for `/table` and
-//! `/workloads/pods`, so [`crate::shell_root::ShellRoot`] can mount the live
+//! `/{group}/{kind}`, so [`crate::shell_root::ShellRoot`] can mount the live
 //! `ResourceTable` over the same data the SSR markup was rendered from — never a
 //! second source and never a second set of columns.
 
@@ -28,6 +28,16 @@ pub struct TablePageWire {
     /// Default sort the server rendered with; the client starts from this.
     pub sort: SortWire,
     pub permissions: PermissionsWire,
+    /// Why the server could not read the rows live, so the hydrated page keeps the
+    /// explanation the SSR page showed instead of silently presenting an empty table.
+    #[serde(default)]
+    pub degraded: Option<String>,
+    /// Group heading for views that are not catalogue kinds (`/events` is Cluster).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Row id -> the object that row stands for. Empty for ordinary tables.
+    #[serde(default)]
+    pub targets: Vec<crate::wire_events::DetailTarget>,
 }
 
 impl TablePageWire {
@@ -164,6 +174,7 @@ impl From<&Permissions> for PermissionsWire {
 }
 
 /// Builds the payload from the rows a route already loaded.
+#[allow(clippy::too_many_arguments)]
 pub fn table_page(
     kind: impl Into<String>,
     label: impl Into<String>,
@@ -171,6 +182,7 @@ pub fn table_page(
     rows: &[Row],
     sort: &Sort,
     permissions: &Permissions,
+    degraded: Option<String>,
 ) -> TablePageWire {
     TablePageWire {
         kind: kind.into(),
@@ -179,21 +191,19 @@ pub fn table_page(
         rows: rows.iter().map(RowWire::from).collect(),
         sort: SortWire::from(sort),
         permissions: PermissionsWire::from(permissions),
+        degraded,
+        group: None,
+        targets: Vec::new(),
     }
 }
 
-/// The `#openkite-table` payload tag. Empty outside a hydrate build, so an SSR-only
-/// binary emits no payload and the client keeps the server-rendered body.
-#[cfg(feature = "hydrate")]
+/// The `#openkite-table` payload tag. Emitted by every build: it is inert JSON with no
+/// script, so an SSR-only binary just ships bytes no client reads, while a hydrate build
+/// needs the tag on *every* kind route, not only `pods`.
 pub fn table_script(page: &TablePageWire) -> String {
     let json = serde_json::to_string(page).expect("TablePageWire always serializes");
     let escaped = json.replace('<', "\\u003c");
     format!("<script id=\"{TABLE_SCRIPT_ID}\" type=\"application/json\">{escaped}</script>")
-}
-
-#[cfg(not(feature = "hydrate"))]
-pub fn table_script(_page: &TablePageWire) -> String {
-    String::new()
 }
 
 #[cfg(test)]
@@ -219,7 +229,15 @@ mod tests {
     #[test]
     fn table_page_round_trips_rows_sort_and_permissions() {
         let (rows, sort, permissions) = sample();
-        let wire = table_page("pods", "Pods", "prod-east", &rows, &sort, &permissions);
+        let wire = table_page(
+            "pods",
+            "Pods",
+            "prod-east",
+            &rows,
+            &sort,
+            &permissions,
+            None,
+        );
         let json = serde_json::to_string(&wire).expect("payload serializes");
         let back: TablePageWire = serde_json::from_str(&json).expect("payload parses");
 

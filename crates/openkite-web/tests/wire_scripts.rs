@@ -158,3 +158,33 @@ fn wire_scripts_do_not_cache_nodes_at_load() {
     }
     assert!(scripts >= 3, "only found {scripts} wire scripts to check");
 }
+
+/// The scrim is a phone-only presentation. Markup never carries `show` (a regression test in
+/// `openkite-ui` pins that), so this script is the only writer of the class: if it stops
+/// gating on the shell's narrow breakpoint, the scrim comes back over the table at desktop
+/// width and the row click that should switch the panel lands on a `z-index: 65` blocker.
+#[test]
+fn the_inspector_scrim_is_gated_by_the_narrow_breakpoint() {
+    let script = openkite_web::wire_inspector::inspector_script();
+
+    assert!(
+        script.contains("var NARROW = 1024;"),
+        "the scrim must reuse the shell's drawer threshold, not invent one: {script}"
+    );
+    assert!(
+        script.contains("classList.toggle('show'"),
+        "the scrim class is toggled by this script and nothing else: {script}"
+    );
+    assert!(
+        script.contains("getAttribute('data-open')"),
+        "the panel's own data-open is the source of truth for the scrim: {script}"
+    );
+    assert!(
+        script.contains("[data-open=\"inspector\"]"),
+        "a row activation has to re-sync the scrim after it opens the panel: {script}"
+    );
+    assert!(
+        script.contains("'touchstart'") && script.contains("[data-part=\"close\"]"),
+        "a full-bleed sheet can only be dismissed by a sweep, so the gesture has to stay: {script}"
+    );
+}

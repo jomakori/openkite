@@ -100,15 +100,19 @@ pub struct InspectorState {
 
 impl InspectorState {
     /// Open a row. A different row starts on Overview, the same row keeps its tab.
-    pub fn open(&mut self, id: impl Into<String>, kind: &str) {
+    ///
+    /// Returns whether the inspected object changed. Activating the row already under
+    /// inspection is a no-op, matching the prototype (`openkite-console.js:1070`): it
+    /// must not close the open panel, and it must not write the state signal either — a
+    /// write is what re-runs the detail fetcher, so a no-op click stays one request.
+    pub fn open(&mut self, id: impl Into<String>) -> bool {
         let id = id.into();
-        if self.open.as_deref() != Some(id.as_str()) {
-            self.tab = Tab::Overview;
+        if self.open.as_deref() == Some(id.as_str()) {
+            return false;
         }
-        if !has_tab(kind, self.tab) {
-            self.tab = Tab::Overview;
-        }
+        self.tab = Tab::Overview;
         self.open = Some(id);
+        true
     }
 
     pub fn close(&mut self) {
@@ -480,18 +484,44 @@ mod tests {
     #[test]
     fn opening_another_row_returns_to_overview() {
         let mut state = InspectorState::default();
-        state.open("pod/a", "pods");
+        assert!(state.open("pod/a"));
         assert!(state.show_tab("pods", Tab::Metrics));
-        state.open("pod/b", "pods");
+        assert!(state.open("pod/b"));
         assert_eq!(state.tab, Tab::Overview);
-        state.open("pod/b", "pods");
+        assert!(!state.open("pod/b"));
         assert_eq!(state.tab, Tab::Overview);
+    }
+
+    /// Clicking the row that is already inspected must not close the panel and must not
+    /// ask for the detail twice: the fetcher re-runs on every write, so the click has to
+    /// leave the state exactly as it found it.
+    #[test]
+    fn activating_the_inspected_row_again_is_a_no_op() {
+        let mut state = InspectorState::default();
+        assert!(state.open("pod/a"));
+        assert!(state.show_tab("pods", Tab::Events));
+        assert!(!state.open("pod/a"));
+        assert_eq!(state.open.as_deref(), Some("pod/a"));
+        assert_eq!(state.tab, Tab::Events, "the same row keeps its tab");
+    }
+
+    /// Switching rows writes the inspector state once per distinct object, which is what
+    /// makes the page issue exactly one detail request per switch.
+    #[test]
+    fn switching_rows_writes_the_state_once_per_object() {
+        let mut state = InspectorState::default();
+        let writes = ["pod/a", "pod/a", "pod/b", "pod/b", "pod/b", "pod/a"]
+            .into_iter()
+            .filter(|id| state.open(*id))
+            .count();
+        assert_eq!(writes, 3);
+        assert_eq!(state.open.as_deref(), Some("pod/a"));
     }
 
     #[test]
     fn the_action_menu_starts_closed_and_closes_with_the_inspector() {
         let mut state = InspectorState::default();
-        state.open("pod/a", "pods");
+        assert!(state.open("pod/a"));
         assert!(!state.menu_open);
         state.toggle_menu();
         assert!(state.menu_open);
@@ -502,7 +532,7 @@ mod tests {
     #[test]
     fn unavailable_tabs_are_refused() {
         let mut state = InspectorState::default();
-        state.open("svc/a", "services");
+        assert!(state.open("svc/a"));
         assert!(!state.show_tab("services", Tab::Metrics));
         assert_eq!(state.tab, Tab::Overview);
         assert!(state.show_tab("services", Tab::Yaml));

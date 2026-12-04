@@ -124,6 +124,73 @@ impl Live {
         aggregated_event_rows(&raw.unwrap_or_default())
     }
 
+    /// `/events` as table rows plus the object each row stands for.
+    ///
+    /// Same events, same aggregation as [`Self::events`]; the difference is the shape the
+    /// table needs — one cell per column, and a row id that maps to the involved object so a
+    /// click can open it in the shared inspector.
+    pub async fn events_table(
+        &self,
+        object_uid: Option<&str>,
+    ) -> (
+        Vec<openkite_ui::table::Row>,
+        Vec<crate::wire_events::DetailTarget>,
+        Option<String>,
+    ) {
+        let Live::Connected(engine) = self else {
+            return (
+                Vec::new(),
+                Vec::new(),
+                Some("The cluster is not reachable right now.".to_owned()),
+            );
+        };
+        let client = engine.client();
+        let raw = match object_uid {
+            Some(uid) => timed(openkite_engine::events::list_for_object(&client, uid)).await,
+            None => timed(list_all::<Event>(client.clone())).await,
+        };
+        let (raw, degraded) = match raw {
+            Some(events) => (events, None),
+            None => (
+                Vec::new(),
+                Some("Events could not be read from the cluster.".to_owned()),
+            ),
+        };
+        let keys = self.event_kind_keys().await;
+        let now_secs = (openkite_engine::events::now_millis() / 1000) as i64;
+        let (rows, targets) =
+            crate::wire_events::table_rows(&aggregated_events(&raw), now_secs, |kind| {
+                keys.get(kind).cloned()
+            });
+        (rows, targets, degraded)
+    }
+
+    /// Involved kind (`Pod`) -> catalogue key and nav label (`pods`, `Pods`) for the kinds the
+    /// cluster actually serves, so an event row can open its object.
+    async fn event_kind_keys(&self) -> BTreeMap<String, (String, String)> {
+        let Live::Connected(engine) = self else {
+            return BTreeMap::new();
+        };
+        let Ok(snapshot) = engine.catalogue().await else {
+            return BTreeMap::new();
+        };
+        let mut keys = BTreeMap::new();
+        for entry in &snapshot.catalogue.entries {
+            // Subresources (`pods/log`) are not rows anywhere, so they are not targets either.
+            if entry.plural.contains('/') {
+                continue;
+            }
+            let kind = openkite_ui::nav::CatalogueKind::from_served(
+                &entry.group,
+                &entry.kind,
+                &entry.plural,
+            );
+            keys.entry(entry.kind.clone())
+                .or_insert((kind.key.to_string(), kind.label.to_string()));
+        }
+        keys
+    }
+
     /// Board data for `/`. See module docs for the per-field timeout/fallback behaviour.
     pub async fn overview(&self) -> OverviewData {
         let Live::Connected(engine) = self else {
@@ -542,7 +609,12 @@ impl Live {
     /// `namespace` when given. Any failure — no cluster, unknown kind, discovery
     /// gap, or a failed/timed-out list — degrades to an empty table and a reason
     /// the caller can show, instead of erroring the page.
-    pub async fn rows_for(&self, kind_key: &str, namespace: Option<&str>) -> KindRows {
+    pub async fn rows_for(
+        &self,
+        kind_key: &str,
+        namespace: Option<&str>,
+        trends: bool,
+    ) -> KindRows {
         let Live::Connected(engine) = self else {
             return KindRows {
                 rows: Vec::new(),
@@ -552,9 +624,11 @@ impl Live {
 
         // Pods already have a typed projection that fills the table's health, restarts,
         // controller and QoS columns; the generic printer-column path cannot derive them.
+        // `trends` only means anything for this projection: it is the page asking for the
+        // readings the trend column draws.
         if kind_key == "pods" && namespace.is_none() {
             return KindRows {
-                rows: self.table(false).await,
+                rows: self.table(trends).await,
                 degraded: None,
             };
         }
@@ -1457,15 +1531,7 @@ fn units(seconds: i64) -> String {
 /// Collapses raw events into the rows the events view renders: one row per cause inside the
 /// aggregation window, newest first, carrying its occurrence count and observed span.
 fn aggregated_event_rows(events: &[Event]) -> Vec<openkite_ui::inspector::Event> {
-    let now = openkite_engine::events::now_millis();
-    let mut aggregator = openkite_engine::events::EventAggregator::new();
-    for event in events {
-        aggregator.observe(event, now);
-    }
-    aggregator.expire(now);
-
-    aggregator
-        .rows()
+    aggregated_events(events)
         .into_iter()
         .filter_map(|row| {
             let openkite_engine::projection::RowStatus::Event(status) = row.status else {
@@ -1484,6 +1550,23 @@ fn aggregated_event_rows(events: &[Event]) -> Vec<openkite_ui::inspector::Event>
                 span: span_of(status.first_seen, status.last_seen),
             })
         })
+        .collect()
+}
+
+/// The same aggregation as [`aggregated_event_rows`], still in its engine shape: `/events`
+/// needs the involved object's kind, name and namespace, which the UI `Event` drops.
+fn aggregated_events(events: &[Event]) -> Vec<openkite_engine::projection::Row> {
+    let now = openkite_engine::events::now_millis();
+    let mut aggregator = openkite_engine::events::EventAggregator::new();
+    for event in events {
+        aggregator.observe(event, now);
+    }
+    aggregator.expire(now);
+
+    aggregator
+        .rows()
+        .into_iter()
+        .filter(|row| matches!(row.status, openkite_engine::projection::RowStatus::Event(_)))
         .collect()
 }
 

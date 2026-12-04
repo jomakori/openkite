@@ -13,6 +13,8 @@ use openkite_ui::{Inspector, Permissions, ResourceTable, Row, TableState};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 
+use crate::wire_events::DetailTarget;
+
 #[derive(Props, Clone, PartialEq)]
 pub struct TableViewProps {
     /// Catalogue kind, e.g. `pods`.
@@ -31,6 +33,14 @@ pub struct TableViewProps {
     pub state: TableState,
     #[props(default)]
     pub permissions: Permissions,
+    /// Row id -> the object that row is about, for views whose rows point somewhere else
+    /// than themselves (`/events` opens the involved object, not the Event).
+    #[props(default)]
+    pub targets: Vec<DetailTarget>,
+    /// Overrides the generated `All <kind> in <cluster>` line (`/events?uid=` names the
+    /// object the page is scoped to).
+    #[props(default)]
+    pub subtitle: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -42,25 +52,31 @@ pub fn TableView(props: TableViewProps) -> Element {
     let on_state = use_callback(move |next: TableState| state.set(next));
     let on_scroll = use_callback(move |top: f64| scroll_top.set(top));
 
-    let open_kind = props.kind.clone();
+    // A row click moves the panel to that object. Re-activating the row already on screen
+    // is a no-op, as in the prototype (`openkite-console.js:1070`): it must not close the
+    // panel, and it must not write the state either — one write is one detail request.
     let on_open = use_callback(move |id: String| {
         let mut next = inspector();
-        next.open(id, &open_kind);
+        if !next.open(id) {
+            return;
+        }
         inspector.set(next);
     });
 
     let on_close = use_callback(move |_: ()| close_inspector(inspector));
 
     // One detail request per open object. The future reads the inspector signal, so opening,
-    // re-opening or closing the panel re-runs it and Dioxus drops the request in flight; the
-    // drop guard inside `request_detail` turns that into an aborted fetch. The table is a
-    // separate component reading its own props, so none of this re-renders it or moves the
-    // selected row.
+    // closing or switching the panel re-runs it and Dioxus drops the request in flight; the
+    // drop guard inside `request_detail` turns that into an aborted fetch. Switching is the
+    // only write that reaches the signal with a new object — the table gets the inspected id
+    // as a prop so the selected row follows the panel.
     let fetch_kind = props.kind.clone();
     let fetch_rows = props.rows.clone();
+    let fetch_targets = props.targets.clone();
     let detail = use_resource(move || {
         let kind = fetch_kind.clone();
         let rows = fetch_rows.clone();
+        let targets = fetch_targets.clone();
         async move {
             let Some(id) = inspector().open.clone() else {
                 return Fetch::Idle;
@@ -68,7 +84,15 @@ pub fn TableView(props: TableViewProps) -> Element {
             let Some(row) = rows.iter().find(|row| row.id == id) else {
                 return Fetch::Idle;
             };
-            request_detail(&kind, row.namespace.as_deref(), &row.name).await
+            let target = targets.iter().find(|target| target.row == id);
+            let request_kind = target.map_or(kind.as_str(), |target| target.kind.as_str());
+            let name = target.map_or(row.name.as_str(), |target| target.name.as_str());
+            let namespace = match target {
+                Some(target) if !target.namespace.is_empty() => Some(target.namespace.as_str()),
+                Some(_) => None,
+                None => row.namespace.as_deref(),
+            };
+            request_detail(request_kind, namespace, name).await
         }
     });
 
@@ -85,10 +109,22 @@ pub fn TableView(props: TableViewProps) -> Element {
         .as_ref()
         .and_then(|id| props.rows.iter().find(|row| &row.id == id))
         .cloned();
+    // The inspected object: the row itself, or the object the row points at.
+    let target = open
+        .open
+        .as_ref()
+        .and_then(|id| props.targets.iter().find(|target| &target.row == id))
+        .cloned();
     let data = match open_row.as_ref() {
         None => InspectorData::default(),
         Some(row) => {
-            let mut data = InspectorData::with_detail(detail_for(row));
+            // A row that points at another object has no properties of its own worth
+            // showing, so the panel starts empty and waits for the detail request.
+            let mut data = if target.is_some() {
+                InspectorData::default()
+            } else {
+                InspectorData::with_detail(detail_for(row))
+            };
             // The row never carries containers, YAML, events or usage, so the panes read
             // their state off the fetch instead of off the row.
             match detail() {
@@ -102,20 +138,35 @@ pub fn TableView(props: TableViewProps) -> Element {
             data
         }
     };
-    let kind_label = kind_label(&props.kind, &props.label);
-    let name = open_row
-        .as_ref()
-        .map(|row| row.name.clone())
-        .unwrap_or_default();
-    let namespace = open_row.as_ref().and_then(|row| row.namespace.clone());
-    let inspector_kind = props.kind.clone();
+    let label_of = |kind: &str, label: &str| kind_label(kind, label);
+    let kind_label = match target.as_ref() {
+        Some(target) => label_of(&target.kind, &target.label),
+        None => label_of(&props.kind, &props.label),
+    };
+    let name = match target.as_ref() {
+        Some(target) => target.name.clone(),
+        None => open_row
+            .as_ref()
+            .map(|row| row.name.clone())
+            .unwrap_or_default(),
+    };
+    let namespace = match target.as_ref() {
+        Some(target) if !target.namespace.is_empty() => Some(target.namespace.clone()),
+        Some(_) => None,
+        None => open_row.as_ref().and_then(|row| row.namespace.clone()),
+    };
+    let inspector_kind = match target.as_ref() {
+        Some(target) => target.kind.clone(),
+        None => props.kind.clone(),
+    };
 
+    let tab_kind = inspector_kind.clone();
     let on_tab = use_callback(move |tab: Tab| {
         let mut next = inspector();
-        next.show_tab(&inspector_kind, tab);
+        next.show_tab(&tab_kind, tab);
         inspector.set(next);
     });
-    let action_kind = props.kind.clone();
+    let action_kind = inspector_kind.clone();
     let on_action = use_callback(move |action: String| {
         let mut next = inspector();
         match action.as_str() {
@@ -136,7 +187,10 @@ pub fn TableView(props: TableViewProps) -> Element {
     });
     let on_goto = use_callback(move |path: String| navigate_to(&path));
 
-    let subtitle = format!("All {} in {}", props.label.to_lowercase(), props.cluster);
+    let subtitle = props
+        .subtitle
+        .clone()
+        .unwrap_or_else(|| format!("All {} in {}", props.label.to_lowercase(), props.cluster));
 
     rsx! {
         div {
@@ -160,6 +214,7 @@ pub fn TableView(props: TableViewProps) -> Element {
                 rows: props.rows.clone(),
                 state: state(),
                 namespaces: Vec::new(),
+                inspected: open.open.clone(),
                 on_open,
                 on_state,
                 scroll_top: scroll_top(),
@@ -171,7 +226,7 @@ pub fn TableView(props: TableViewProps) -> Element {
             Inspector {
                 name,
                 kind_label,
-                kind: props.kind.clone(),
+                kind: inspector_kind.clone(),
                 namespace,
                 state: open,
                 data,

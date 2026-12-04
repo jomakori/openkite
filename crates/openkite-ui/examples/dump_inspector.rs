@@ -283,7 +283,7 @@ fn main() {
         ..TableState::default()
     };
     let mut inspector = InspectorState::default();
-    inspector.open("pod/prod/api-7d9c4f8b6-2xqzt", "pods");
+    inspector.open("pod/prod/api-7d9c4f8b6-2xqzt");
     inspector.tab = tab;
 
     let mut dom = VirtualDom::new_with_props(

@@ -20,6 +20,10 @@ struct HarnessProps {
     rows: Vec<Row>,
     state: TableState,
     kind: String,
+    #[props(default = "Pods".to_string())]
+    label: String,
+    #[props(default)]
+    inspected: Option<String>,
 }
 
 #[allow(non_snake_case)]
@@ -30,10 +34,11 @@ fn Harness(props: HarnessProps) -> Element {
     rsx! {
         ResourceTable {
             kind: props.kind.clone(),
-            label: "Pods".to_string(),
+            label: props.label.clone(),
             rows: props.rows.clone(),
             state: props.state.clone(),
             namespaces: vec![("default".to_string(), 2usize), ("kube-system".to_string(), 1usize)],
+            inspected: props.inspected.clone(),
             on_open,
             on_state,
             scroll_top: 0.0,
@@ -43,12 +48,24 @@ fn Harness(props: HarnessProps) -> Element {
 }
 
 fn render(rows: Vec<Row>, state: TableState, kind: &str) -> String {
+    render_inspecting(rows, state, kind, None)
+}
+
+/// Same table, with the inspector pinned to one row id.
+fn render_inspecting(
+    rows: Vec<Row>,
+    state: TableState,
+    kind: &str,
+    inspected: Option<&str>,
+) -> String {
     let mut dom = VirtualDom::new_with_props(
         Harness,
         HarnessProps {
             rows,
             state,
             kind: kind.to_string(),
+            label: "Pods".to_string(),
+            inspected: inspected.map(str::to_string),
         },
     );
     dom.rebuild_in_place();
@@ -61,6 +78,77 @@ fn sample() -> Vec<Row> {
         pod("worker-2", "default", "Pending", "12m", "4"),
         pod("coredns-5", "kube-system", "Running", "9d", "1"),
     ]
+}
+
+/// The same table serving a non-pods kind, with that kind's own label.
+fn render_kind(rows: Vec<Row>, state: TableState, kind: &str, label: &str) -> String {
+    let mut dom = VirtualDom::new_with_props(
+        Harness,
+        HarnessProps {
+            rows,
+            state,
+            kind: kind.to_string(),
+            label: label.to_string(),
+            inspected: None,
+        },
+    );
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+fn row_ids(html: &str) -> Vec<String> {
+    html.match_indices("data-id=\"")
+        .map(|(idx, pat)| {
+            let rest = &html[idx + pat.len()..];
+            rest[..rest.find('"').expect("data-id must close")].to_string()
+        })
+        .collect()
+}
+
+/// A kind route's table sorts its own rows: deployments reorder by the active column
+/// exactly as pods do, so the kind pages are not a static, unsortable template.
+#[test]
+fn a_kind_table_sorts_its_rows_by_the_active_column() {
+    let rows = vec![
+        Row::new("uid-web", "web")
+            .with_namespace("prod")
+            .with_cell("ready", "2/2")
+            .with_cell("age", "5d"),
+        Row::new("uid-api", "api")
+            .with_namespace("prod")
+            .with_cell("ready", "1/1")
+            .with_cell("age", "2d"),
+        Row::new("uid-cron", "cron")
+            .with_namespace("prod")
+            .with_cell("ready", "0/1")
+            .with_cell("age", "9d"),
+    ];
+    let ascending = render_kind(
+        rows.clone(),
+        TableState::default(),
+        "deployments",
+        "Deployments",
+    );
+    let descending = render_kind(
+        rows,
+        TableState {
+            sort: Sort::new("name", SortDir::Desc),
+            ..TableState::default()
+        },
+        "deployments",
+        "Deployments",
+    );
+
+    assert!(
+        ascending.to_lowercase().contains("deployments"),
+        "the kind table must name the kind it lists: {ascending}"
+    );
+    assert_eq!(row_ids(&ascending), ["uid-api", "uid-cron", "uid-web"]);
+    assert_eq!(row_ids(&descending), ["uid-web", "uid-cron", "uid-api"]);
+    assert!(
+        descending.contains("aria-sort=\"descending\""),
+        "{descending}"
+    );
 }
 
 #[test]
@@ -379,4 +467,158 @@ fn perf_20k_rows_filter_and_frame() {
     let mounted = html.matches("data-id=").count();
     println!("mounted {mounted} of 20000 rows");
     assert!(mounted < 60, "window mounted {mounted} rows");
+}
+
+/// The `<tr ...>` open tag that owns `data-id="<id>"`.
+fn row_tag(html: &str, id: &str) -> String {
+    let at = html
+        .find(&format!("data-id=\"{id}\""))
+        .unwrap_or_else(|| panic!("no row {id} in {html}"));
+    let start = html[..at].rfind("<tr").expect("row tag start");
+    let end = start + html[start..].find('>').expect("row tag end");
+    html[start..=end].to_string()
+}
+
+#[test]
+fn the_inspected_row_carries_the_selected_state() {
+    let html = render_inspecting(sample(), TableState::default(), "pods", Some("api-7d9"));
+    let inspected = row_tag(&html, "api-7d9");
+    assert!(inspected.contains("selected"), "{inspected}");
+    for other in ["worker-2", "coredns-5"] {
+        let tag = row_tag(&html, other);
+        assert!(
+            !tag.contains("selected"),
+            "a row the panel is not showing claims the state: {tag}"
+        );
+    }
+}
+
+/// Switching objects has to move the state, not leave it on the row the panel just left.
+#[test]
+fn the_selected_state_follows_the_inspector_to_another_row() {
+    let first = render_inspecting(sample(), TableState::default(), "pods", Some("api-7d9"));
+    let switched = render_inspecting(sample(), TableState::default(), "pods", Some("coredns-5"));
+    assert!(row_tag(&first, "api-7d9").contains("selected"));
+    let moved = row_tag(&switched, "api-7d9");
+    assert!(
+        !moved.contains("selected"),
+        "the old row kept the state: {moved}"
+    );
+    assert!(row_tag(&switched, "coredns-5").contains("selected"));
+}
+
+fn event(id: &str, type_: &str, reason: &str, message: &str, age: &str) -> Row {
+    Row::new(id, format!("pod-{id}"))
+        .with_namespace("default")
+        .with_cell("type", type_)
+        .with_cell("reason", reason)
+        .with_cell("message", message)
+        .with_cell("age", age)
+}
+
+fn events() -> Vec<Row> {
+    vec![
+        event(
+            "newest",
+            "Warning",
+            "BackOff",
+            "Back-off restarting failed container",
+            "12s",
+        ),
+        event(
+            "middle",
+            "Normal",
+            "Pulled",
+            "Successfully pulled image",
+            "9m",
+        ),
+        event(
+            "oldest",
+            "Normal",
+            "Scheduled",
+            "Successfully assigned pod",
+            "3h",
+        ),
+    ]
+}
+
+/// The events table opens newest first and reorders on the same sort contract every other
+/// kind uses: the age column compares durations, not the rendered strings.
+#[test]
+fn events_sort_newest_first_and_reverse_on_the_age_column() {
+    let mut state = TableState {
+        sort: Sort::new("age", SortDir::Asc),
+        ..TableState::default()
+    };
+    let html = render_kind(events(), state.clone(), "events", "Events");
+    assert_eq!(row_ids(&html), ["newest", "middle", "oldest"]);
+
+    state.sort = Sort::new("age", SortDir::Desc);
+    let reversed = render_kind(events(), state, "events", "Events");
+    assert_eq!(row_ids(&reversed), ["oldest", "middle", "newest"]);
+}
+
+/// The type chips are the prototype's: `button.chip[data-evtype]` with a count, pressed
+/// state, and a filter that drops the rows they exclude.
+#[test]
+fn events_type_chips_count_and_filter_the_rows() {
+    let mut state = TableState {
+        sort: Sort::new("age", SortDir::Asc),
+        ..TableState::default()
+    };
+    state.set_filter("type", "Warning");
+    let html = render_kind(events(), state, "events", "Events");
+
+    assert_eq!(
+        row_ids(&html),
+        ["newest"],
+        "the type filter kept other rows"
+    );
+    let warning = html
+        .find("data-evtype=\"Warning\"")
+        .expect("the Warnings chip must render");
+    let tag_start = html[..warning].rfind("<button").expect("chip is a button");
+    let tag_end = html[warning..].find('>').expect("chip tag must close") + warning + 1;
+    let tag = &html[tag_start..tag_end];
+    assert!(
+        tag.contains("chip active"),
+        "the active chip is not marked: {tag}"
+    );
+    assert!(
+        tag.contains("aria-pressed=\"true\""),
+        "the active chip is not pressed: {tag}"
+    );
+    let all = html
+        .find("data-evtype=\"all\"")
+        .expect("the All chip must render");
+    let all_start = html[..all].rfind("<button").expect("chip is a button");
+    assert!(
+        !html[all_start..all].contains("active"),
+        "All must not look pressed while a filter is on"
+    );
+    assert!(
+        html.contains("aria-label=\"Event type\""),
+        "the chip group lost its label"
+    );
+    assert!(
+        html.contains(">3</span>"),
+        "the All chip must count every event, not just the visible ones"
+    );
+}
+
+/// The text filter searches the whole row, so a message-only match still shows up — and the
+/// events table has no namespace chips to conflict with the type segment.
+#[test]
+fn events_search_matches_message_text_and_hides_foreign_rows() {
+    let state = TableState {
+        sort: Sort::new("age", SortDir::Asc),
+        query: "pulled".to_owned(),
+        ..TableState::default()
+    };
+    let html = render_kind(events(), state, "events", "Events");
+    assert_eq!(row_ids(&html), ["middle"]);
+    assert!(
+        !html.contains("id=\"nsChips\""),
+        "events are cluster-scoped; namespace chips must not render"
+    );
 }

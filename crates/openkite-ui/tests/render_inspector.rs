@@ -56,7 +56,7 @@ fn render(kind: &str, state: InspectorState, data: InspectorData) -> String {
 
 fn open_on(kind: &str, tab: Tab) -> InspectorState {
     let mut state = InspectorState::default();
-    state.open("pod/prod/api-7d9", kind);
+    state.open("pod/prod/api-7d9");
     assert!(state.show_tab(kind, tab), "{kind} has no {tab:?} tab");
     state
 }
@@ -380,4 +380,22 @@ fn nested_schema_rows_indent_by_depth() {
     assert!(html.contains("data-depth=\"0\""), "{html}");
     assert!(html.contains("data-depth=\"1\""), "{html}");
     assert!(html.contains("Pod count"), "{html}");
+}
+
+/// The scrim must never arrive visible. At desktop width a `show` baked into markup fills the
+/// viewport at z-index 65 and eats the row click that switches the panel; `wire_inspector`
+/// adds the class below the narrow breakpoint and nowhere else.
+#[test]
+fn the_scrim_is_never_shown_by_markup() {
+    let html = render(
+        "pods",
+        open_on("pods", Tab::Overview),
+        InspectorData::default(),
+    );
+    assert!(html.contains("class=\"inspector-scrim\""), "{html}");
+    assert!(!html.contains("inspector-scrim show"), "{html}");
+
+    let html = render("pods", InspectorState::default(), InspectorData::default());
+    assert!(html.contains("class=\"inspector-scrim\""), "{html}");
+    assert!(!html.contains("inspector-scrim show"), "{html}");
 }
