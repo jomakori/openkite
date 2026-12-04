@@ -192,3 +192,36 @@ fn the_gear_is_the_last_control_in_the_topbar() {
     assert!(cluster.contains(r#"aria-label="Settings""#), "{cluster}");
     assert!(cluster.contains("#i-settings"), "{cluster}");
 }
+
+#[test]
+fn the_mobile_drawer_ships_the_hooks_its_script_drives() {
+    let html = render("/overview", Counts::new());
+
+    // The toggle is a disclosure: the script owns aria-expanded, the markup must start it
+    // closed and advertise that a layer opens from it.
+    let toggle = html
+        .split("class=\"icon-btn menu-toggle\"")
+        .nth(1)
+        .expect("a menu toggle");
+    let toggle = &toggle[..toggle.find('>').unwrap_or(toggle.len())];
+    assert!(toggle.contains("aria-expanded=\"false\""), "{toggle}");
+    assert!(toggle.contains("aria-haspopup=\"true\""), "{toggle}");
+
+    // The grip is the drag affordance inside the rail, decorative for assistive tech.
+    let grip = html
+        .split("class=\"menu-handle\"")
+        .nth(1)
+        .expect("a drawer grip");
+    assert!(grip.contains("aria-hidden=\"true\""), "{grip}");
+    assert!(grip.contains("class=\"mh-bar\""), "{grip}");
+
+    // The scrim is the pointer path out, so it is a real button with a name.
+    let backdrop = html
+        .split("class=\"sidebar-backdrop\"")
+        .nth(1)
+        .expect("a drawer scrim");
+    assert!(
+        backdrop.contains("aria-label=\"Close navigation\""),
+        "{backdrop}"
+    );
+}

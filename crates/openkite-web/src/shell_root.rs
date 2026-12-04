@@ -1,16 +1,21 @@
 //! `ShellRoot`: re-renders the shell chrome (sidebar, nav, topbar, cluster and
-//! connection chrome) around the dashboard body. When the embedded
-//! `#openkite-overview` payload parses, the body is the live `Overview` board,
-//! driven by `openkite_ui::board::apply`; otherwise it falls back to the
-//! server-rendered `body_html` the hydration client read out of `#page-body`,
-//! so a missing or unparseable payload never panics or blanks the page.
+//! connection chrome) around the page body.
+//!
+//! The body is picked from the payload the route embedded, in this order:
+//! `#openkite-table` → the live `ResourceTable` page (`crate::table_page`),
+//! `#openkite-overview` → the live `Overview` board, otherwise the
+//! server-rendered `body_html` the hydration client read out of `#page-body`.
+//! A missing or unparseable payload therefore never panics or blanks the page:
+//! it just keeps the markup the server sent.
 
 use dioxus::prelude::*;
 use openkite_ui::nav::{entry_path, OTHER_GROUP};
 use openkite_ui::{apply, AppShell, BoardAction, Outcome, Overview, OverviewData, OverviewLayout};
 
+use crate::table_page::TableView;
 use crate::wire::{connection_from_label, to_counts, to_kinds, ShellProps};
 use crate::wire_overview::{OverviewLayoutWire, OverviewPageWire};
+use crate::wire_table::TablePageWire;
 
 // Only the wasm32 persistence functions below touch `localStorage`; the native
 // fallbacks are no-ops, so this constant is wasm32-only to avoid a dead_code
@@ -19,13 +24,16 @@ use crate::wire_overview::{OverviewLayoutWire, OverviewPageWire};
 const OVERVIEW_LAYOUT_KEY: &str = "openkite.overview.layout";
 
 /// Inputs for [`ShellRoot`]: the shell chrome props, the server-rendered page
-/// body (the fallback), and the raw `#openkite-overview` JSON text if the
-/// hydration client found that script tag.
+/// body (the fallback), and the raw `#openkite-table` / `#openkite-overview` JSON
+/// texts if the hydration client found those script tags.
 #[derive(Props, Clone, PartialEq)]
 pub struct ShellRootProps {
     pub props: ShellProps,
     pub body_html: String,
     pub overview_json: Option<String>,
+    /// The pods table payload; `None` on every route that renders a static body.
+    #[props(default)]
+    pub table_json: Option<String>,
 }
 
 /// Wraps the dashboard body in a live `AppShell`. When `overview_json` parses
@@ -39,10 +47,15 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
         props,
         body_html,
         overview_json,
+        table_json,
     } = props;
     let counts = to_counts(&props.counts);
     let kinds = to_kinds(&props.kinds);
     let connection = connection_from_label(&props.connection);
+
+    let table = table_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<TablePageWire>(json).ok());
 
     let parsed = overview_json
         .as_deref()
@@ -68,17 +81,49 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
         }
     });
 
-    let body = match data {
-        Some(data) => rsx! {
-            Overview {
-                layout: layout.read().clone(),
-                data,
-                namespaces: Vec::<String>::new(),
-                on_action,
+    // The table payload wins over the overview payload, and over `body_html`: a route
+    // never carries both, and a route with neither keeps the server's markup.
+    let group = table.as_ref().and_then(|table| {
+        table.group.clone().or_else(|| {
+            kinds
+                .iter()
+                .find(|kind| kind.key == table.kind)
+                .map(|kind| kind.group.to_string())
+        })
+    });
+    let table_body = table.map(|table| {
+        let rows = table.rows();
+        let state = table.state();
+        let permissions = table.permissions();
+        rsx! {
+            TableView {
+                kind: table.kind.clone(),
+                label: table.label.clone(),
+                group: group.clone(),
+                cluster: table.cluster.clone(),
+                degraded: table.degraded.clone(),
+                rows,
+                state,
+                permissions,
+                targets: table.targets.clone(),
             }
-        },
-        None => rsx! {
-            div { dangerous_inner_html: "{body_html}" }
+        }
+    });
+
+    let body = match table_body {
+        Some(body) => body,
+        None => match data {
+            Some(data) => rsx! {
+                Overview {
+                    layout: layout.read().clone(),
+                    data,
+                    namespaces: Vec::<String>::new(),
+                    on_action,
+                }
+            },
+            None => rsx! {
+                div { dangerous_inner_html: "{body_html}" }
+            },
         },
     };
 
@@ -171,6 +216,7 @@ mod tests {
                 props: props(),
                 body_html: "<div class=\"page-body-stub\">page</div>".to_owned(),
                 overview_json: None,
+                table_json: None,
             },
         );
         dom.rebuild_in_place();
@@ -188,6 +234,7 @@ mod tests {
                 props: props(),
                 body_html: "<div class=\"page-body-stub\">page</div>".to_owned(),
                 overview_json: Some("not json".to_owned()),
+                table_json: None,
             },
         );
         dom.rebuild_in_place();
@@ -207,11 +254,96 @@ mod tests {
                 props: props(),
                 body_html: "<div class=\"page-body-stub\">page</div>".to_owned(),
                 overview_json: Some(overview_json),
+                table_json: None,
             },
         );
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
         assert!(!html.contains("page-body-stub"));
         assert!(html.contains("ovCustomize"));
+    }
+
+    fn table_json() -> String {
+        let rows = vec![
+            openkite_ui::Row::new("uid-a", "api-0")
+                .with_namespace("prod")
+                .with_cell("status", "Running"),
+            openkite_ui::Row::new("uid-b", "web-1")
+                .with_namespace("prod")
+                .with_cell("status", "Pending"),
+        ];
+        let wire = crate::wire_table::table_page(
+            "pods",
+            "Pods",
+            "prod-east",
+            &rows,
+            &openkite_ui::Sort::default(),
+            &openkite_ui::Permissions::allow_all(),
+            None,
+        );
+        serde_json::to_string(&wire).expect("table payload serializes")
+    }
+
+    fn render_shell(table_json: Option<String>) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            ShellRoot,
+            ShellRootProps {
+                props: props(),
+                body_html: "<div class=\"page-body-stub\">page</div>".to_owned(),
+                overview_json: None,
+                table_json,
+            },
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    fn ids(html: &str) -> Vec<String> {
+        html.match_indices(" id=\"")
+            .map(|(idx, _)| {
+                let rest = &html[idx + " id=\"".len()..];
+                rest[..rest.find('"').expect("id attribute must close")].to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shell_root_renders_the_live_table_when_the_payload_parses() {
+        let html = render_shell(Some(table_json()));
+        assert!(!html.contains("page-body-stub"));
+        assert!(
+            html.contains("api-0"),
+            "live rows must come from the payload"
+        );
+        assert!(
+            html.contains("class=\"bulk-bar\"") || html.contains("th-sort"),
+            "live table must be mounted"
+        );
+        assert!(
+            html.contains("inspectorScrim"),
+            "the live page owns the inspector"
+        );
+    }
+
+    #[test]
+    fn shell_root_falls_back_to_body_html_when_the_table_payload_is_unparseable() {
+        let html = render_shell(Some("not json".to_owned()));
+        assert!(html.contains("page-body-stub"));
+        assert!(!html.contains("inspectorScrim"));
+    }
+
+    /// The hydrated page must carry one of every control: the SSR table is replaced by the
+    /// live tree, never stacked underneath it.
+    #[test]
+    fn live_table_page_has_no_duplicate_ids() {
+        let html = render_shell(Some(table_json()));
+        let mut seen = std::collections::BTreeSet::new();
+        let duplicates: Vec<String> = ids(&html)
+            .into_iter()
+            .filter(|id| !seen.insert(id.clone()))
+            .collect();
+        assert!(duplicates.is_empty(), "duplicate ids: {duplicates:?}");
+        assert_eq!(html.matches(" id=\"inspectorScrim\"").count(), 1);
+        assert_eq!(html.matches("class=\"inspector\"").count(), 1);
     }
 }

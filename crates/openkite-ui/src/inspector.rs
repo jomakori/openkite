@@ -100,15 +100,19 @@ pub struct InspectorState {
 
 impl InspectorState {
     /// Open a row. A different row starts on Overview, the same row keeps its tab.
-    pub fn open(&mut self, id: impl Into<String>, kind: &str) {
+    ///
+    /// Returns whether the inspected object changed. Activating the row already under
+    /// inspection is a no-op, matching the prototype (`openkite-console.js:1070`): it
+    /// must not close the open panel, and it must not write the state signal either — a
+    /// write is what re-runs the detail fetcher, so a no-op click stays one request.
+    pub fn open(&mut self, id: impl Into<String>) -> bool {
         let id = id.into();
-        if self.open.as_deref() != Some(id.as_str()) {
-            self.tab = Tab::Overview;
+        if self.open.as_deref() == Some(id.as_str()) {
+            return false;
         }
-        if !has_tab(kind, self.tab) {
-            self.tab = Tab::Overview;
-        }
+        self.tab = Tab::Overview;
         self.open = Some(id);
+        true
     }
 
     pub fn close(&mut self) {
@@ -310,12 +314,14 @@ pub struct Gauge {
 }
 
 /// One container card in the Containers panel.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Container {
     pub name: String,
     pub image: String,
     pub ports: String,
     pub restarts: u32,
+    /// `ready` off the container's own status, so a card can say so without the row.
+    pub ready: bool,
     pub requests: String,
     pub limits: String,
     pub liveness: String,
@@ -384,6 +390,36 @@ pub struct InspectorData {
     pub schema: Vec<SchemaNode>,
     /// `None` until the manifest has been fetched for this row.
     pub manifest: Option<Manifest>,
+    /// Where the lazy per-object fetch stands. The list row carries no containers,
+    /// manifest, events or metrics, so those panes are only authoritative once this
+    /// reads [`DetailState::Loaded`].
+    pub detail_state: DetailState,
+    /// Why the detail fetch failed, shown in the panes it would have filled.
+    pub detail_error: Option<String>,
+    /// Why a section is legitimately empty, e.g. a cluster with no metrics-server.
+    pub detail_note: Option<String>,
+}
+
+/// Standing of the lazy detail request behind the inspector's data panes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailState {
+    /// Nothing has asked for the object's detail yet.
+    #[default]
+    Idle,
+    /// The request is in flight.
+    Loading,
+    /// The reply landed; the panes show what it carried.
+    Loaded,
+    /// The request failed; [`InspectorData::detail_error`] says why.
+    Failed,
+}
+
+impl DetailState {
+    /// True while no reply has landed, so a panel shows a pending hint instead of
+    /// claiming the object is empty.
+    pub fn pending(self) -> bool {
+        matches!(self, DetailState::Idle | DetailState::Loading)
+    }
 }
 
 impl InspectorData {
@@ -448,18 +484,44 @@ mod tests {
     #[test]
     fn opening_another_row_returns_to_overview() {
         let mut state = InspectorState::default();
-        state.open("pod/a", "pods");
+        assert!(state.open("pod/a"));
         assert!(state.show_tab("pods", Tab::Metrics));
-        state.open("pod/b", "pods");
+        assert!(state.open("pod/b"));
         assert_eq!(state.tab, Tab::Overview);
-        state.open("pod/b", "pods");
+        assert!(!state.open("pod/b"));
         assert_eq!(state.tab, Tab::Overview);
+    }
+
+    /// Clicking the row that is already inspected must not close the panel and must not
+    /// ask for the detail twice: the fetcher re-runs on every write, so the click has to
+    /// leave the state exactly as it found it.
+    #[test]
+    fn activating_the_inspected_row_again_is_a_no_op() {
+        let mut state = InspectorState::default();
+        assert!(state.open("pod/a"));
+        assert!(state.show_tab("pods", Tab::Events));
+        assert!(!state.open("pod/a"));
+        assert_eq!(state.open.as_deref(), Some("pod/a"));
+        assert_eq!(state.tab, Tab::Events, "the same row keeps its tab");
+    }
+
+    /// Switching rows writes the inspector state once per distinct object, which is what
+    /// makes the page issue exactly one detail request per switch.
+    #[test]
+    fn switching_rows_writes_the_state_once_per_object() {
+        let mut state = InspectorState::default();
+        let writes = ["pod/a", "pod/a", "pod/b", "pod/b", "pod/b", "pod/a"]
+            .into_iter()
+            .filter(|id| state.open(*id))
+            .count();
+        assert_eq!(writes, 3);
+        assert_eq!(state.open.as_deref(), Some("pod/a"));
     }
 
     #[test]
     fn the_action_menu_starts_closed_and_closes_with_the_inspector() {
         let mut state = InspectorState::default();
-        state.open("pod/a", "pods");
+        assert!(state.open("pod/a"));
         assert!(!state.menu_open);
         state.toggle_menu();
         assert!(state.menu_open);
@@ -470,7 +532,7 @@ mod tests {
     #[test]
     fn unavailable_tabs_are_refused() {
         let mut state = InspectorState::default();
-        state.open("svc/a", "services");
+        assert!(state.open("svc/a"));
         assert!(!state.show_tab("services", Tab::Metrics));
         assert_eq!(state.tab, Tab::Overview);
         assert!(state.show_tab("services", Tab::Yaml));

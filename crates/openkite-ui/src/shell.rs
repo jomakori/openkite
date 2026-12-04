@@ -216,11 +216,23 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         }
                     }
                 }
+                // Mobile drawer grip: the rail slides on X, so the drag affordance is a
+                // bar at its edge. Decorative for AT — Escape and the scrim button are
+                // the keyboard paths out — and `touch-action:none` in the sheet keeps a
+                // touch drag from scrolling the rail instead.
+                div { class: "menu-handle", "aria-hidden": "true",
+                    span { class: "mh-bar" }
+                }
             }
             button { class: "sidebar-backdrop", r#type: "button", aria_label: "Close navigation" }
             main { class: "main",
                 header { class: "topbar",
-                    button { class: "icon-btn menu-toggle", r#type: "button", aria_label: "Toggle navigation",
+                    button {
+                        class: "icon-btn menu-toggle",
+                        r#type: "button",
+                        aria_label: "Toggle navigation",
+                        aria_expanded: "false",
+                        aria_haspopup: "true",
                         Icon { name: "menu" }
                     }
                     div { class: "breadcrumbs",

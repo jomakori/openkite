@@ -19,6 +19,8 @@ use openkite_engine::actions::{
 };
 use openkite_engine::catalogue::{columns_for, CatalogueEntry};
 use openkite_engine::Engine;
+use openkite_ui::detail::{DetailEvent, DetailMetrics, ObjectDetail};
+use openkite_ui::inspector::Container;
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
 use openkite_ui::overview::{
     ArgoRow, CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout,
@@ -120,6 +122,73 @@ impl Live {
             None => timed(list_all::<Event>(client.clone())).await,
         };
         aggregated_event_rows(&raw.unwrap_or_default())
+    }
+
+    /// `/events` as table rows plus the object each row stands for.
+    ///
+    /// Same events, same aggregation as [`Self::events`]; the difference is the shape the
+    /// table needs — one cell per column, and a row id that maps to the involved object so a
+    /// click can open it in the shared inspector.
+    pub async fn events_table(
+        &self,
+        object_uid: Option<&str>,
+    ) -> (
+        Vec<openkite_ui::table::Row>,
+        Vec<crate::wire_events::DetailTarget>,
+        Option<String>,
+    ) {
+        let Live::Connected(engine) = self else {
+            return (
+                Vec::new(),
+                Vec::new(),
+                Some("The cluster is not reachable right now.".to_owned()),
+            );
+        };
+        let client = engine.client();
+        let raw = match object_uid {
+            Some(uid) => timed(openkite_engine::events::list_for_object(&client, uid)).await,
+            None => timed(list_all::<Event>(client.clone())).await,
+        };
+        let (raw, degraded) = match raw {
+            Some(events) => (events, None),
+            None => (
+                Vec::new(),
+                Some("Events could not be read from the cluster.".to_owned()),
+            ),
+        };
+        let keys = self.event_kind_keys().await;
+        let now_secs = (openkite_engine::events::now_millis() / 1000) as i64;
+        let (rows, targets) =
+            crate::wire_events::table_rows(&aggregated_events(&raw), now_secs, |kind| {
+                keys.get(kind).cloned()
+            });
+        (rows, targets, degraded)
+    }
+
+    /// Involved kind (`Pod`) -> catalogue key and nav label (`pods`, `Pods`) for the kinds the
+    /// cluster actually serves, so an event row can open its object.
+    async fn event_kind_keys(&self) -> BTreeMap<String, (String, String)> {
+        let Live::Connected(engine) = self else {
+            return BTreeMap::new();
+        };
+        let Ok(snapshot) = engine.catalogue().await else {
+            return BTreeMap::new();
+        };
+        let mut keys = BTreeMap::new();
+        for entry in &snapshot.catalogue.entries {
+            // Subresources (`pods/log`) are not rows anywhere, so they are not targets either.
+            if entry.plural.contains('/') {
+                continue;
+            }
+            let kind = openkite_ui::nav::CatalogueKind::from_served(
+                &entry.group,
+                &entry.kind,
+                &entry.plural,
+            );
+            keys.entry(entry.kind.clone())
+                .or_insert((kind.key.to_string(), kind.label.to_string()));
+        }
+        keys
     }
 
     /// Board data for `/`. See module docs for the per-field timeout/fallback behaviour.
@@ -384,6 +453,142 @@ impl Live {
         }
     }
 
+    /// One object's containers, manifest, events and usage, for the inspector's lazy panes.
+    ///
+    /// This is the read the list payload deliberately skips: the table ships rows, and the
+    /// inspector asks for the single object it has open. Containers, events and the
+    /// manifest come from that one `get`; usage comes from a second, optional
+    /// `metrics.k8s.io` read that degrades to a note rather than a failure.
+    pub async fn detail(
+        &self,
+        request: &crate::detail_api::DetailRequest,
+    ) -> Result<ObjectDetail, crate::detail_api::DetailFailure> {
+        use crate::detail_api::DetailFailure;
+
+        let Live::Connected(engine) = self else {
+            return Err(DetailFailure::upstream("engine unavailable"));
+        };
+        if request.name.trim().is_empty() {
+            return Err(DetailFailure::bad_request("missing object name"));
+        }
+
+        let snapshot = engine.catalogue().await.map_err(|error| {
+            DetailFailure::upstream(format!("catalogue discovery failed: {error}"))
+        })?;
+        let Some(entry) = snapshot.catalogue.entries.iter().find(|entry| {
+            let matches_kind = entry.plural.eq_ignore_ascii_case(&request.kind)
+                || entry.kind.eq_ignore_ascii_case(&request.kind);
+            matches_kind && (request.group.is_empty() || entry.group == request.group)
+        }) else {
+            return Err(DetailFailure::bad_request(format!(
+                "unknown kind: {}",
+                request.kind
+            )));
+        };
+
+        let resource = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind {
+                group: entry.group.clone(),
+                version: entry.version.clone(),
+                kind: entry.kind.clone(),
+            },
+            &entry.plural,
+        );
+        let client = engine.client();
+        let api: Api<DynamicObject> = match (entry.namespaced, request.namespace.as_deref()) {
+            (true, Some(namespace)) => Api::namespaced_with(client.clone(), namespace, &resource),
+            (true, None) => {
+                return Err(DetailFailure::bad_request(format!(
+                    "{} is namespaced; a namespace is required",
+                    entry.plural
+                )))
+            }
+            _ => Api::all_with(client.clone(), &resource),
+        };
+
+        let name = request.name.as_str();
+        let object = match tokio::time::timeout(QUERY_TIMEOUT, api.get(name)).await {
+            Ok(Ok(object)) => object,
+            Ok(Err(error)) => return Err(detail_failure(error, entry, name)),
+            Err(_) => {
+                tracing::warn!(kind = %entry.plural, %name, "detail query timed out");
+                return Err(DetailFailure::upstream(format!(
+                    "{} {name} query timed out",
+                    entry.kind
+                )));
+            }
+        };
+
+        let raw = match serde_json::to_value(&object) {
+            Ok(raw) => raw,
+            Err(error) => {
+                return Err(DetailFailure::upstream(format!(
+                    "{name} could not be read back: {error}"
+                )))
+            }
+        };
+
+        // Events are the same aggregation `/events` renders, scoped by the apiserver to the
+        // object's own uid so a per-object tab lists exactly what the cluster attributes to it.
+        let uid = raw
+            .pointer("/metadata/uid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let events = if uid.is_empty() {
+            Vec::new()
+        } else {
+            timed(openkite_engine::events::list_for_object(&client, &uid))
+                .await
+                .unwrap_or_default()
+                // The field selector already scopes the list; filtering here too keeps the
+                // tab honest against an apiserver that answered with more than it was asked
+                // for (the fixture fake ignores selectors).
+                .into_iter()
+                .filter(|event| event.involved_object.uid.as_deref() == Some(uid.as_str()))
+                .collect()
+        };
+
+        let is_pod = entry.plural == "pods";
+        // Discovery already told us whether this cluster serves metrics at all, so a pod
+        // without a sample can say which of the two reasons applies.
+        let metrics_served = snapshot
+            .catalogue
+            .entries
+            .iter()
+            .any(|entry| entry.group == "metrics.k8s.io" && entry.plural == "pods");
+        let (metrics, note) = if is_pod {
+            pod_detail_metrics(
+                &client,
+                &raw,
+                request.namespace.as_deref(),
+                name,
+                metrics_served,
+            )
+            .await
+        } else {
+            (
+                None,
+                Some("Usage is reported per pod; open a pod to see CPU and memory.".to_owned()),
+            )
+        };
+
+        let yaml = manifest_yaml(&raw);
+
+        Ok(ObjectDetail {
+            containers: containers_from(&raw),
+            // An empty render is a failed render: the pane says "pending" rather than
+            // claiming a manifest it cannot show.
+            yaml: (!yaml.is_empty()).then_some(yaml),
+            events: aggregated_event_rows(&events)
+                .iter()
+                .map(DetailEvent::from_event)
+                .collect(),
+            metrics,
+            note,
+        })
+    }
+
     pub async fn table(&self, trends: bool) -> Vec<Row> {
         let Live::Connected(engine) = self else {
             return Vec::new();
@@ -404,7 +609,12 @@ impl Live {
     /// `namespace` when given. Any failure — no cluster, unknown kind, discovery
     /// gap, or a failed/timed-out list — degrades to an empty table and a reason
     /// the caller can show, instead of erroring the page.
-    pub async fn rows_for(&self, kind_key: &str, namespace: Option<&str>) -> KindRows {
+    pub async fn rows_for(
+        &self,
+        kind_key: &str,
+        namespace: Option<&str>,
+        trends: bool,
+    ) -> KindRows {
         let Live::Connected(engine) = self else {
             return KindRows {
                 rows: Vec::new(),
@@ -414,9 +624,11 @@ impl Live {
 
         // Pods already have a typed projection that fills the table's health, restarts,
         // controller and QoS columns; the generic printer-column path cannot derive them.
+        // `trends` only means anything for this projection: it is the page asking for the
+        // readings the trend column draws.
         if kind_key == "pods" && namespace.is_none() {
             return KindRows {
-                rows: self.table(false).await,
+                rows: self.table(trends).await,
                 degraded: None,
             };
         }
@@ -484,6 +696,336 @@ impl Live {
             },
         }
     }
+}
+
+/// Maps a failed `get` onto the response the inspector shows: a missing object is a 404 the
+/// client can phrase, a denied read names the object, everything else is upstream.
+fn detail_failure(
+    error: kube::Error,
+    entry: &CatalogueEntry,
+    name: &str,
+) -> crate::detail_api::DetailFailure {
+    use crate::detail_api::DetailFailure;
+    match &error {
+        kube::Error::Api(response) if response.code == 404 => {
+            DetailFailure::not_found(format!("{} {name} does not exist", entry.kind))
+        }
+        kube::Error::Api(response) if response.code == 403 => {
+            DetailFailure::forbidden(format!("{} {name}: {}", entry.kind, response.message))
+        }
+        _ => DetailFailure::upstream(format!("{} {name} read failed: {error}", entry.kind)),
+    }
+}
+
+/// Containers as the panel renders them, read off the object's JSON: pod specs hang
+/// `containers` directly under `spec`, workload specs one level deeper under the template.
+/// Restarts and readiness come from the pod's own container statuses, matched by name.
+fn containers_from(raw: &serde_json::Value) -> Vec<Container> {
+    let Some(containers) = raw
+        .pointer("/spec/containers")
+        .or_else(|| raw.pointer("/spec/template/spec/containers"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let statuses = raw
+        .pointer("/status/containerStatuses")
+        .and_then(serde_json::Value::as_array);
+    containers
+        .iter()
+        .map(|container| {
+            let name = text(container, "/name");
+            let status = statuses
+                .and_then(|statuses| statuses.iter().find(|status| text(status, "/name") == name));
+            Container {
+                image: text(container, "/image"),
+                ports: ports_of(container),
+                restarts: status
+                    .and_then(|status| status.pointer("/restartCount"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32,
+                ready: status
+                    .and_then(|status| status.pointer("/ready"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                requests: resources_of(container, "requests"),
+                limits: resources_of(container, "limits"),
+                liveness: liveness_of(container),
+                mounts: mounts_of(container),
+                name,
+            }
+        })
+        .collect()
+}
+
+/// The object's manifest as YAML, minus the bookkeeping the apiserver keeps for itself
+/// (`managedFields` grows to hundreds of lines and no one reads it there) — the same
+/// trim `kubectl get -o yaml` applies.
+fn manifest_yaml(raw: &serde_json::Value) -> String {
+    let mut value = raw.clone();
+    if let Some(metadata) = value.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        metadata.remove("managedFields");
+    }
+    serde_yaml_ng::to_string(&value).unwrap_or_else(|error| {
+        tracing::warn!(%error, "manifest serialization failed");
+        String::new()
+    })
+}
+
+/// A string field by JSON pointer; empty when absent.
+fn text(value: &serde_json::Value, pointer: &str) -> String {
+    value
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// `8080/TCP, 9090/TCP`; `—` when the container declares no ports.
+fn ports_of(container: &serde_json::Value) -> String {
+    let ports: Vec<String> = container
+        .pointer("/ports")
+        .and_then(serde_json::Value::as_array)
+        .map(|ports| {
+            ports
+                .iter()
+                .filter_map(|port| {
+                    let number = port.pointer("/containerPort")?.as_u64()?;
+                    let protocol = port
+                        .pointer("/protocol")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("TCP");
+                    Some(format!("{number}/{protocol}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if ports.is_empty() {
+        "—".to_owned()
+    } else {
+        ports.join(", ")
+    }
+}
+
+/// One resource row, `cpu · memory`, keeping the apiserver's quantity spelling so the card
+/// reads like `kubectl describe`.
+fn resources_of(container: &serde_json::Value, key: &str) -> String {
+    let quantity = |resource: &str| -> Option<String> {
+        container
+            .pointer(&format!("/resources/{key}/{resource}"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    match (quantity("cpu"), quantity("memory")) {
+        (None, None) => "—".to_owned(),
+        (cpu, memory) => [cpu, memory]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · "),
+    }
+}
+
+/// The probe as the card shows it: `GET /healthz:8080`, `exec cat /tmp/ready`, `TCP :9000`.
+fn liveness_of(container: &serde_json::Value) -> String {
+    let Some(probe) = container.pointer("/livenessProbe") else {
+        return "—".to_owned();
+    };
+    if let Some(path) = probe
+        .pointer("/httpGet/path")
+        .and_then(serde_json::Value::as_str)
+    {
+        return format!("GET {path}:{}", probe_port(probe, "httpGet"));
+    }
+    if let Some(path) = probe
+        .pointer("/grpc/port")
+        .and_then(serde_json::Value::as_u64)
+    {
+        return format!("gRPC :{path}");
+    }
+    if let Some(port) = probe
+        .pointer("/tcpSocket/port")
+        .and_then(serde_json::Value::as_u64)
+    {
+        return format!("TCP :{port}");
+    }
+    let command: Vec<&str> = probe
+        .pointer("/exec/command")
+        .and_then(serde_json::Value::as_array)
+        .map(|command| {
+            command
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+    if command.is_empty() {
+        "—".to_owned()
+    } else {
+        format!("exec {}", command.join(" "))
+    }
+}
+
+/// A probe's port, which the apiserver reports as a number or an IANA name.
+fn probe_port(probe: &serde_json::Value, kind: &str) -> String {
+    let pointer = format!("/{kind}/port");
+    match probe.pointer(&pointer) {
+        Some(serde_json::Value::Number(number)) => number.to_string(),
+        Some(serde_json::Value::String(name)) => name.clone(),
+        _ => "—".to_owned(),
+    }
+}
+
+/// `2 volumes`; `—` when the container mounts nothing.
+fn mounts_of(container: &serde_json::Value) -> String {
+    let count = container
+        .pointer("/volumeMounts")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    match count {
+        0 => "—".to_owned(),
+        1 => "1 volume".to_owned(),
+        count => format!("{count} volumes"),
+    }
+}
+
+/// Usage for one pod from `metrics.k8s.io`, against the pod's own requests. A cluster
+/// without a metrics source answers that read with nothing, which is a note on the panel
+/// rather than a failed detail request.
+async fn pod_detail_metrics(
+    client: &kube::Client,
+    raw: &serde_json::Value,
+    namespace: Option<&str>,
+    name: &str,
+    metrics_served: bool,
+) -> (Option<DetailMetrics>, Option<String>) {
+    const NO_SOURCE: &str = "No metrics-server is reporting usage on this cluster.";
+    // The apiserver serves metrics, it just has nothing for this object (a finished pod,
+    // or one the scraper has not seen yet) — a different sentence than "no metrics here".
+    const NO_SAMPLE: &str =
+        "No usage is sampled for this pod; the metrics-server only reports running pods.";
+    let Some(namespace) = namespace else {
+        return (None, Some(NO_SOURCE.to_owned()));
+    };
+    if !metrics_served {
+        return (None, Some(NO_SOURCE.to_owned()));
+    }
+    let resource = ApiResource::from_gvk_with_plural(
+        &GroupVersionKind {
+            group: "metrics.k8s.io".to_owned(),
+            version: "v1beta1".to_owned(),
+            kind: "PodMetrics".to_owned(),
+        },
+        "pods",
+    );
+    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), namespace, &resource);
+    let usage = match tokio::time::timeout(QUERY_TIMEOUT, api.get(name)).await {
+        Ok(Ok(usage)) => usage,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, %name, "pod metrics unavailable");
+            return (None, Some(NO_SAMPLE.to_owned()));
+        }
+        Err(_) => return (None, Some("The metrics query timed out.".to_owned())),
+    };
+    let Ok(usage) = serde_json::to_value(&usage) else {
+        return (None, Some(NO_SOURCE.to_owned()));
+    };
+
+    let summed = |pointer: &str| -> f64 {
+        usage
+            .pointer("/containers")
+            .and_then(serde_json::Value::as_array)
+            .map(|containers| {
+                containers
+                    .iter()
+                    .filter_map(|container| container.pointer(pointer))
+                    .filter_map(serde_json::Value::as_str)
+                    .filter_map(parse_quantity)
+                    .sum()
+            })
+            .unwrap_or(0.0)
+    };
+    let (cpu_used, mem_used) = (summed("/usage/cpu"), summed("/usage/memory"));
+    let (cpu_request, mem_request) = pod_json_requests(raw);
+
+    (
+        Some(DetailMetrics {
+            cpu: usage_pair(cpu_used, cpu_request, format_cpu),
+            cpu_pct: percent(cpu_used, cpu_request),
+            mem: usage_pair(mem_used, mem_request, format_memory),
+            mem_pct: percent(mem_used, mem_request),
+        }),
+        None,
+    )
+}
+
+/// Usage against requests, or the bare usage when the pod requests nothing to compare to.
+fn usage_pair(used: f64, request: f64, format: fn(f64) -> String) -> String {
+    if request > 0.0 {
+        format!("{} / {}", format(used), format(request))
+    } else {
+        format!("{} of no request", format(used))
+    }
+}
+
+/// Cores as `250m` below one core, `2.50` above.
+fn format_cpu(cores: f64) -> String {
+    if cores < 1.0 {
+        format!("{}m", (cores * 1000.0).round() as i64)
+    } else {
+        format!("{cores:.2}")
+    }
+}
+
+/// Bytes as `420Mi` below a gibibyte, `1.2Gi` above.
+fn format_memory(bytes: f64) -> String {
+    if bytes >= GIB {
+        format!("{:.1}Gi", bytes / GIB)
+    } else {
+        format!("{}Mi", (bytes / (1024.0 * 1024.0)).round() as i64)
+    }
+}
+
+/// CPU cores and memory bytes a pod requests, read off its JSON with the same accounting as
+/// [`pod_cpu_request`]: app containers sum, init containers floor at their largest.
+fn pod_json_requests(raw: &serde_json::Value) -> (f64, f64) {
+    let sum = |path: &str, resource: &str| -> f64 {
+        raw.pointer(path)
+            .and_then(serde_json::Value::as_array)
+            .map(|containers| {
+                containers
+                    .iter()
+                    .filter_map(|container| {
+                        container
+                            .pointer(&format!("/resources/requests/{resource}"))
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(parse_quantity)
+                    })
+                    .sum()
+            })
+            .unwrap_or(0.0)
+    };
+    let init = |resource: &str| -> f64 {
+        raw.pointer("/spec/initContainers")
+            .and_then(serde_json::Value::as_array)
+            .map(|containers| {
+                containers
+                    .iter()
+                    .filter_map(|container| {
+                        container
+                            .pointer(&format!("/resources/requests/{resource}"))
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(parse_quantity)
+                    })
+                    .fold(0.0_f64, f64::max)
+            })
+            .unwrap_or(0.0)
+    };
+    (
+        sum("/spec/containers", "cpu").max(init("cpu")),
+        sum("/spec/containers", "memory").max(init("memory")),
+    )
 }
 
 /// What a drain needs to know about one pod, read off the pod itself.
@@ -989,15 +1531,7 @@ fn units(seconds: i64) -> String {
 /// Collapses raw events into the rows the events view renders: one row per cause inside the
 /// aggregation window, newest first, carrying its occurrence count and observed span.
 fn aggregated_event_rows(events: &[Event]) -> Vec<openkite_ui::inspector::Event> {
-    let now = openkite_engine::events::now_millis();
-    let mut aggregator = openkite_engine::events::EventAggregator::new();
-    for event in events {
-        aggregator.observe(event, now);
-    }
-    aggregator.expire(now);
-
-    aggregator
-        .rows()
+    aggregated_events(events)
         .into_iter()
         .filter_map(|row| {
             let openkite_engine::projection::RowStatus::Event(status) = row.status else {
@@ -1016,6 +1550,23 @@ fn aggregated_event_rows(events: &[Event]) -> Vec<openkite_ui::inspector::Event>
                 span: span_of(status.first_seen, status.last_seen),
             })
         })
+        .collect()
+}
+
+/// The same aggregation as [`aggregated_event_rows`], still in its engine shape: `/events`
+/// needs the involved object's kind, name and namespace, which the UI `Event` drops.
+fn aggregated_events(events: &[Event]) -> Vec<openkite_engine::projection::Row> {
+    let now = openkite_engine::events::now_millis();
+    let mut aggregator = openkite_engine::events::EventAggregator::new();
+    for event in events {
+        aggregator.observe(event, now);
+    }
+    aggregator.expire(now);
+
+    aggregator
+        .rows()
+        .into_iter()
+        .filter(|row| matches!(row.status, openkite_engine::projection::RowStatus::Event(_)))
         .collect()
 }
 

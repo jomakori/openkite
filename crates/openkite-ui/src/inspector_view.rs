@@ -9,8 +9,8 @@ use dioxus::prelude::*;
 
 use crate::access::{verb_for_action, Permissions};
 use crate::inspector::{
-    action_bar, default_schema, ActionBar, Gauge, InspectorData, InspectorState, Manifest,
-    QuickAction, SchemaNode, Tab,
+    action_bar, default_schema, ActionBar, Gauge, InspectorData, InspectorState, QuickAction,
+    SchemaNode, Tab,
 };
 
 #[derive(Props, Clone, PartialEq)]
@@ -42,21 +42,31 @@ fn icon(name: &'static str) -> Element {
     }
 }
 
-fn manifest_or_placeholder(manifest: Option<&Manifest>) -> Element {
-    match manifest {
-        Some(manifest) => rsx! {
+fn manifest_or_placeholder(data: &InspectorData) -> Element {
+    // The manifest only exists once the detail request lands, so a failed request must
+    // say so instead of spinning "Fetching manifest…" for the life of the panel.
+    if let Some(manifest) = data.manifest.as_ref() {
+        return rsx! {
             div { class: "yaml-bar",
                 span { class: "mono", "{manifest.line_count()} lines" }
                 span { class: "mono muted", "read only" }
             }
             pre { class: "yaml", "data-yaml": "loaded", "{manifest.text}" }
-        },
-        None => rsx! {
+        };
+    }
+    if let Some(error) = data.detail_error.as_ref() {
+        return rsx! {
             div { class: "yaml-bar",
-                span { class: "mono muted", "Fetching manifest…" }
+                span { class: "mono muted", "Manifest unavailable" }
             }
-            pre { class: "yaml", "data-yaml": "pending", aria_busy: "true", "" }
-        },
+            pre { class: "yaml", "data-yaml": "error", "{error}" }
+        };
+    }
+    rsx! {
+        div { class: "yaml-bar",
+            span { class: "mono muted", "Fetching manifest…" }
+        }
+        pre { class: "yaml", "data-yaml": "pending", aria_busy: "true", "" }
     }
 }
 
@@ -117,15 +127,37 @@ fn overview_panel(data: &InspectorData) -> Element {
 }
 
 fn containers_panel(data: &InspectorData) -> Element {
+    // The row carries no container list, so an empty list only means "none" once the
+    // detail request has come back; before that it renders the same pending hint the
+    // YAML pane shows instead of claiming the pod has no containers.
+    let settle = if data.detail_state.pending() {
+        rsx! {
+            p { class: "empty-hint", aria_busy: "true", "data-detail": "pending",
+                "Fetching containers…"
+            }
+        }
+    } else if data.containers.is_empty() {
+        rsx! {
+            p { class: "empty-hint", "data-detail": "empty", "This object has no containers." }
+        }
+    } else {
+        rsx! {}
+    };
     rsx! {
         div { "data-panel": "containers",
-            if data.containers.is_empty() {
-                p { class: "empty-hint", "This object has no containers." }
+            if let Some(error) = data.detail_error.clone() {
+                p { class: "empty-hint", "data-detail": "error", "{error}" }
             }
+            {settle}
             for ctr in data.containers.iter() {
                 div { class: "ctr-card",
                     div { class: "ctr-head",
                         span { class: "ctr-name mono", "{ctr.name}" }
+                        if ctr.ready {
+                            span { class: "pill success", "Ready" }
+                        } else {
+                            span { class: "pill warn", "Not ready" }
+                        }
                         span { class: "muted mono", "{ctr.restarts} restarts" }
                     }
                     div { class: "kv-list",
@@ -143,8 +175,32 @@ fn containers_panel(data: &InspectorData) -> Element {
 }
 
 fn metrics_panel(data: &InspectorData) -> Element {
+    // A cluster without a metrics-source reports nothing here; the panel says so in the
+    // same empty-state style the Events pane uses rather than rendering a blank box.
+    let settle = if let Some(error) = data.detail_error.clone() {
+        rsx! {
+            p { class: "empty-hint", "data-metrics": "error", "{error}" }
+        }
+    } else if data.detail_state.pending() {
+        rsx! {
+            p { class: "empty-hint", aria_busy: "true", "data-metrics": "pending",
+                "Fetching usage…"
+            }
+        }
+    } else if data.gauges.is_empty() {
+        let note = data
+            .detail_note
+            .clone()
+            .unwrap_or_else(|| "No metrics reported for this object.".to_string());
+        rsx! {
+            p { class: "empty-hint", "data-metrics": "unavailable", "{note}" }
+        }
+    } else {
+        rsx! {}
+    };
     rsx! {
         div { "data-panel": "metrics",
+            {settle}
             div { class: "gauge-row",
                 for gauge in data.gauges.iter() {
                     {gauge_row(gauge)}
@@ -218,11 +274,26 @@ fn schema_panel(data: &InspectorData) -> Element {
 }
 
 fn events_panel(data: &InspectorData) -> Element {
+    // Events ride the same lazy request as the rest of the detail, so the empty sentence
+    // is only true once that request has landed.
+    let settle = if let Some(error) = data.detail_error.clone() {
+        rsx! {
+            p { class: "empty-hint", "data-events": "error", "{error}" }
+        }
+    } else if data.detail_state.pending() {
+        rsx! {
+            p { class: "empty-hint", aria_busy: "true", "data-events": "pending", "Fetching events…" }
+        }
+    } else if data.events.is_empty() {
+        rsx! {
+            p { class: "empty-hint", "data-events": "empty", "No events in the last 15 minutes." }
+        }
+    } else {
+        rsx! {}
+    };
     rsx! {
         div { "data-panel": "events",
-            if data.events.is_empty() {
-                p { class: "empty-hint", "No events in the last 15 minutes." }
-            }
+            {settle}
             ul { class: "ev-list",
                 for event in data.events.iter() {
                     li { class: if event.kind == "Warning" { "ev warn" } else { "ev" },
@@ -254,7 +325,7 @@ fn panel(tab: Tab, data: &InspectorData, on_goto: EventHandler<String>) -> Eleme
         Tab::Resources => resources_panel(data, on_goto),
         Tab::Schema => schema_panel(data),
         Tab::Yaml => {
-            rsx! { div { "data-panel": "yaml", {manifest_or_placeholder(data.manifest.as_ref())} } }
+            rsx! { div { "data-panel": "yaml", {manifest_or_placeholder(data)} } }
         }
         Tab::Events => events_panel(data),
     };
@@ -339,9 +410,15 @@ pub fn Inspector(props: InspectorProps) -> Element {
     let ns = props.namespace.clone().unwrap_or_else(|| "—".to_string());
 
     rsx! {
+        // The scrim is a phone-only presentation. Markup cannot decide that: the server does
+        // not know the viewport, and a `show` baked into the open state would put a
+        // z-index 65 blocker over the table at desktop width, where a row click has to reach
+        // the row and switch the panel. `wire_inspector` adds `show` below the shell's
+        // narrow breakpoint, the same breakpoint that makes the panel a full-bleed sheet.
         button {
             r#type: "button",
-            class: if open { "inspector-scrim open" } else { "inspector-scrim" },
+            id: "inspectorScrim",
+            class: "inspector-scrim",
             "data-part": "scrim",
             aria_label: "Close the inspector",
             onclick: move |_| on_close.call(()),
