@@ -1,9 +1,10 @@
 //! Render proof for the inspector: tab set, quick actions and panel markup.
 
 use dioxus::prelude::*;
+use openkite_ui::detail::DetailReply;
 use openkite_ui::inspector::{
-    action_bar, tabs_for, Container, Detail, Event, Gauge, InspectorData, InspectorState, Manifest,
-    ResourceLink, SchemaNode, Tab,
+    action_bar, tabs_for, Container, Detail, DetailState, Event, Gauge, InspectorData,
+    InspectorState, Manifest, ResourceLink, SchemaNode, Tab,
 };
 use openkite_ui::inspector_view::Inspector;
 use openkite_ui::nav::CATALOGUE;
@@ -194,6 +195,7 @@ fn containers_panel_renders_one_card_per_container() {
                 image: "ghcr.io/jomakori/openkite:latest".to_string(),
                 ports: "8080/TCP".to_string(),
                 restarts: 2,
+                ready: true,
                 requests: "100m / 128Mi".to_string(),
                 limits: "500m / 512Mi".to_string(),
                 liveness: "/healthz".to_string(),
@@ -233,6 +235,81 @@ fn metrics_panel_uses_gauges() {
     assert_eq!(html.matches("class=\"meter\"").count(), 2, "{html}");
     assert!(html.contains("width:36%"), "{html}");
     assert!(html.contains("width:100%"), "clamped: {html}");
+}
+
+/// The reply the server actually sends for a pod, parsed off the wire and folded into the
+/// data the row alone can produce — the path the live inspector takes.
+fn arrived() -> InspectorData {
+    let reply: DetailReply = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "detail": {
+            "containers": [{
+                "name": "app",
+                "image": "ghcr.io/jomakori/openkite:cache",
+                "ports": "—",
+                "ready": false,
+                "restarts": 7,
+                "requests": "250m · 256Mi",
+                "limits": "512Mi",
+                "liveness": "—",
+                "mounts": "—",
+            }],
+            "yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: cache-2f1a-uvwxy\n",
+            "events": [{
+                "warning": true,
+                "reason": "BackOff",
+                "message": "Back-off restarting failed container app",
+                "age": "0s",
+                "count": 6,
+                "span": "9m",
+            }],
+            "metrics": null,
+            "note": "No metrics-server is reporting usage on this cluster.",
+        },
+        "error": null,
+    }))
+    .expect("wire reply parses");
+    reply
+        .detail
+        .expect("detail present")
+        .merge(InspectorData::with_detail(sample_detail()))
+}
+
+#[test]
+fn containers_appear_when_the_detail_reply_lands() {
+    let html = render("pods", open_on("pods", Tab::Containers), arrived());
+    assert!(html.contains("ghcr.io/jomakori/openkite:cache"), "{html}");
+    assert!(html.contains("250m · 256Mi"), "{html}");
+    assert!(html.contains("7 restarts"), "{html}");
+    assert!(!html.contains("Fetching containers"), "{html}");
+    assert!(!html.contains("has no containers"), "{html}");
+}
+
+#[test]
+fn yaml_pane_says_loaded_only_when_the_reply_carried_a_manifest() {
+    let loaded = render("pods", open_on("pods", Tab::Yaml), arrived());
+    assert!(loaded.contains("data-yaml=\"loaded\""), "{loaded}");
+    assert!(loaded.contains("kind: Pod"), "{loaded}");
+
+    // A reply that carried no manifest (a kind the server cannot render) must not claim to
+    // be loaded: the pane keeps its pending state instead of rendering empty YAML.
+    let mut without = InspectorData::with_detail(sample_detail());
+    without.detail_state = DetailState::Loaded;
+    let html = render("pods", open_on("pods", Tab::Yaml), without);
+    assert!(!html.contains("data-yaml=\"loaded\""), "{html}");
+    assert!(html.contains("data-yaml=\"pending\""), "{html}");
+}
+
+#[test]
+fn metrics_without_a_source_render_the_servers_note_not_a_blank_panel() {
+    let html = render("pods", open_on("pods", Tab::Metrics), arrived());
+    assert!(html.contains("data-metrics=\"unavailable\""), "{html}");
+    assert!(
+        html.contains("No metrics-server is reporting usage on this cluster."),
+        "{html}"
+    );
+    assert!(!html.contains("data-metrics=\"pending\""), "{html}");
+    assert_eq!(html.matches("class=\"meter\"").count(), 0, "{html}");
 }
 
 #[test]

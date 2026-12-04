@@ -310,12 +310,14 @@ pub struct Gauge {
 }
 
 /// One container card in the Containers panel.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Container {
     pub name: String,
     pub image: String,
     pub ports: String,
     pub restarts: u32,
+    /// `ready` off the container's own status, so a card can say so without the row.
+    pub ready: bool,
     pub requests: String,
     pub limits: String,
     pub liveness: String,
@@ -384,6 +386,36 @@ pub struct InspectorData {
     pub schema: Vec<SchemaNode>,
     /// `None` until the manifest has been fetched for this row.
     pub manifest: Option<Manifest>,
+    /// Where the lazy per-object fetch stands. The list row carries no containers,
+    /// manifest, events or metrics, so those panes are only authoritative once this
+    /// reads [`DetailState::Loaded`].
+    pub detail_state: DetailState,
+    /// Why the detail fetch failed, shown in the panes it would have filled.
+    pub detail_error: Option<String>,
+    /// Why a section is legitimately empty, e.g. a cluster with no metrics-server.
+    pub detail_note: Option<String>,
+}
+
+/// Standing of the lazy detail request behind the inspector's data panes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailState {
+    /// Nothing has asked for the object's detail yet.
+    #[default]
+    Idle,
+    /// The request is in flight.
+    Loading,
+    /// The reply landed; the panes show what it carried.
+    Loaded,
+    /// The request failed; [`InspectorData::detail_error`] says why.
+    Failed,
+}
+
+impl DetailState {
+    /// True while no reply has landed, so a panel shows a pending hint instead of
+    /// claiming the object is empty.
+    pub fn pending(self) -> bool {
+        matches!(self, DetailState::Idle | DetailState::Loading)
+    }
 }
 
 impl InspectorData {

@@ -2,15 +2,20 @@
 //! live cluster data (see `live.rs` for the cluster adapter).
 
 mod shell_root;
+pub mod table_page;
 pub mod wire;
 pub mod wire_actions;
+pub mod wire_menu;
 pub mod wire_overview;
 pub mod wire_shell;
+pub mod wire_table;
 pub use shell_root::ShellRoot;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod actions_api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod assets;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod detail_api;
 #[cfg(all(not(target_arch = "wasm32"), feature = "fixtures"))]
 pub mod fixtures;
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,10 +48,9 @@ mod server {
     };
     use dioxus::prelude::*;
     use openkite_ui::overview::{BoardAction, OverviewData, OverviewLayout};
-    use openkite_ui::table::{Row, TableState};
+    use openkite_ui::table::{Row, Sort, TableState};
     use openkite_ui::{
-        build_nav, entry_for_path, AppShell, CatalogueKind, Connection, Counts, Overview,
-        ResourceTable, VIEWS,
+        build_nav, entry_for_path, AppShell, CatalogueKind, Connection, Counts, Overview, VIEWS,
     };
 
     use crate::assets;
@@ -97,6 +101,10 @@ mod server {
         // `with_state` before merging back into one `Router`.
         let actions = Router::new()
             .route("/api/actions", post(crate::actions_api::act))
+            // The inspector's lazy detail read lives beside the action route and shares its
+            // narrower state: `table_page` asks for one object instead of the page shipping
+            // every row's manifest.
+            .route("/api/detail", post(crate::detail_api::detail))
             .with_state(Arc::clone(&live));
         router
             .fallback(not_found)
@@ -295,11 +303,7 @@ mod server {
 
     #[allow(non_snake_case)]
     fn TablePage(props: TablePageProps) -> Element {
-        let on_open = use_callback(|_: String| {});
-        let on_state = use_callback(|_: TableState| {});
-        let on_scroll = use_callback(|_: f64| {});
         let counts = Counts::new().with("pods", props.rows.len());
-        let state = TableState::default();
         rsx! {
             AppShell {
                 counts,
@@ -308,28 +312,26 @@ mod server {
                 cluster: props.cluster.clone(),
                 connection: props.connection,
                 children: rsx! {
-                    div { class: "page-head",
-                        div {
-                            div { class: "eyebrow", "Workloads" }
-                            h1 { "Pods" }
-                            p { class: "page-sub", "All pods in {props.cluster}" }
-                        }
-                    }
-                    ResourceTable {
+                    crate::table_page::TableView {
                         kind: "pods".to_string(),
                         label: "Pods".to_string(),
+                        group: group_for(&props.kinds, "pods"),
+                        cluster: props.cluster.clone(),
                         rows: props.rows.clone(),
-                        state: state.clone(),
-                        namespaces: Vec::new(),
-                        on_open,
-                        on_state,
-                        scroll_top: 0.0,
-                        on_scroll,
+                        state: TableState::default(),
                         permissions: props.permissions.clone(),
                     }
                 },
             }
         }
+    }
+
+    /// The nav group a kind belongs to, as the page eyebrow shows it.
+    fn group_for(kinds: &[CatalogueKind], key: &str) -> Option<String> {
+        kinds
+            .iter()
+            .find(|kind| kind.key == key)
+            .map(|kind| kind.group.to_string())
     }
 
     #[derive(Props, Clone, PartialEq)]
@@ -347,17 +349,7 @@ mod server {
 
     #[allow(non_snake_case)]
     fn KindPage(props: KindPageProps) -> Element {
-        let on_open = use_callback(|_: String| {});
-        let on_state = use_callback(|_: TableState| {});
-        let on_scroll = use_callback(|_: f64| {});
         let counts = Counts::new();
-        let state = TableState::default();
-        let subtitle = format!("All {} in {}", props.label.to_lowercase(), props.cluster);
-        let eyebrow = props
-            .kinds
-            .iter()
-            .find(|kind| kind.key == props.kind)
-            .map(|kind| kind.group.to_string());
         rsx! {
             AppShell {
                 counts,
@@ -366,28 +358,14 @@ mod server {
                 cluster: props.cluster.clone(),
                 connection: props.connection,
                 children: rsx! {
-                    div { class: "page-head",
-                        div {
-                            if let Some(group) = eyebrow.clone() {
-                                div { class: "eyebrow", "{group}" }
-                            }
-                            h1 { "{props.label}" }
-                            p { class: "page-sub", "{subtitle}" }
-                        }
-                    }
-                    if let Some(reason) = props.degraded.clone() {
-                        p { class: "page-note", "{reason}" }
-                    }
-                    ResourceTable {
+                    crate::table_page::TableView {
                         kind: props.kind.clone(),
                         label: props.label.clone(),
+                        group: group_for(&props.kinds, &props.kind),
+                        cluster: props.cluster.clone(),
+                        degraded: props.degraded.clone(),
                         rows: props.rows.clone(),
-                        state: state.clone(),
-                        namespaces: Vec::new(),
-                        on_open,
-                        on_state,
-                        scroll_top: 0.0,
-                        on_scroll,
+                        state: TableState::default(),
                         permissions: props.permissions.clone(),
                     }
                 },
@@ -454,28 +432,30 @@ mod server {
     }
 
     /// Renders a page component to a full HTML document, patching the icon sprite's
-    /// hrefs the same way `openkite-ui`'s `dump_*` examples do. `overview_script` is the
-    /// `#openkite-overview` payload tag for the overview route (empty string for every
-    /// other route, and empty under a default SSR build), inserted right after the
-    /// shell props script so it never disturbs the SSR body markup.
+    /// hrefs the same way `openkite-ui`'s `dump_*` examples do. `page_script` carries the
+    /// route's payload tags — `#openkite-overview` on the overview route, `#openkite-table`
+    /// on the pods routes — plus the wire scripts that route needs (empty string under a
+    /// default SSR build), inserted right after the shell props script so it never
+    /// disturbs the SSR body markup.
     fn html_document(
         title: &str,
         body_inner: String,
         props_script: &str,
-        overview_script: &str,
+        page_script: &str,
     ) -> String {
         let mut body = body_inner;
         body = body.replace(&format!("{UI_CRATE_DIR}/assets/icons.svg#"), "#");
         body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
         let script_tag = assets::script_tag();
         let shell_script = crate::wire_shell::shell_script();
-        let props_block = if overview_script.is_empty() {
+        let menu_script = crate::wire_menu::menu_script();
+        let props_block = if page_script.is_empty() {
             format!("{props_script}\n")
         } else {
-            format!("{props_script}\n{overview_script}\n")
+            format!("{props_script}\n{page_script}\n")
         };
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{script_tag}\n</body>\n</html>\n"
         )
     }
 
@@ -529,6 +509,19 @@ mod server {
             cluster.clone(),
             connection,
         ));
+        let payload = crate::wire_table::table_page(
+            "pods",
+            "Pods",
+            cluster.clone(),
+            &rows,
+            &Sort::default(),
+            &permissions,
+        );
+        let page_script = [
+            crate::wire_table::table_script(&payload),
+            crate::wire_actions::actions_script(),
+        ]
+        .concat();
         let mut dom = VirtualDom::new_with_props(
             TablePage,
             TablePageProps {
@@ -544,7 +537,7 @@ mod server {
             "openkite · Pods",
             dioxus_ssr::render(&dom),
             &props_script,
-            &crate::wire_actions::actions_script(),
+            &page_script,
         )
     }
 
@@ -585,13 +578,28 @@ mod server {
             props.connection,
         ));
         let label = props.label.clone();
+        // Only the pods kind carries a live table payload; every other kind page keeps
+        // the server-rendered body and just gets the wire script that drives it.
+        let payload = if props.kind == "pods" {
+            crate::wire_table::table_script(&crate::wire_table::table_page(
+                props.kind.clone(),
+                props.label.clone(),
+                props.cluster.clone(),
+                &props.rows,
+                &Sort::default(),
+                &props.permissions,
+            ))
+        } else {
+            String::new()
+        };
+        let page_script = [payload, crate::wire_actions::actions_script()].concat();
         let mut dom = VirtualDom::new_with_props(KindPage, props);
         dom.rebuild_in_place();
         html_document(
             &format!("openkite · {label}"),
             dioxus_ssr::render(&dom),
             &props_script,
-            &crate::wire_actions::actions_script(),
+            &page_script,
         )
     }
 
@@ -973,6 +981,57 @@ mod server {
                 wire_ids, ssr_ids,
                 "overview script widget ids must match the SSR widget cards"
             );
+        }
+
+        /// The pods routes must embed exactly one `#openkite-table` payload, it must parse,
+        /// and its rows must be the rows the SSR table rendered — one source, not two.
+        #[cfg(feature = "hydrate")]
+        #[tokio::test]
+        async fn hydrate_build_embeds_table_script_with_the_served_rows() {
+            let router = router(Arc::new(Live::unavailable()));
+
+            let page = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/table")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = page.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+
+            let open_tag = "<script id=\"openkite-table\" type=\"application/json\">";
+            assert_eq!(
+                html.matches(open_tag).count(),
+                1,
+                "document must embed exactly one #openkite-table script"
+            );
+            let start = html.find(open_tag).unwrap() + open_tag.len();
+            let end = html[start..]
+                .find("</script>")
+                .expect("table script must have a closing tag");
+            let payload: crate::wire_table::TablePageWire =
+                serde_json::from_str(&html[start..start + end])
+                    .expect("table script must parse back to JSON");
+
+            assert_eq!(
+                payload.rows.len(),
+                html.matches("data-id=\"").count(),
+                "payload rows must be the rows the SSR table rendered"
+            );
+
+            let mut seen = std::collections::BTreeSet::new();
+            let duplicates: Vec<&str> = html
+                .match_indices(" id=\"")
+                .map(|(idx, _)| {
+                    let rest = &html[idx + " id=\"".len()..];
+                    &rest[..rest.find('"').expect("id attribute must close")]
+                })
+                .filter(|id| !seen.insert(*id))
+                .collect();
+            assert!(duplicates.is_empty(), "duplicate ids: {duplicates:?}");
         }
     }
 }

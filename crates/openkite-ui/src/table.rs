@@ -243,6 +243,9 @@ pub struct TableState {
     pub page: usize,
     pub selected: BTreeSet<String>,
     pub hidden: BTreeSet<String>,
+    /// View-local column order set from the column menu; empty means catalogue order.
+    /// Only the pinned identity column and the columns this kind actually has are honoured.
+    pub order: Vec<String>,
     pub expanded: BTreeSet<String>,
 }
 
@@ -257,20 +260,118 @@ impl Default for TableState {
             page: 0,
             selected: BTreeSet::new(),
             hidden: BTreeSet::new(),
+            order: Vec::new(),
             expanded: BTreeSet::new(),
         }
     }
 }
 
 impl TableState {
-    /// Columns actually rendered: the first column is always shown, as in the prototype.
+    /// The identity column: it leads the table, cannot be hidden and cannot be moved.
+    pub fn pinned_column(kind: &str) -> &'static str {
+        columns(kind).first().map(|col| col.id).unwrap_or("name")
+    }
+
+    /// Every column for `kind`, in the order this view has arranged them. Ids the
+    /// view does not know are ignored; columns it has never seen keep catalogue order.
+    pub fn ordered_columns(&self, kind: &str) -> Vec<Column> {
+        let all = columns(kind);
+        let mut out: Vec<Column> = Vec::with_capacity(all.len());
+        for id in &self.order {
+            if let Some(col) = all.iter().find(|col| col.id == id.as_str()) {
+                if !out.iter().any(|seen| seen.id == col.id) {
+                    out.push(*col);
+                }
+            }
+        }
+        for col in all {
+            if !out.iter().any(|seen| seen.id == col.id) {
+                out.push(*col);
+            }
+        }
+        out
+    }
+
+    /// Columns actually rendered: the pinned identity column always leads and is
+    /// always visible, as in the prototype.
     pub fn visible_columns(&self, kind: &str) -> Vec<Column> {
-        columns(kind)
-            .iter()
-            .enumerate()
-            .filter(|(index, col)| *index == 0 || !self.hidden.contains(col.id))
-            .map(|(_, col)| *col)
+        let pinned = Self::pinned_column(kind);
+        self.ordered_columns(kind)
+            .into_iter()
+            .filter(|col| col.id == pinned || !self.hidden.contains(col.id))
             .collect()
+    }
+
+    /// Whether the column menu may disable `column`: never the pinned column, and
+    /// never the last one still visible.
+    pub fn can_hide(&self, kind: &str, column: &str) -> bool {
+        if column == Self::pinned_column(kind) {
+            return false;
+        }
+        // The trend column is an extra beside the pinned identity column, so hiding it
+        // can never empty the table.
+        if column == TREND_COLUMN.id && trend_kinds(kind) {
+            return true;
+        }
+        self.hidden.contains(column) || self.visible_columns(kind).len() > 1
+    }
+
+    pub fn set_column_visible(&mut self, kind: &str, column: &str, visible: bool) -> bool {
+        if !visible && !self.can_hide(kind, column) {
+            return false;
+        }
+        if visible {
+            self.hidden.remove(column);
+        } else {
+            self.hidden.insert(column.to_string());
+        }
+        true
+    }
+
+    /// Move one column one slot up (`delta` -1) or down (+1) within the view order.
+    /// The pinned column keeps the first slot, so a move can never displace it.
+    pub fn move_column(&mut self, kind: &str, column: &str, delta: isize) -> bool {
+        let pinned = Self::pinned_column(kind);
+        if column == pinned {
+            return false;
+        }
+        let ids: Vec<String> = self
+            .ordered_columns(kind)
+            .into_iter()
+            .map(|col| col.id.to_string())
+            .collect();
+        let Some(from) = ids.iter().position(|id| id == column) else {
+            return false;
+        };
+        let to = (from as isize + delta).clamp(1, ids.len() as isize - 1) as usize;
+        if to == from {
+            return false;
+        }
+        let mut next = ids;
+        let moved = next.remove(from);
+        next.insert(to, moved);
+        self.order = next;
+        true
+    }
+
+    /// Whether the view has moved or hidden anything. Drives the Reset button.
+    pub fn columns_customised(&self, kind: &str) -> bool {
+        if !self.hidden.is_empty() {
+            return true;
+        }
+        let catalogue: Vec<&str> = columns(kind).iter().map(|col| col.id).collect();
+        let current: Vec<&str> = self
+            .ordered_columns(kind)
+            .iter()
+            .map(|col| col.id)
+            .collect();
+        current != catalogue
+    }
+
+    /// Restore the catalogue order and every column's visibility.
+    pub fn reset_columns(&mut self) {
+        self.order.clear();
+        self.hidden.clear();
     }
 
     /// Columns for a measured list: the kind's own set with the trend column after
@@ -282,6 +383,22 @@ impl TableState {
             || self.hidden.contains(TREND_COLUMN.id)
             || cols.iter().any(|col| col.id == TREND_COLUMN.id)
         {
+            return cols;
+        }
+        let at = cols
+            .iter()
+            .position(|col| col.id == "age")
+            .map(|index| index + 1)
+            .unwrap_or(cols.len());
+        cols.insert(at, TREND_COLUMN);
+        cols
+    }
+
+    /// Every column the menu must offer: the view's order plus the measured trend column
+    /// when this list renders one, hidden columns included so they can be switched back.
+    pub fn menu_columns(&self, kind: &str, measured: bool) -> Vec<Column> {
+        let mut cols = self.ordered_columns(kind);
+        if !measured || !trend_kinds(kind) || cols.iter().any(|col| col.id == TREND_COLUMN.id) {
             return cols;
         }
         let at = cols

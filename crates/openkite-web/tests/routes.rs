@@ -103,6 +103,75 @@ async fn charts_stylesheet_is_served_beside_the_console_sheet() {
     assert!(css.contains("data-tone=\"warn\""));
 }
 
+// OKT-311: the served page must carry the popup menu and column menu the script drives.
+#[tokio::test]
+async fn table_page_ships_the_menu_markup_and_script() {
+    let response = test_router()
+        .oneshot(
+            Request::get("/table")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    for needle in [
+        "class=\"menu-scrim\"",
+        "class=\"menu-pop col-menu\"",
+        "class=\"col-list",
+        "class=\"col-move\"",
+        "id=\"colBtn\"",
+        "aria-haspopup=\"menu\"",
+        "data-menu-pop=\"colBtn\"",
+        "data-col-reset",
+        "id=\"openkite-menu\"",
+    ] {
+        assert!(html.contains(needle), "missing {needle}");
+    }
+}
+
+#[tokio::test]
+async fn table_page_menu_script_delegates_from_the_document() {
+    let response = test_router()
+        .oneshot(
+            Request::get("/table")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    let script = html
+        .split_once("<script id=\"openkite-menu\">")
+        .and_then(|(_, rest)| rest.split_once("</script>"))
+        .map(|(script, _)| script)
+        .expect("the served page must carry the menu script");
+
+    // Hydration replaces the SSR tree, so per-node binding would leave the live trigger
+    // dead. The script must listen on the document and resolve the panel from the
+    // trigger it was clicked on.
+    for needle in [
+        "document.addEventListener('click'",
+        "event.target.closest('[data-menu-trigger]')",
+        "event.target.closest('[data-menu-pop]')",
+        "closest(LIVE_ROOT)",
+        "var LIVE_ROOT = '#ok-shell-root'",
+        "ok:hydrated",
+    ] {
+        assert!(script.contains(needle), "menu script lost {needle}");
+    }
+    assert!(
+        !script.contains("getElementById"),
+        "menu script must not look menu nodes up by id: hydration duplicates every id"
+    );
+}
+
 #[tokio::test]
 async fn unknown_paths_404() {
     let response = test_router()

@@ -2,8 +2,8 @@
 
 use dioxus::prelude::*;
 use openkite_ui::inspector::{
-    Container, Detail, Event, Gauge, InspectorData, InspectorState, Manifest, ResourceLink,
-    SchemaNode, Tab,
+    Container, Detail, DetailState, Event, Gauge, InspectorData, InspectorState, Manifest,
+    ResourceLink, SchemaNode, Tab,
 };
 use openkite_ui::inspector_view::Inspector;
 use openkite_ui::nav::CATALOGUE;
@@ -96,6 +96,9 @@ fn detail() -> Detail {
 fn data() -> InspectorData {
     InspectorData {
         detail: detail(),
+        detail_state: DetailState::Loaded,
+        detail_error: None,
+        detail_note: None,
         gauges: vec![
             Gauge {
                 label: "CPU",
@@ -114,6 +117,7 @@ fn data() -> InspectorData {
                 image: "ghcr.io/jomakori/openkite:0.4.2".to_string(),
                 ports: "8080/TCP".to_string(),
                 restarts: 1,
+                ready: true,
                 requests: "100m / 128Mi".to_string(),
                 limits: "500m / 512Mi".to_string(),
                 liveness: "httpGet /healthz:8080".to_string(),
@@ -124,6 +128,7 @@ fn data() -> InspectorData {
                 image: "istio/proxyv2:1.23.0".to_string(),
                 ports: "15090/TCP".to_string(),
                 restarts: 0,
+                ready: true,
                 requests: "50m / 64Mi".to_string(),
                 limits: "200m / 256Mi".to_string(),
                 liveness: "httpGet /healthz/ready:15021".to_string(),

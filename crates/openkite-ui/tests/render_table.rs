@@ -246,13 +246,31 @@ fn clicking_the_toggle_when_all_expanded_collapses_everything() {
 }
 
 #[test]
-fn hidden_columns_drop_from_the_header_but_name_stays() {
+fn hidden_columns_keep_their_cell_but_carry_the_hidden_attribute() {
+    // A hidden column stays in the markup: the column menu toggles it in the browser, and
+    // a cell the server dropped could not be brought back without a round trip. Name is
+    // pinned, so hiding it changes nothing.
     let mut state = TableState::default();
     state.hidden.insert("restarts".to_string());
     state.hidden.insert("name".to_string());
     let html = render(sample(), state, "pods");
+    let head = &html[html.find("<thead").unwrap()..html.find("</thead>").unwrap()];
     assert!(html.contains(">Name<") || html.contains("Name"), "{html}");
-    assert!(!html.contains(">Restarts<"), "{html}");
+    let restarts = head
+        .find("data-col=\"restarts\"")
+        .map(|at| &head[head[..at].rfind('<').unwrap()..])
+        .map(|tag| &tag[..tag.find('>').unwrap()])
+        .expect("restarts header");
+    assert!(restarts.contains("hidden"), "{restarts}");
+    let name = head
+        .find("data-col=\"name\"")
+        .map(|at| &head[head[..at].rfind('<').unwrap()..])
+        .map(|tag| &tag[..tag.find('>').unwrap()])
+        .expect("name header");
+    assert!(
+        !name.contains("hidden"),
+        "the pinned column never hides: {name}"
+    );
 }
 
 #[test]
