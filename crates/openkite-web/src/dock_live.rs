@@ -78,15 +78,17 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         }
     });
 
-    // The topbar button is the way back in once the dock is hidden: it sits outside the dock, so
-    // the click arrives as a bumped counter instead of a prop.
+    // The topbar button toggles the dock: below 767px the mockup hides the in-dock toggle, so this
+    // is the only control a phone has. The click arrives as a bumped counter rather than a prop
+    // because the button lives outside the dock.
     let mut seen_request = use_signal(|| *DOCK_REQUEST.peek());
     use_effect(move || {
         let request = DOCK_REQUEST();
         if request != seen_request() {
             seen_request.set(request);
             let mut dock = dock;
-            dock.write().open = true;
+            let open = dock.read().open;
+            dock.write().open = !open;
         }
     });
 
