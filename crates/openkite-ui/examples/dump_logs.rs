@@ -68,11 +68,11 @@ fn Harness(props: HarnessProps) -> Element {
             active_path: "/pods".to_string(),
             cluster: "prod-eu".to_string(),
             connection: Connection::Live,
+            dock: rsx! { Dock { dock: props.dock.clone(), on_action } },
             div { class: "page-body",
                 h1 { "Pods" }
                 p { class: "muted", "The log dock is open for api-7d9c4f8b6-2xqzt." }
             }
-            Dock { dock: props.dock.clone(), on_action }
         }
     }
 }

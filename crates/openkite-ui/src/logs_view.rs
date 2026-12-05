@@ -5,7 +5,8 @@
 
 use dioxus::prelude::*;
 
-use crate::logs::{DockAction, Level, LogDock, LogPane};
+use crate::logs::{DockAction, DockTab, Level, LogDock, LogPane};
+use crate::term_view::TerminalPane;
 
 /// Props for [`Dock`].
 #[derive(Props, Clone, PartialEq)]
@@ -43,12 +44,29 @@ pub fn Dock(props: DockProps) -> Element {
                     }
                 }
                 div { class: "dock-tabs",
+                    button {
+                        class: if dock.tab == DockTab::Terminal { "dock-tab active" } else { "dock-tab" },
+                        r#type: "button",
+                        "data-tab": "term",
+                        onclick: move |_| action.call(DockAction::ShowTerminal),
+                        span { class: "tab-main",
+                            span { class: "ic", dangerous_inner_html: "{icon(\"terminal\")}" }
+                            span { "Terminal" }
+                        }
+                        if dock.term.busy() {
+                            span { class: "tab-pin", "aria-hidden": "true", "…" }
+                        }
+                    }
                     for (at, pane) in dock.panes.iter().enumerate() {
                         button {
-                            class: if at == dock.focused && split { "dock-tab active" } else { "dock-tab" },
+                            class: if at == dock.focused && split && dock.tab == DockTab::Logs { "dock-tab active" } else { "dock-tab" },
                             r#type: "button",
+                            "data-tab": "log",
                             "data-focus": "{at}",
-                            onclick: move |_| action.call(DockAction::Focus(at)),
+                            onclick: move |_| {
+                                action.call(DockAction::Focus(at));
+                                action.call(DockAction::ShowLogs);
+                            },
                             span { class: "tab-main",
                                 span { class: "ic", dangerous_inner_html: "{icon(\"logs\")}" }
                                 span { "{pane.pod.name}" }
@@ -92,9 +110,16 @@ pub fn Dock(props: DockProps) -> Element {
                 }
             }
             if dock.open {
-                div { class: if split { "dock-body split" } else { "dock-body" },
-                    for (at, pane) in dock.panes.iter().enumerate() {
-                        Pane { key: "{pane.pod.id}-{at}", pane: pane.clone(), focused: split && at == dock.focused, on_action: action }
+                div { class: if split && dock.tab == DockTab::Logs { "dock-body split" } else { "dock-body" },
+                    if dock.tab == DockTab::Terminal {
+                        TerminalPane {
+                            pane: dock.term.clone(),
+                            on_action: move |term| action.call(DockAction::Term(term)),
+                        }
+                    } else {
+                        for (at, pane) in dock.panes.iter().enumerate() {
+                            Pane { key: "{pane.pod.id}-{at}", pane: pane.clone(), focused: split && at == dock.focused, on_action: action }
+                        }
                     }
                 }
             }

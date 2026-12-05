@@ -57,6 +57,7 @@ fn Harness(props: HarnessProps) -> Element {
             active_path: "/workloads/pods/api-7d9c4f8b6-2xqzt/shell".to_string(),
             cluster: "prod-east-1".to_string(),
             connection: Connection::Live,
+            dock: rsx! {},
             on_settings: None,
             children: rsx! {
                 div { class: "page-head", h1 { "Shell" } }

@@ -7,6 +7,8 @@
 
 use std::collections::VecDeque;
 
+use crate::term::{TermAction, TermPane};
+
 /// Severity parsed out of the line's own text; drives the colour of the level column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -277,6 +279,16 @@ impl LogPane {
     }
 }
 
+/// Which surface the dock body shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DockTab {
+    /// The pod log panes.
+    #[default]
+    Logs,
+    /// The terminal pane.
+    Terminal,
+}
+
 /// What a dock control asks the caller to change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DockAction {
@@ -293,6 +305,12 @@ pub enum DockAction {
     Split,
     Merge,
     PickPod(String),
+    /// Show the log panes.
+    ShowLogs,
+    /// Show the terminal, opening the dock if it is shut.
+    ShowTerminal,
+    /// A terminal control intent.
+    Term(TermAction),
 }
 
 /// The dock: one or two panes plus the state that decides which of them is being edited.
@@ -304,9 +322,37 @@ pub struct LogDock {
     pub focused: usize,
     /// Pods offered by the picker, in the order the caller supplied them.
     pub choices: Vec<PodChoice>,
+    /// Log panes or the terminal.
+    pub tab: DockTab,
+    /// The terminal pane, independent of the log panes' focus.
+    pub term: TermPane,
 }
 
 impl LogDock {
+    /// A dock whose terminal prompt names the console's own cluster context and namespace.
+    ///
+    /// The caller already holds both for the dock header, so the prompt is derived from the same
+    /// values instead of being written here.
+    pub fn for_context(context: &str, namespace: &str) -> Self {
+        let mut dock = Self::default();
+        dock.set_context(context, namespace);
+        dock
+    }
+
+    /// Re-derives the terminal prompt after the console switches context or namespace.
+    pub fn set_context(&mut self, context: &str, namespace: &str) {
+        self.term.set_prompt(format!("{context}:{namespace}$"));
+    }
+
+    /// Switches the dock body, returning whether the visible surface changed.
+    fn show_tab(&mut self, tab: DockTab) -> bool {
+        if self.tab == tab {
+            return false;
+        }
+        self.tab = tab;
+        true
+    }
+
     /// Whether two panes are on screen; the ticket caps this at two.
     pub fn split(&self) -> bool {
         self.panes.len() > 1
@@ -406,6 +452,13 @@ impl LogDock {
                 self.open_pod(pod);
                 return true;
             }
+            DockAction::ShowLogs => return self.show_tab(DockTab::Logs),
+            DockAction::ShowTerminal => {
+                let was_open = self.open;
+                self.open = true;
+                return self.show_tab(DockTab::Terminal) || !was_open;
+            }
+            DockAction::Term(term) => return self.term.apply(term),
             _ => {}
         }
         let Some(pane) = self.focused_pane_mut() else {
@@ -425,6 +478,9 @@ impl LogDock {
             | DockAction::Focus(_)
             | DockAction::Split
             | DockAction::Merge
+            | DockAction::ShowLogs
+            | DockAction::ShowTerminal
+            | DockAction::Term(_)
             | DockAction::PickPod(_) => unreachable!("handled above"),
         }
         true

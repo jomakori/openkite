@@ -1,6 +1,7 @@
 //! Browser shell: axum server that server-renders the openkite-ui console from
 //! live cluster data (see `live.rs` for the cluster adapter).
 
+pub mod dock_live;
 mod shell_root;
 pub mod table_page;
 pub mod wire;
@@ -28,6 +29,8 @@ mod live;
 pub use live::Live;
 #[cfg(target_arch = "wasm32")]
 pub mod hydrate;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod term_api;
 
 // Everything below needs axum/tokio/dioxus-ssr, none of which build for wasm32
 // (mio has no net support on that target). The wasm hydration client only ever
@@ -56,6 +59,7 @@ mod server {
     };
 
     use crate::assets;
+    use crate::dock_live::{DockLive, DockTarget};
     use crate::wire;
     use crate::wire_overview;
     use crate::Live;
@@ -111,6 +115,9 @@ mod server {
             // narrower state: `table_page` asks for one object instead of the page shipping
             // every row's manifest.
             .route("/api/detail", post(crate::detail_api::detail))
+            // The dock posts one command line per keystroke-run and reads back the lines the
+            // pod printed; it shares the same narrow live state as the other API routes.
+            .route("/api/term", post(crate::term_api::term))
             .with_state(Arc::clone(&live));
         router
             .fallback(not_found)
@@ -307,6 +314,15 @@ mod server {
                 kinds: Some(props.kinds.clone()),
                 cluster: props.cluster.clone(),
                 connection: props.connection,
+                dock: rsx! {
+                    DockLive {
+                        target: DockTarget {
+                            cluster: props.cluster.clone(),
+                            namespace: String::new(),
+                            pod: String::new(),
+                        },
+                    }
+                },
                 children: rsx! {
                     Overview {
                         layout: OverviewLayout::default(),
@@ -354,6 +370,15 @@ mod server {
                 kinds: Some(props.kinds.clone()),
                 cluster: props.cluster.clone(),
                 connection: props.connection,
+                dock: rsx! {
+                    DockLive {
+                        target: DockTarget {
+                            cluster: props.cluster.clone(),
+                            namespace: String::new(),
+                            pod: String::new(),
+                        },
+                    }
+                },
                 children: rsx! {
                     crate::table_page::TableView {
                         kind: props.kind.clone(),

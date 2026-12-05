@@ -15,6 +15,7 @@ fn render(active: &str, counts: Counts) -> String {
             kinds: None,
             resources: Vec::new(),
             on_settings: None,
+            dock: rsx! {},
             children: rsx! { div { class: "page-body-stub", "page" } },
         },
     );

@@ -1,0 +1,21 @@
+//! The row the dock runs commands in, shared between the table and the dock.
+//!
+//! The dock lives in the shell root while the row is selected inside a page, so the two cannot
+//! pass a prop: the table writes the selection here and the dock reads it when it needs a
+//! target. That keeps the terminal's prompt on the namespace the inspector is showing.
+
+use dioxus::prelude::*;
+
+/// A selected resource row, as the terminal needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SelectedRow {
+    pub namespace: String,
+    pub name: String,
+}
+
+/// The row the inspector is showing; `None` before the first selection.
+pub static SELECTED_ROW: GlobalSignal<Option<SelectedRow>> = Signal::global(|| None);
+
+/// Asks the dock to open. The shell's terminal button bumps it; the dock sits outside the page
+/// and cannot be reached by a prop, so the click travels through this counter instead.
+pub static DOCK_REQUEST: GlobalSignal<u32> = Signal::global(|| 0);

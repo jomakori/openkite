@@ -612,6 +612,14 @@ fn RowView(props: RowViewProps) -> Element {
     let menu_namespace = row.namespace.clone().unwrap_or_default();
     let menu_node = crate::table::verb_menu_node(&props.kind, &row).to_string();
     let menu_name = row.name.clone();
+    // The dock runs commands in the row the inspector is showing, so the pods table is the one
+    // that hands it a target; every other table leaves the dock on the page's own context.
+    let target_row = (menu_plural == "pods").then(|| crate::dock_target::SelectedRow {
+        namespace: menu_namespace.clone(),
+        name: menu_name.clone(),
+    });
+    let target_for_click = target_row.clone();
+    let target_for_key = target_row;
 
     rsx! {
         tr {
@@ -622,6 +630,9 @@ fn RowView(props: RowViewProps) -> Element {
             "data-open": "inspector",
             class: "{class}",
             onclick: move |_| {
+                if let Some(target) = target_for_click.clone() {
+                    crate::dock_target::SELECTED_ROW.signal().set(Some(target));
+                }
                 if let RowEffect::OpenInspector = effect_for(RowPart::Body) {
                     on_open.call(row_for_click.id.clone());
                 }
@@ -634,6 +645,9 @@ fn RowView(props: RowViewProps) -> Element {
                 };
                 if opens {
                     event.prevent_default();
+                    if let Some(target) = target_for_key.clone() {
+                        crate::dock_target::SELECTED_ROW.signal().set(Some(target));
+                    }
                     if let RowEffect::OpenInspector = effect_for(RowPart::Body) {
                         on_open.call(row_for_key.id.clone());
                     }

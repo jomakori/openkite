@@ -84,6 +84,7 @@ fn Harness(props: HarnessProps) -> Element {
                 .with("nodes", 6)
                 .with("events", 128),
             connection: Connection::Live,
+            dock: rsx! {},
             active_path: "/pods".to_string(),
             cluster: "prod-eu-west-1".to_string(),
             PaletteOverlay {

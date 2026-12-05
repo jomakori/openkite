@@ -38,6 +38,7 @@ fn main() {
             active_path: "/workloads/pods".to_string(),
             cluster: "prod-east-1".to_string(),
             connection: Connection::Live,
+            dock: rsx! {},
             kinds: None,
             resources: Vec::new(),
             on_settings: None,
