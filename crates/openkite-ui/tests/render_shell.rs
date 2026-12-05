@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 use openkite_ui::nav::{coverage_gaps, CATALOGUE};
-use openkite_ui::{AppShell, AppShellProps, Connection, Counts};
+use openkite_ui::{AppShell, AppShellProps, Connection, Counts, SearchOrb};
 
 fn render(active: &str, counts: Counts) -> String {
     let mut dom = VirtualDom::new_with_props(
@@ -13,6 +13,7 @@ fn render(active: &str, counts: Counts) -> String {
             cluster: "prod-east".to_string(),
             connection: Connection::Live,
             kinds: None,
+            resources: Vec::new(),
             on_settings: None,
             children: rsx! { div { class: "page-body-stub", "page" } },
         },
@@ -51,6 +52,7 @@ fn shell_renders_every_surface_anchor() {
         "class=\"bottom-nav\"",
         "class=\"bottom-tab",
         "class=\"topbar\"",
+        "id=\"searchOrb\"",
         "class=\"breadcrumbs\"",
         "class=\"crumb-cluster\"",
         "class=\"crumb-trail\"",
@@ -139,10 +141,17 @@ fn badges_come_from_counts_not_from_rows() {
     let html = render("/workloads/pods", counts);
     assert!(html.contains(">12<"), "pod badge missing");
     assert!(html.contains(">3<"), "secret badge missing");
-    assert!(
-        !html.contains(">0<"),
-        "a kind with no count renders no badge, not a zero"
-    );
+    // Only the nav badges are under test; the search sheet prints a real zero for a scope
+    // that has nothing to show, and that zero is information rather than a missing badge.
+    let mut rest = html.as_str();
+    while let Some(at) = rest.find(r#"class="nav-badge""#) {
+        let window = &rest[at..(at + 80).min(rest.len())];
+        assert!(
+            !window.contains(">0<"),
+            "a kind with no count renders no badge, not a zero: {window}"
+        );
+        rest = &rest[at + 15..];
+    }
 }
 
 #[test]
@@ -185,9 +194,7 @@ fn the_gear_is_the_last_control_in_the_topbar() {
     let gear = cluster
         .find(r#"data-action="settings""#)
         .expect("a settings button");
-    let search = cluster
-        .find(r#"aria-label="Search""#)
-        .expect("the search button");
+    let search = cluster.find(r#"id="searchOrb""#).expect("the search orb");
     assert!(gear > search, "settings sits right of search: {cluster}");
     assert!(cluster.contains(r#"aria-label="Settings""#), "{cluster}");
     assert!(cluster.contains("#i-settings"), "{cluster}");
@@ -224,4 +231,48 @@ fn the_mobile_drawer_ships_the_hooks_its_script_drives() {
         backdrop.contains("aria-label=\"Close navigation\""),
         "{backdrop}"
     );
+}
+
+fn render_orb(open: bool) -> String {
+    // The harness supplies the callback from inside a component scope: `EventHandler::new` is a
+    // runtime API, so a test cannot mint one outside a render.
+    #[component]
+    fn Harness(open: bool) -> Element {
+        rsx! {
+            SearchOrb { open, on_open: move |_| {} }
+        }
+    }
+    let mut dom = VirtualDom::new_with_props(Harness, HarnessProps { open });
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// The orb is a disclosure over the sheet, so it has to name the dialog it opens and report
+/// whether that dialog is showing. Both states are rendered here because a button that only
+/// ever says "false" looks correct in a screenshot and lies to a screen reader.
+#[test]
+fn the_search_orb_is_a_disclosure_over_the_search_sheet() {
+    for (open, state) in [(false, "false"), (true, "true")] {
+        let html = render_orb(open);
+        for anchor in [
+            r#"id="searchOrb""#,
+            r#"class="icon-btn search-btn""#,
+            r#"type="button""#,
+            r#"aria-controls="searchSheet""#,
+            r#"aria-label="Search. Press slash or Control K""#,
+            r#"title="Search  ( / )""#,
+            r#"data-search-open="true""#,
+            "#i-search",
+        ] {
+            assert!(
+                html.contains(anchor),
+                "search orb is missing {anchor}: {html}"
+            );
+        }
+        let expanded = format!("aria-expanded=\"{state}\"");
+        assert!(
+            html.contains(&expanded),
+            "search orb must say {expanded}: {html}"
+        );
+    }
 }

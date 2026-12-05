@@ -179,6 +179,46 @@ async fn table_rows_carry_the_action_menu_and_its_script() {
 }
 
 #[tokio::test]
+async fn every_page_serves_the_search_sheet() {
+    let live = Arc::new(fixtures::connect().await);
+    for path in ["/", "/table", "/argocd"] {
+        let (status, body) = fetch(live.clone(), path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        for landmark in [
+            "search-sheet",
+            "sheet-scopes",
+            "sheet-results",
+            "sheet-foot",
+        ] {
+            assert!(
+                body.contains(landmark),
+                "{path} serves no search sheet landmark {landmark}"
+            );
+        }
+        assert!(
+            body.contains("role=\"dialog\" aria-modal=\"true\" aria-hidden=\"true\""),
+            "{path} renders the sheet as anything but a closed dialog"
+        );
+        assert!(
+            body.contains("data-search-open=\"true\""),
+            "{path} has no control to open the sheet"
+        );
+        // One copy in the served document: the sheet lives inside the SSR chrome, which the
+        // hydration client retires once the live tree is mounted. A second copy here would
+        // reintroduce the duplicated `id="searchSheet"` that made Cmd/Ctrl-K inert.
+        assert_eq!(
+            body.matches("id=\"searchSheet\"").count(),
+            1,
+            "{path} serves the sheet more than once"
+        );
+        assert!(
+            body.contains("<div id=\"ok-shell-root\"></div>"),
+            "{path} has no mount container for the live tree"
+        );
+    }
+}
+
+#[tokio::test]
 async fn every_page_carries_the_mobile_drawer_and_tab_bar() {
     let live = Arc::new(fixtures::connect().await);
     for path in ["/", "/table", "/argocd"] {

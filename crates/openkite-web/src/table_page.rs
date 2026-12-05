@@ -65,6 +65,27 @@ pub fn TableView(props: TableViewProps) -> Element {
 
     let on_close = use_callback(move |_: ()| close_inspector(inspector));
 
+    // A sheet row for an object this page does not have mounted lands here with `?select=`,
+    // so the table opens it on arrival instead of showing a table with nothing selected.
+    let landing_rows = props.rows.clone();
+    use_effect(move || {
+        let Some((namespace, name)) = landed_selection() else {
+            return;
+        };
+        let Some(row) = landing_rows.iter().find(|row| {
+            row.name == name && row.namespace.as_deref().unwrap_or_default() == namespace
+        }) else {
+            return;
+        };
+        let mut next = inspector();
+        if next.open(row.id.clone()) {
+            inspector.set(next);
+            // The keyboard goes to the row, as a click leaves it, so Escape keeps working.
+            focus_row(&row.id);
+        }
+        clear_landed_selection();
+    });
+
     // One detail request per open object. The future reads the inspector signal, so opening,
     // closing or switching the panel re-runs it and Dioxus drops the request in flight; the
     // drop guard inside `request_detail` turns that into an aborted fetch. Switching is the
@@ -456,6 +477,81 @@ fn navigate_to(path: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 fn navigate_to(_path: &str) {}
 
+/// The object a `?select=` landing names: namespace and name, or just a cluster-scoped name.
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_select(search: &str) -> Option<(String, String)> {
+    let value = query_value(search, "select")?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(match value.split_once('/') {
+        Some((namespace, name)) => (namespace.to_owned(), name.to_owned()),
+        None => (String::new(), value),
+    })
+}
+
+/// The query without its `select` parameter, `None` when it carried nothing else.
+#[cfg(any(target_arch = "wasm32", test))]
+fn strip_select(search: &str) -> Option<String> {
+    let kept: Vec<&str> = search
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("select="))
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("&"))
+    }
+}
+
+/// One query parameter's value.
+#[cfg(any(target_arch = "wasm32", test))]
+fn query_value(search: &str, key: &str) -> Option<String> {
+    for part in search.trim_start_matches('?').split('&') {
+        if let Some(value) = part
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn landed_selection() -> Option<(String, String)> {
+    let search = web_sys::window()?.location().search().ok()?;
+    parse_select(&search)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn landed_selection() -> Option<(String, String)> {
+    None
+}
+
+/// Drops the landing parameter, so a re-render cannot reopen what the user just closed.
+#[cfg(target_arch = "wasm32")]
+fn clear_landed_selection() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let location = window.location();
+    let (Ok(path), Ok(search)) = (location.pathname(), location.search()) else {
+        return;
+    };
+    let url = match strip_select(&search) {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_landed_selection() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +590,27 @@ mod tests {
     fn pods_read_as_one_pod() {
         assert_eq!(kind_label("pods", "Pods"), "Pod");
         assert_eq!(kind_label("services", "Services"), "Service");
+    }
+
+    #[test]
+    fn a_landing_names_the_row_the_sheet_asked_for() {
+        assert_eq!(
+            parse_select("?select=prod/api-0"),
+            Some(("prod".to_owned(), "api-0".to_owned()))
+        );
+        assert_eq!(
+            parse_select("?uid=7&select=kubernetes"),
+            Some((String::new(), "kubernetes".to_owned()))
+        );
+        assert_eq!(parse_select("?uid=7"), None);
+        assert_eq!(parse_select("?select="), None);
+        assert_eq!(parse_select(""), None);
+        // The parameter goes once the table has spent it: a re-render must not reopen it.
+        assert_eq!(
+            strip_select("?uid=7&select=prod/api-0"),
+            Some("uid=7".to_owned())
+        );
+        assert_eq!(strip_select("?select=prod/api-0"), None);
+        assert_eq!(strip_select(""), None);
     }
 }
