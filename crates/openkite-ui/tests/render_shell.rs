@@ -139,10 +139,17 @@ fn badges_come_from_counts_not_from_rows() {
     let html = render("/workloads/pods", counts);
     assert!(html.contains(">12<"), "pod badge missing");
     assert!(html.contains(">3<"), "secret badge missing");
-    assert!(
-        !html.contains(">0<"),
-        "a kind with no count renders no badge, not a zero"
-    );
+    // Only the nav badges are under test; the search sheet prints a real zero for a scope
+    // that has nothing to show, and that zero is information rather than a missing badge.
+    let mut rest = html.as_str();
+    while let Some(at) = rest.find(r#"class="nav-badge""#) {
+        let window = &rest[at..(at + 80).min(rest.len())];
+        assert!(
+            !window.contains(">0<"),
+            "a kind with no count renders no badge, not a zero: {window}"
+        );
+        rest = &rest[at + 15..];
+    }
 }
 
 #[test]

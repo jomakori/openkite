@@ -3,6 +3,8 @@
 use dioxus::prelude::*;
 
 use crate::nav::{build_nav, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS};
+use crate::search_sheet::{self, Key as SheetKey, Scope};
+use crate::search_sheet_view::{SearchSheet, SearchSheetProps};
 
 /// Per-kind row counts behind the nav badges; filled from the cluster, never guessed.
 ///
@@ -153,6 +155,68 @@ pub fn AppShell(props: AppShellProps) -> Element {
         None => vec!["Overview".to_owned()],
     };
 
+    // The sheet indexes the shell's own destinations, so it is built from the same kinds
+    // the sidebar renders: one catalogue, one search index.
+    let mut sheet =
+        use_signal(|| search_sheet::Sheet::new(search_sheet::targets(&kinds, &cluster)));
+    // Closing on a route change means mirroring the route into a signal an effect can watch;
+    // props are not reactive, and the sheet must not outlive the page that opened it.
+    let mut route = use_signal(|| active_path.clone());
+    if *route.peek() != active_path {
+        route.set(active_path.clone());
+    }
+    use_effect(move || {
+        let _ = route.read();
+        if sheet.peek().is_open() {
+            sheet.write().close();
+        }
+    });
+
+    let open_search = EventHandler::new(move |_: ()| sheet.write().open());
+    let close_search = EventHandler::new(move |_: ()| sheet.write().close());
+    let on_input = EventHandler::new(move |text: String| {
+        sheet.write().type_query(&text);
+        // The debounce is a timer, not a guess: the committed query is the text the field
+        // holds when the timer fires, and a newer keystroke makes this run a no-op.
+        spawn(async move {
+            let script = format!(
+                "new Promise((done) => setTimeout(done, {}))",
+                search_sheet::DEBOUNCE_MS
+            );
+            let _ = dioxus::document::eval(&script).await;
+            sheet.write().commit_if(&text);
+        });
+    });
+    let on_scope = EventHandler::new(move |scope: Scope| sheet.write().set_scope(scope));
+    let on_key = EventHandler::new(move |key: SheetKey| {
+        if let Some(href) = sheet.write().press(key) {
+            navigate(&href);
+        }
+    });
+    let on_accept = EventHandler::new(move |href: String| {
+        sheet.write().close();
+        navigate(&href);
+    });
+
+    let sheet_view = {
+        let state = sheet.read();
+        let props = SearchSheetProps {
+            open: state.is_open(),
+            query: state.draft().to_owned(),
+            active_id: state.active_id().unwrap_or_default(),
+            chips: state.chips(),
+            groups: state.groups(),
+            empty: state.empty_state().map(str::to_owned),
+            on_input,
+            on_scope,
+            on_key,
+            on_accept,
+            on_close: close_search,
+        };
+        drop(state);
+        rsx! { SearchSheet { ..props } }
+    };
+
     rsx! {
         div { class: "app",
             aside { class: "sidebar",
@@ -250,6 +314,8 @@ pub fn AppShell(props: AppShellProps) -> Element {
                     }
                     div { class: "topbar-actions",
                         button { class: "icon-btn", r#type: "button", aria_label: "Search",
+                            "data-search-open": "true",
+                            onclick: move |_| open_search.call(()),
                             Icon { name: "search" }
                         }
                         button {
@@ -284,8 +350,20 @@ pub fn AppShell(props: AppShellProps) -> Element {
                     }
                 }
             }
+            {sheet_view}
         }
     }
+}
+
+/// Navigates the document to `href`.
+///
+/// The console's routes are plain paths served by the same host, so a location assignment is
+/// the whole navigation: no client router to thread through the shell.
+fn navigate(href: &str) {
+    let script = format!("window.location.assign('{}')", href.replace('\'', "%27"));
+    spawn(async move {
+        let _ = dioxus::document::eval(&script).await;
+    });
 }
 
 /// True on the views the Workloads tab stands for; every other non-Argo view is Overview.

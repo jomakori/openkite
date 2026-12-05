@@ -29,6 +29,8 @@ pub mod palette;
 pub mod palette_view;
 pub mod portforward;
 pub mod portforward_view;
+pub mod search_sheet;
+pub mod search_sheet_view;
 pub mod settings;
 pub mod settings_view;
 pub mod table;
@@ -58,6 +60,8 @@ pub use palette::{Command, Entry, Hit, Palette, COMMANDS, RESULT_LIMIT};
 pub use palette_view::{PaletteOverlay, PaletteOverlayProps};
 pub use portforward::{PortForwardAction, PortForwardPane};
 pub use portforward_view::{PortForwards, PortForwardsProps};
+pub use search_sheet::{Chip, Group as SearchGroup, Key as SearchKey, Scope, Sheet, Target};
+pub use search_sheet_view::{SearchSheet, SearchSheetProps};
 // `Density` already names the table row density, so the settings one stays qualified.
 pub use settings::{
     builtin_themes, parse_zed_theme, Appearance, Settings, Theme, ThemeError, SHORTCUTS, TOKENS,
