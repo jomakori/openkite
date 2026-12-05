@@ -11,7 +11,7 @@ pub use board::{apply, Outcome};
 pub use nav::{
     build_nav, coverage_gaps, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS,
 };
-pub use shell::{AppShell, AppShellProps, Connection, Counts};
+pub use shell::{AppShell, AppShellProps, Connection, Counts, SearchOrb, SearchOrbProps};
 
 pub mod chart;
 pub mod detail;

@@ -606,6 +606,8 @@ fn RowView(props: RowViewProps) -> Element {
     let orb = row.cells.get("orb").cloned().unwrap_or_default();
     let icon = format!("#i-{}", props.icon);
     let name = row.name.clone();
+    // What the search sheet dispatches on: the row's own identity, not its position.
+    let row_namespace = row.namespace.clone().unwrap_or_default();
     let menu_plural = props.kind.clone();
     let menu_namespace = row.namespace.clone().unwrap_or_default();
     let menu_node = crate::table::verb_menu_node(&props.kind, &row).to_string();
@@ -615,6 +617,8 @@ fn RowView(props: RowViewProps) -> Element {
         tr {
             tabindex: "0",
             "data-id": "{row.id}",
+            "data-name": "{name}",
+            "data-namespace": "{row_namespace}",
             "data-open": "inspector",
             class: "{class}",
             onclick: move |_| {

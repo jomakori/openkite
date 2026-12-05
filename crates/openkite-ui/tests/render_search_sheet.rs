@@ -1,8 +1,11 @@
 //! Render tests for the search sheet: landmarks, aria wiring, scopes, keys, empty states.
 
 use dioxus::prelude::*;
-use openkite_ui::search_sheet::{Key, Scope, Sheet, Target, EMPTY_QUERY, NO_MATCH};
+use openkite_ui::search_sheet::{
+    Act, Key, Row, Scope, Sheet, Target, EMPTY_QUERY, JUMP_TO, NO_MATCH, QUICK_ACTIONS, RELOAD,
+};
 use openkite_ui::search_sheet_view::{scripts, SearchSheet, CLOSE_FOCUS, OPEN_FOCUS, PRELUDE};
+use openkite_ui::shell::row_selector;
 
 fn targets() -> Vec<Target> {
     vec![
@@ -15,36 +18,41 @@ fn targets() -> Vec<Target> {
             "/nodes",
         ),
         Target::new(
-            Scope::Namespaces,
-            "namespaces",
-            "prod",
-            "prod",
-            "Namespace · prod-eks",
-            "/namespaces",
+            Scope::Menu,
+            "/config/configmaps",
+            "ConfigMaps",
+            "ConfigMaps",
+            "Config · prod-eks",
+            "/config/configmaps",
         ),
         Target::new(
-            Scope::Namespaces,
-            "namespaces",
-            "kube-system",
-            "kube-system",
-            "Namespace · prod-eks",
-            "/namespaces",
+            Scope::Menu,
+            "/network/services",
+            "Services",
+            "Services",
+            "Network · prod-eks",
+            "/network/services",
         ),
+        {
+            // A resource target names the object: the page alone is what opened empty drawers.
+            let mut target = Target::new(
+                Scope::Resources,
+                "Pods",
+                "api-7d9",
+                "api-7d9",
+                "Pods · prod",
+                "/workloads/pods",
+            );
+            target.namespace = "prod".to_owned();
+            target
+        },
         Target::new(
-            Scope::Workloads,
-            "deployments",
-            "api",
-            "api",
-            "Workloads · prod",
-            "/workloads",
-        ),
-        Target::new(
-            Scope::Applications,
-            "applications",
-            "api-gitops",
-            "api-gitops",
-            "Argo CD · prod",
-            "/argocd",
+            Scope::Actions,
+            "action-refresh",
+            "Refresh resources",
+            "Refresh resources",
+            "Action",
+            RELOAD,
         ),
     ]
 }
@@ -111,7 +119,7 @@ fn Harness(props: Seed) -> Element {
             on_input: move |_: String| {},
             on_scope: move |_: Scope| {},
             on_key: move |_: Key| {},
-            on_accept: move |_: String| {},
+            on_accept: move |_: Row| {},
             on_close: move |_: ()| {},
         }
     }
@@ -153,7 +161,7 @@ fn opening_flips_aria_hidden_and_marks_the_dialog_open() {
 }
 
 #[test]
-fn an_empty_query_lists_every_target_grouped_by_kind() {
+fn an_empty_query_lists_quick_actions_above_the_pages() {
     let seed = Seed::opened("");
     let sheet = seed.sheet();
     let html = render(seed);
@@ -161,61 +169,69 @@ fn an_empty_query_lists_every_target_grouped_by_kind() {
         !html.contains(EMPTY_QUERY),
         "empty prompt shown with rows: {html}"
     );
-    for label in ["Clusters", "Namespaces", "Workloads", "Applications"] {
+    for label in [QUICK_ACTIONS, JUMP_TO] {
         assert!(
             html.contains(&format!(">{label}</span>")),
             "no group {label}: {html}"
         );
     }
-    assert_eq!(sheet.rows().len(), 5, "{:?}", sheet.groups());
+    // The resting list is the action plus the nav tree, not the cluster and page rows.
+    assert_eq!(sheet.rows().len(), 3, "{:?}", sheet.groups());
     assert!(html.contains(r#"role="listbox""#), "{html}");
     assert!(html.contains(r#"role="option""#), "{html}");
+    assert!(!html.contains(r#"/nodes"#), "cluster row listed: {html}");
 }
 
 #[test]
-fn scope_chips_carry_pressed_state_and_counts() {
+fn the_scope_chips_are_five_plain_labels_one_pressed() {
     let seed = Seed {
-        scope: Scope::Namespaces,
+        scope: Scope::Menu,
         ..Seed::opened("")
     };
-    let sheet = seed.sheet();
     let html = render(seed);
+    for (label, key) in [
+        ("All", "all"),
+        ("Menu", "menu"),
+        ("Resources", "res"),
+        ("Clusters", "cluster"),
+        ("Actions", "action"),
+    ] {
+        assert!(
+            html.contains(&format!(r#"data-scope="{key}""#)),
+            "missing chip {label}: {html}"
+        );
+        assert!(
+            html.contains(&format!(r#">{label}</button>"#)),
+            "chip {label} is not its bare label: {html}"
+        );
+    }
     assert!(
-        html.contains(r#"data-scope="namespaces""#) && html.contains(r#"aria-pressed="true""#),
+        html.contains(r#"data-scope="menu" aria-pressed="true""#),
         "active chip is not pressed: {html}"
     );
+    // Counts belonged to the payload index; the mockup chips carry the label only.
     assert!(
-        html.contains(r#"id="sheet-scopes""#) || html.contains("sheet-scopes"),
-        "{html}"
-    );
-    // The chip count is the number of targets that scope admits.
-    let all = sheet
-        .chips()
-        .into_iter()
-        .find(|chip| chip.scope == Scope::All)
-        .expect("all chip");
-    assert_eq!(all.count, 5);
-    assert!(
-        !all.active,
-        "the All chip cannot be the pressed one when Namespaces is"
+        !html.contains("ns-n"),
+        "a chip or heading still counts: {html}"
     );
 }
 
 #[test]
 fn a_scope_filter_narrows_groups_to_one_family() {
     let seed = Seed {
-        scope: Scope::Namespaces,
+        scope: Scope::Menu,
         ..Seed::opened("")
     };
     let sheet = seed.sheet();
     let groups = sheet.groups();
     assert_eq!(groups.len(), 1, "{groups:?}");
-    assert_eq!(groups[0].scope, Scope::Namespaces);
+    assert_eq!(groups[0].scope, Scope::Menu);
+    assert_eq!(groups[0].label, "Menu");
     assert_eq!(groups[0].rows.len(), 2, "{groups:?}");
     let html = render(seed);
     // Chips always list every family; only the result groups narrow.
     assert_eq!(html.matches(r#"class="sr-group""#).count(), 1, "{html}");
-    assert!(!html.contains("/argocd"), "{html}");
+    assert!(!html.contains("/nodes"), "{html}");
 }
 
 #[test]
@@ -265,18 +281,54 @@ fn keyboard_navigation_moves_the_active_id_and_home_end_jump() {
 
 #[test]
 fn enter_emits_the_route_of_the_active_row() {
-    let mut sheet = Seed::opened("namespaces").sheet();
+    let mut sheet = Seed {
+        scope: Scope::Menu,
+        ..Seed::opened("")
+    }
+    .sheet();
     let rows = sheet.rows();
-    assert!(rows.len() >= 2, "{rows:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
     sheet.press(Key::Next);
-    let route = sheet.press(Key::Accept);
-    assert_eq!(route.as_deref(), Some(rows[1].href.as_str()), "{rows:?}");
+    let route = sheet.press(Key::Accept).expect("the active row");
+    assert_eq!(route.href, rows[1].href, "{rows:?}");
     // Escape closes; a closed sheet accepts nothing.
     sheet.press(Key::Close);
     assert!(!sheet.is_open());
     assert!(
         sheet.press(Key::Accept).is_none(),
         "closed sheet still accepts"
+    );
+}
+
+/// A resource hit names the object it stands for, and accepting it opens *that row* — the
+/// defect was an inspector whose header read `—ConfigMap` with no name, no namespace and no
+/// selected row, because the sheet only ever handed the shell a route.
+#[test]
+fn a_resource_hit_selects_its_row_instead_of_opening_an_empty_inspector() {
+    let seed = Seed {
+        scope: Scope::Resources,
+        ..Seed::opened("")
+    };
+    let mut sheet = seed.sheet();
+    let rows = sheet.rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].name, "api-7d9");
+    assert_eq!(rows[0].namespace, "prod");
+
+    let accepted = sheet.press(Key::Accept).expect("the active row");
+    assert_eq!(
+        accepted.act(),
+        Act::Inspect {
+            href: "/workloads/pods".to_owned(),
+            namespace: "prod".to_owned(),
+            name: "api-7d9".to_owned(),
+        },
+        "a resource row must carry its object, not only its page"
+    );
+    // The shell spends that identity as a row click, and the selector is what it clicks.
+    assert_eq!(
+        row_selector("prod", "api-7d9"),
+        r#"tbody tr[data-name="api-7d9"][data-namespace="prod"]"#
     );
 }
 
@@ -361,7 +413,7 @@ fn the_shortcut_resolves_the_live_sheet_not_the_ssr_copy() {
 
     // Every script the view evaluates carries the resolver, so none can skip it.
     let scripts = scripts();
-    assert_eq!(scripts.len(), 6, "a new sheet script needs a look here");
+    assert_eq!(scripts.len(), 5, "a new sheet script needs a look here");
     for script in &scripts {
         assert!(
             script.starts_with(PRELUDE),
@@ -432,4 +484,82 @@ fn closing_returns_focus_to_the_control_that_opened_the_sheet() {
         "focus returns before the field is cleared: {PRELUDE}"
     );
     assert!(CLOSE_FOCUS.contains("sheet.close()"), "{CLOSE_FOCUS}");
+}
+
+/// Tab is not a focus trap here: the mockup spends it on the scope chips, and Escape plus
+/// the backdrop are the ways out of the dialog.
+#[test]
+fn tab_cycles_the_scope_rather_than_trapping_focus() {
+    assert_eq!(Scope::All.cycle(false), Scope::Menu);
+    assert_eq!(Scope::Actions.cycle(false), Scope::All);
+    assert_eq!(Scope::All.cycle(true), Scope::Actions);
+    let source = include_str!("../src/search_sheet_view.rs");
+    assert!(
+        source.contains("active_scope.cycle(event.modifiers().shift())"),
+        "Tab no longer drives the chips"
+    );
+    assert!(
+        !source.contains("TRAP_NEXT"),
+        "the focus trap is back, and Tab cannot cycle the scope"
+    );
+}
+
+/// The grip is the sheet's own handle: a named button at its lower edge that closes, with a
+/// decorative bar for the drag. It ships in both states so the sheet's shape never changes
+/// underneath a pointer that is already moving.
+#[test]
+fn the_sheet_carries_a_grip_that_closes_it() {
+    for html in [render(Seed::closed()), render(Seed::opened(""))] {
+        let grip = html
+            .split(r#"id="sheetGrip""#)
+            .nth(1)
+            .expect("a sheet grip");
+        let button = &grip[..grip.find("</button>").unwrap_or(grip.len())];
+        assert!(button.contains(r#"class="sheet-grip""#), "{button}");
+        assert!(button.contains(r#"type="button""#), "{button}");
+        assert!(
+            button.contains(r#"aria-label="Close search. You can also swipe up.""#),
+            "{button}"
+        );
+        assert!(
+            button.contains(r#"<span aria-hidden="true"></span>"#),
+            "the drag bar is decorative: {button}"
+        );
+
+        // Lower edge, inside the sheet: after the footer row it closes, before the sheet ends.
+        let foot = html.find(r#"class="sheet-foot""#).expect("the footer row");
+        let grip_at = html.find(r#"id="sheetGrip""#).expect("the grip");
+        let sheet_at = html.find(r#"id="searchSheet""#).expect("the sheet");
+        let sheet_end = sheet_at
+            + html[sheet_at..]
+                .find("</section>")
+                .expect("the sheet closes");
+        assert!(
+            foot < grip_at && grip_at < sheet_end,
+            "the grip belongs under the footer, inside the sheet"
+        );
+
+        // The scrim is shown by `.search-sheet.open + .sheet-backdrop`, so it has to be the
+        // sheet's immediate next sibling or the open sheet has no scrim at all.
+        let rest = &html[sheet_end..];
+        assert!(
+            rest.starts_with("</section><div class=\"sheet-backdrop\""),
+            "the scrim must follow the sheet directly: {rest:.120}"
+        );
+    }
+
+    // The drag threshold is a fraction of the sheet's own height, not a pixel count that fits
+    // exactly one viewport, and the release is measured from where the pointer started.
+    let drag = scripts()
+        .into_iter()
+        .find(|script| script.contains("__okSheetDrag"))
+        .expect("the drag gesture installs a listener");
+    assert!(drag.contains("0.38"), "the pass fraction moved: {drag}");
+    assert!(drag.contains("sheet.offsetHeight"), "{drag}");
+
+    // The top strip is the same gesture in the other direction, so a phone can open the sheet
+    // without reaching the header.
+    let html = render(Seed::closed());
+    assert!(html.contains(r#"id="pullZone""#), "{html}");
+    assert!(html.contains(r#"class="pull-zone""#), "{html}");
 }

@@ -1,0 +1,4 @@
+/* Search sheet glue the prototype does not need.
+   The prototype shows its backdrop from `body.searching`; the app renders the dialog always
+   and opens it with `.open`, so the backdrop follows the dialog's own class instead. */
+.search-sheet.open + .sheet-backdrop{display:block}

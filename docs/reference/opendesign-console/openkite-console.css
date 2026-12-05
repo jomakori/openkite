@@ -1102,14 +1102,6 @@ body.dock-open .main{padding-bottom:min(340px,46vh)}
   .resource-name{justify-content:flex-start;overflow-wrap:anywhere;font-size:12px}
 }
 
-/* ---- Search sheet (OKT-310) ------------------------------------------------
-   The sheet renders always and is shown by `.open`, so the backdrop follows the
-   dialog's own state instead of the prototype's `body.searching` mode. */
-.search-sheet.open + .sheet-backdrop{display:block}
-.sheet-results .sr-group{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.sheet-scopes .chip .ns-n{min-width:18px;padding:0 5px;border-radius:99px;background:color-mix(in oklab,var(--accent) 14%, var(--mix));color:var(--muted);font-size:10.5px;font-weight:600;line-height:18px;text-align:center}
-.sheet-scopes .chip.flt .ns-n{background:var(--accent);color:var(--on-accent)}
-
 [hidden]{display:none !important}
 
 /* Column menu, keyboard-first build: the sheet hides .col-move because the prototype

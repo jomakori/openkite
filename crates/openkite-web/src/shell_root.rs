@@ -10,6 +10,7 @@
 
 use dioxus::prelude::*;
 use openkite_ui::nav::{entry_path, OTHER_GROUP};
+use openkite_ui::search_sheet::Resource;
 use openkite_ui::{apply, AppShell, BoardAction, Outcome, Overview, OverviewData, OverviewLayout};
 
 use crate::table_page::TableView;
@@ -91,6 +92,24 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
                 .map(|kind| kind.group.to_string())
         })
     });
+    // The search sheet indexes the rows this page already holds; no page, no rows.
+    let resources: Vec<Resource> = table
+        .as_ref()
+        .map(|table| {
+            table
+                .rows
+                .iter()
+                .map(|row| {
+                    Resource::new(
+                        &table.label,
+                        row.namespace.as_deref().unwrap_or_default(),
+                        &row.name,
+                        &props.active_path,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let table_body = table.map(|table| {
         let rows = table.rows();
         let state = table.state();
@@ -132,6 +151,7 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
             counts,
             active_path: props.active_path.clone(),
             kinds: Some(kinds),
+            resources,
             cluster: props.cluster.clone(),
             connection,
             children: body,
@@ -318,6 +338,10 @@ mod tests {
         assert!(
             html.contains("class=\"bulk-bar\"") || html.contains("th-sort"),
             "live table must be mounted"
+        );
+        assert!(
+            html.contains(r#"data-name="api-0" data-namespace="prod""#),
+            "the row must carry the identity a sheet row dispatches on: {html}"
         );
         assert!(
             html.contains("inspectorScrim"),

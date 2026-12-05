@@ -9,7 +9,7 @@
 
 use dioxus::prelude::*;
 
-use crate::search_sheet::{Chip, Group, Key, Scope};
+use crate::search_sheet::{Chip, Group, Key, Row, Scope};
 
 /// Keyboard event key, aliased so the sheet's own [`Key`] keeps the short name.
 use dioxus::prelude::Key as DomKey;
@@ -97,26 +97,6 @@ fn scroll_active(id: &str) -> String {
     ))
 }
 
-/// Tab from the last control in the sheet, wrapping to the first.
-const TRAP_NEXT: &str = "(() => {
-  const sheet = (document.activeElement && document.activeElement.closest('.search-sheet')) || window.__okSheet.sheet();
-  if (!sheet) return;
-  const items = [...sheet.querySelectorAll('input, button')].filter((el) => !el.disabled && el.offsetParent !== null);
-  if (!items.length) return;
-  const at = items.indexOf(document.activeElement);
-  items[at + 1 >= items.length ? 0 : at + 1].focus();
-})()";
-
-/// Shift-Tab from the first control in the sheet, wrapping to the last.
-const TRAP_PREV: &str = "(() => {
-  const sheet = (document.activeElement && document.activeElement.closest('.search-sheet')) || window.__okSheet.sheet();
-  if (!sheet) return;
-  const items = [...sheet.querySelectorAll('input, button')].filter((el) => !el.disabled && el.offsetParent !== null);
-  if (!items.length) return;
-  const at = items.indexOf(document.activeElement);
-  items[at <= 0 ? items.length - 1 : at - 1].focus();
-})()";
-
 /// Cmd/Ctrl-K toggles the live sheet from anywhere; installed once per document.
 ///
 /// The listener clicks the real controls rather than reaching into state, so there is one
@@ -126,17 +106,93 @@ const TRAP_PREV: &str = "(() => {
 const SHORTCUT: &str = "(() => {
   if (window.__okSheetShortcut) return;
   window.__okSheetShortcut = 1;
+  const typing = (node) => !!node && (node.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(node.tagName || ''));
+  const covers = () => !!document.querySelector('.dlg-scrim:not([hidden]), .sidebar-backdrop.show');
   document.addEventListener('keydown', (event) => {
-    if (!(event.metaKey || event.ctrlKey) || (event.key !== 'k' && event.key !== 'K')) return;
     if (!window.__okSheet) return;
     const sheet = window.__okSheet.sheet();
     if (!sheet) return;
+    const open = sheet.classList.contains('open');
+    if ((event.metaKey || event.ctrlKey) && (event.key === 'k' || event.key === 'K')) {
+      event.preventDefault();
+      const target = window.__okSheet.live(open ? '[data-search-close]' : '[data-search-open]');
+      if (target) target.click();
+      return;
+    }
+    // `/` is the mockup's quick search: a bare slash anywhere that is not a field, with no
+    // dialog already painted over the page, opens the sheet on an empty query. A slash typed
+    // into the field, or into any other input, must stay a slash.
+    if (event.key !== '/' || typing(event.target) || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (open || covers()) return;
     event.preventDefault();
-    const target = sheet.classList.contains('open')
-      ? window.__okSheet.live('[data-search-close]')
-      : window.__okSheet.live('[data-search-open]');
+    const target = window.__okSheet.live('[data-search-open]');
     if (target) target.click();
   });
+})()";
+
+/// The sheet's grip drags it down to close; the top strip drags it down to open.
+///
+/// One pointer pipeline for both, because the gesture is the same shape in either direction:
+/// a pointer starts on a handle, the sheet tracks the drag, and the release decides. The
+/// threshold is a fraction of the sheet's own height (`offsetHeight`, floored so a shrunken
+/// sheet cannot be dismissed by a twitch), measured from the pointer origin rather than from
+/// the last move, so a slow drift and a flick need the same distance.
+const SHEET_DRAG: &str = "(() => {
+  if (window.__okSheetDrag) return;
+  window.__okSheetDrag = 1;
+  const PASS = 0.38;
+  const TWITCH = 5;
+  let drag = null;
+  const sheetOf = () => (window.__okSheet ? window.__okSheet.sheet() : null);
+  const settle = (sheet) => {
+    sheet.style.transition = '';
+    sheet.style.transform = '';
+    sheet.classList.remove('pulling');
+  };
+  const follow = (sheet, progress, mode) => {
+    const pct = (mode === 'close' ? progress : progress - 1) * 100;
+    sheet.style.transition = 'none';
+    sheet.style.transform = 'translateY(' + pct + '%)';
+  };
+  document.addEventListener('pointerdown', (event) => {
+    if (event.button > 0 || !event.target.closest) return;
+    const sheet = sheetOf();
+    if (!sheet) return;
+    const open = sheet.classList.contains('open');
+    const grip = !!event.target.closest('#sheetGrip');
+    const zone = !!event.target.closest('#pullZone');
+    // Open: only the grip drags it down again. Closed: only the top strip drags it in.
+    if (open ? !grip : !zone) return;
+    event.preventDefault();
+    drag = { mode: grip ? 'close' : 'open', id: event.pointerId, y: event.clientY, height: Math.max(sheet.offsetHeight, 320), dy: 0 };
+    sheet.classList.add('pulling');
+    try { event.target.setPointerCapture(event.pointerId); } catch (error) {}
+  }, { passive: false });
+  document.addEventListener('pointermove', (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const sheet = sheetOf();
+    if (!sheet) return;
+    drag.dy = Math.max(0, event.clientY - drag.y);
+    follow(sheet, Math.min(drag.dy / drag.height, 1), drag.mode);
+  });
+  const release = (event, cancelled) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const state = drag;
+    drag = null;
+    const sheet = sheetOf();
+    if (!sheet) return;
+    settle(sheet);
+    if (cancelled) return;
+    const passed = state.dy / state.height > PASS;
+    // A tap on the grip is a close: the drag listener takes the pointer, so the button's own
+    // click never arrives after a real gesture and the release has to carry that case.
+    if (state.mode === 'close' ? state.dy < TWITCH || passed : passed) {
+      const control = window.__okSheet.live(state.mode === 'close' ? '[data-search-close]' : '[data-search-open]');
+      if (control) control.click();
+    }
+  };
+  document.addEventListener('pointerup', (event) => release(event, false));
+  document.addEventListener('pointercancel', (event) => release(event, true));
 })()";
 
 /// Every script the view evaluates, for the tests that pin the resolver contract.
@@ -146,8 +202,7 @@ const SHORTCUT: &str = "(() => {
 pub fn scripts() -> Vec<String> {
     vec![
         sheet_script(SHORTCUT),
-        sheet_script(TRAP_NEXT),
-        sheet_script(TRAP_PREV),
+        sheet_script(SHEET_DRAG),
         sheet_script(OPEN_FOCUS),
         sheet_script(CLOSE_FOCUS),
         scroll_active("sheet-row-1"),
@@ -163,7 +218,7 @@ pub struct SearchSheetProps {
     pub query: String,
     /// Id of the active row, for `aria-activedescendant`.
     pub active_id: String,
-    /// Scope chips with their counts.
+    /// The five scope chips, one per family.
     pub chips: Vec<Chip>,
     /// Grouped results.
     pub groups: Vec<Group>,
@@ -175,8 +230,8 @@ pub struct SearchSheetProps {
     pub on_scope: EventHandler<Scope>,
     /// A navigation key was pressed.
     pub on_key: EventHandler<Key>,
-    /// A row was accepted; carries its route.
-    pub on_accept: EventHandler<String>,
+    /// A row was accepted; carries the row, so a resource keeps its object identity.
+    pub on_accept: EventHandler<Row>,
     /// The sheet asked to close.
     pub on_close: EventHandler<()>,
 }
@@ -208,11 +263,13 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
     }
     let mut was_open = use_signal(|| open);
     use_effect(move || {
-        // Read nothing reactive here, so the helpers and the shortcut install once per
-        // mounted app. The prelude goes first: the listener resolves the sheet through it.
-        let script = sheet_script(SHORTCUT);
+        // Read nothing reactive here, so the helpers and the listeners install once per
+        // mounted app. The prelude goes first: both listeners resolve controls through it.
+        let scripts = [sheet_script(SHORTCUT), sheet_script(SHEET_DRAG)];
         spawn(async move {
-            let _ = dioxus::document::eval(&script).await;
+            for script in scripts {
+                let _ = dioxus::document::eval(&script).await;
+            }
         });
     });
     use_effect(move || {
@@ -253,6 +310,12 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
     let active_id = props.active_id.clone();
     let empty = props.empty.clone();
     let query = props.query.clone();
+    // Tab walks the chips from whichever one is pressed now.
+    let active_scope = chips
+        .iter()
+        .find(|chip| chip.active)
+        .map(|chip| chip.scope)
+        .unwrap_or_default();
 
     rsx! {
         section {
@@ -271,13 +334,10 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
                     DomKey::Enter => Key::Accept,
                     DomKey::Escape => Key::Close,
                     DomKey::Tab => {
-                        // Tab must stay inside the dialog while it is open.
+                        // Tab cycles the scope chips, as the mockup's field handler does;
+                        // Shift-Tab walks them back.
                         event.prevent_default();
-                        let script =
-                            sheet_script(if event.modifiers().shift() { TRAP_PREV } else { TRAP_NEXT });
-                        spawn(async move {
-                            let _ = dioxus::document::eval(&script).await;
-                        });
+                        scope_handler.call(active_scope.cycle(event.modifiers().shift()));
                         return;
                     }
                     _ => return,
@@ -297,8 +357,8 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
                     "aria-controls": "sheetResults",
                     "aria-expanded": "{expanded}",
                     "aria-activedescendant": "{active_id}",
-                    "aria-label": "Search clusters, namespaces, workloads and applications",
-                    placeholder: "Search clusters, namespaces, workloads…",
+                    "aria-label": "Search pages, resources, clusters and actions",
+                    placeholder: "Search pages, resources, clusters…",
                     value: "{query}",
                     oninput: move |event| input_handler.call(event.value()),
                 }
@@ -320,8 +380,7 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
                         "data-scope": "{chip.scope.key()}",
                         "aria-pressed": if chip.active { "true" } else { "false" },
                         onclick: move |_| scope_handler.call(chip.scope),
-                        span { "{chip.label}" }
-                        span { class: "ns-n", "{chip.count}" }
+                        "{chip.label}"
                     }
                 }
             }
@@ -332,7 +391,6 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
                 for group in groups.into_iter() {
                     div { key: "{group.scope.key()}-head", class: "sr-group", role: "presentation",
                         span { "{group.label}" }
-                        span { class: "ns-n", "{group.count}" }
                     }
                     for row in group.rows.into_iter() {
                         button {
@@ -343,7 +401,7 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
                             role: "option",
                             tabindex: "-1",
                             "aria-selected": if row.id == active_id { "true" } else { "false" },
-                            onclick: move |_| accept_handler.call(row.href.clone()),
+                            onclick: move |_| accept_handler.call(row.clone()),
                             svg { class: "icon", use { href: "#i-nav" } }
                             span { class: "sr-main",
                                 span { class: "sr-l", "{row.title}" }
@@ -360,7 +418,21 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
                 span { kbd { "esc" } "close" }
                 span { kbd { "⌘K" } "search" }
             }
+            // The grip is the sheet's own close handle at its lower edge: a click closes, and a
+            // downward drag on it closes once it passes the threshold. It is a real button so
+            // the keyboard can reach the dismissal the drag only implies.
+            button {
+                id: "sheetGrip",
+                class: "sheet-grip",
+                r#type: "button",
+                aria_label: "Close search. You can also swipe up.",
+                onclick: move |_| close.call(()),
+                span { "aria-hidden": "true" }
+            }
         }
         div { class: "sheet-backdrop", onclick: move |_| close.call(()) }
+        // The top strip only exists on touch pointers (the stylesheet hides it elsewhere); the
+        // drag listener opens the sheet once it is pulled past the same threshold.
+        div { id: "pullZone", class: "pull-zone", "aria-hidden": "true" }
     }
 }

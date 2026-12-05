@@ -71,6 +71,9 @@ mod server {
     /// Chart stylesheet, served at `/styles/charts.css`. It lives beside the chart component
     /// rather than in the shared console sheet, and only adds the states the console lacks.
     const CHARTS_CSS: &str = include_str!("../../openkite-ui/src/chart/chart.css");
+    /// Sheet glue for the search dialog, served at `/styles/search.css`. The reference sheets
+    /// are read-only, so app-only selectors live beside the component like `CHARTS_CSS`.
+    const SEARCH_CSS: &str = include_str!("../../openkite-ui/src/search_sheet.css");
     /// Icon sprite the shell markup references by fragment id (`#i-name`).
     const ICONS_SVG: &str = include_str!("../../openkite-ui/assets/icons.svg");
     /// Absolute path the `asset!` macro bakes into icon hrefs at compile time inside
@@ -94,7 +97,8 @@ mod server {
             .route("/argocd", get(argocd_page))
             .route("/{group}/{kind}", get(kind_page))
             .route("/styles/console.css", get(styles))
-            .route("/styles/charts.css", get(chart_styles));
+            .route("/styles/charts.css", get(chart_styles))
+            .route("/styles/search.css", get(search_styles));
         #[cfg(feature = "hydrate")]
         let router = router.route("/assets/{*path}", get(assets::serve));
         // The action route has its own, narrower state (`Arc<Live>`, not the whole
@@ -146,6 +150,10 @@ mod server {
 
     async fn chart_styles() -> impl IntoResponse {
         ([(header::CONTENT_TYPE, "text/css")], CHARTS_CSS)
+    }
+
+    async fn search_styles() -> impl IntoResponse {
+        ([(header::CONTENT_TYPE, "text/css")], SEARCH_CSS)
     }
 
     async fn overview(State(state): State<AppState>) -> impl IntoResponse {
@@ -397,7 +405,7 @@ mod server {
             format!("{props_script}\n{page_script}\n")
         };
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n<link rel=\"stylesheet\" href=\"/styles/search.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
         )
     }
 
