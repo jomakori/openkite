@@ -109,6 +109,7 @@ fn TableShell(props: TableProps) -> Element {
             active_path: "/workloads/pods".to_string(),
             cluster: "prod-east-1".to_string(),
             connection: Connection::Live,
+            dock: rsx! {},
             children: rsx! {
                 div { class: "page-head",
                     div {
@@ -133,6 +134,7 @@ fn ChartPage() -> Element {
             active_path: "/workloads/deployments".to_string(),
             cluster: "prod-east-1".to_string(),
             connection: Connection::Live,
+            dock: rsx! {},
             children: rsx! {
                 div { class: "page-head",
                     div {

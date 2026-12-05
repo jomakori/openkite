@@ -15,6 +15,7 @@ pub use shell::{AppShell, AppShellProps, Connection, Counts, SearchOrb, SearchOr
 
 pub mod chart;
 pub mod detail;
+pub mod dock_target;
 pub mod inspector;
 pub mod inspector_view;
 pub mod logs;
@@ -36,6 +37,8 @@ pub mod settings_view;
 pub mod table;
 pub mod table_columns;
 pub mod table_view;
+pub mod term;
+pub mod term_view;
 pub mod terminal;
 pub mod terminal_view;
 
@@ -44,7 +47,7 @@ pub use inspector::{
     Gauge, InspectorData, InspectorState, Manifest, QuickAction, ResourceLink, SchemaNode, Tab,
 };
 pub use inspector_view::{Inspector, InspectorProps};
-pub use logs::{DockAction, Level, LogDock, LogLine, LogPane, PodChoice};
+pub use logs::{DockAction, DockTab, Level, LogDock, LogLine, LogPane, PodChoice};
 pub use logs_view::{Dock, DockProps};
 pub use manifest_edit::{
     diff, highlight, lint, Conflict, Diagnostic, FieldChange, Lint, ManifestEdit, Phase, Severity,
@@ -69,5 +72,7 @@ pub use settings::{
 pub use settings_view::{SettingsSheet, SettingsSheetProps, ThemeScope, ThemeScopeProps};
 pub use table::{columns, Column, Density, Row, RowEffect, RowPart, Sort, SortDir, TableState};
 pub use table_view::{ResourceTable, ResourceTableProps};
+pub use term::{TermAction, TermKind, TermLine, TermOutcome, TermPane, TermRequest};
+pub use term_view::{TerminalPane, TerminalPaneProps};
 pub use terminal::{TerminalChunk, TerminalSession, TerminalStatus};
 pub use terminal_view::{Terminal, TerminalProps};

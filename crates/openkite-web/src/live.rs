@@ -47,6 +47,18 @@ pub struct KindRows {
     pub degraded: Option<String>,
 }
 
+/// Whether a pod the terminal dock is about to run a command in actually exists.
+///
+/// A plain `Result` would conflate "no cluster to ask" with "asked, and the pod is gone": the
+/// first is inconclusive and the fixtures stub is allowed to answer anyway, the second is a
+/// genuine 404 and must refuse. Keeping them apart means the terminal route never reports an
+/// inconclusive failure as a missing pod.
+pub enum PodLookup {
+    Found,
+    Missing,
+    Unknown(String),
+}
+
 impl Live {
     /// Connects now; falls back to [`Live::Unavailable`] on failure so the server still starts
     /// and serves an empty console instead of refusing to boot without a cluster. With the
@@ -106,6 +118,44 @@ impl Live {
                 CATALOGUE.to_vec()
             }
         }
+    }
+
+    /// Whether `pod` exists in `namespace`, checked before the terminal dock execs into it.
+    ///
+    /// A plain `Result` would conflate "no cluster to ask" with "asked, and the pod is gone";
+    /// [`PodLookup`] keeps those apart so the fixtures stub can answer anyway on the first case
+    /// while a genuine 404 always refuses.
+    pub async fn pod_lookup(&self, namespace: &str, pod: &str) -> PodLookup {
+        let Live::Connected(engine) = self else {
+            return PodLookup::Unknown("no cluster connection".to_owned());
+        };
+        let api: Api<Pod> = Api::namespaced(engine.client(), namespace);
+        match tokio::time::timeout(QUERY_TIMEOUT, api.get(pod)).await {
+            Ok(Ok(_)) => PodLookup::Found,
+            Ok(Err(kube::Error::Api(response))) if response.code == 404 => PodLookup::Missing,
+            Ok(Err(error)) => PodLookup::Unknown(error.to_string()),
+            Err(_) => PodLookup::Unknown("pod lookup timed out".to_owned()),
+        }
+    }
+
+    /// The first container the pod declares, so a container-less command still has a target.
+    ///
+    /// A multi-container pod refuses a bare exec and the dock only knows the pod it is pointed
+    /// at, so the route fills the container in here instead of making the browser carry the
+    /// container list.
+    pub async fn pod_container(&self, namespace: &str, pod: &str) -> Option<String> {
+        let Live::Connected(engine) = self else {
+            return None;
+        };
+        let api: Api<Pod> = Api::namespaced(engine.client(), namespace);
+        let pod = tokio::time::timeout(QUERY_TIMEOUT, api.get(pod))
+            .await
+            .ok()?
+            .ok()?;
+        pod.spec?
+            .containers
+            .first()
+            .map(|container| container.name.clone())
     }
 
     /// Aggregated events for `/events`, optionally scoped to one involved object.

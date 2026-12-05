@@ -160,6 +160,9 @@ pub struct AppShellProps {
     /// Opens the settings pane; the shell owns whether it is showing.
     #[props(default)]
     pub on_settings: Option<EventHandler<()>>,
+    /// Log/terminal dock, rendered as a sibling of `#page-body` so hydration's
+    /// `#page-body` innerHTML copy never duplicates it.
+    pub dock: Element,
     pub children: Element,
 }
 
@@ -173,6 +176,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
         connection,
         resources,
         children,
+        dock,
         ..
     } = props;
     let open_settings = props.on_settings;
@@ -351,6 +355,17 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         button {
                             class: "icon-btn",
                             r#type: "button",
+                            aria_label: "Logs and terminal",
+                            "data-action": "dock",
+                            onclick: move |_| {
+                                crate::dock_target::DOCK_REQUEST.signal()
+                                    .set(crate::dock_target::DOCK_REQUEST() + 1);
+                            },
+                            Icon { name: "terminal" }
+                        }
+                        button {
+                            class: "icon-btn",
+                            r#type: "button",
                             aria_label: "Settings",
                             "data-action": "settings",
                             onclick: move |_| {
@@ -363,6 +378,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                     }
                 }
                 div { id: "page-body", class: "page-body", {children} }
+                {dock}
             }
             nav { class: "bottom-nav", aria_label: "Mobile navigation",
                 div { class: "bottom-tabs",

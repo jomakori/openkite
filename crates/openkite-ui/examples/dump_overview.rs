@@ -175,6 +175,7 @@ fn Page(props: PageProps) -> Element {
             active_path: "/overview".to_string(),
             cluster: "prod-east-1".to_string(),
             connection: Connection::Live,
+            dock: rsx! {},
             children: rsx! {
                 Overview {
                     layout: props.layout.clone(),

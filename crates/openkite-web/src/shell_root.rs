@@ -13,6 +13,7 @@ use openkite_ui::nav::{entry_path, OTHER_GROUP};
 use openkite_ui::search_sheet::Resource;
 use openkite_ui::{apply, AppShell, BoardAction, Outcome, Overview, OverviewData, OverviewLayout};
 
+use crate::dock_live::{DockLive, DockTarget};
 use crate::table_page::TableView;
 use crate::wire::{connection_from_label, to_counts, to_kinds, ShellProps};
 use crate::wire_overview::{OverviewLayoutWire, OverviewPageWire};
@@ -146,6 +147,12 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
         },
     };
 
+    let dock_target = DockTarget {
+        cluster: props.cluster.clone(),
+        namespace: String::new(),
+        pod: String::new(),
+    };
+
     rsx! {
         AppShell {
             counts,
@@ -154,6 +161,9 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
             resources,
             cluster: props.cluster.clone(),
             connection,
+            dock: rsx! {
+                DockLive { target: dock_target }
+            },
             children: body,
         }
     }
