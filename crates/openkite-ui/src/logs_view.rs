@@ -109,17 +109,17 @@ pub fn Dock(props: DockProps) -> Element {
                     }
                 }
             }
-            if dock.open {
-                div { class: if split && dock.tab == DockTab::Logs { "dock-body split" } else { "dock-body" },
-                    if dock.tab == DockTab::Terminal {
-                        TerminalPane {
-                            pane: dock.term.clone(),
-                            on_action: move |term| action.call(DockAction::Term(term)),
-                        }
-                    } else {
-                        for (at, pane) in dock.panes.iter().enumerate() {
-                            Pane { key: "{pane.pod.id}-{at}", pane: pane.clone(), focused: split && at == dock.focused, on_action: action }
-                        }
+            // The mockup keeps the panes in the DOM and hides the whole section until it is open,
+            // so the terminal is still part of the served page before anyone taps the Console tab.
+            div { class: if split && dock.tab == DockTab::Logs { "dock-body split" } else { "dock-body" },
+                if dock.tab == DockTab::Terminal {
+                    TerminalPane {
+                        pane: dock.term.clone(),
+                        on_action: move |term| action.call(DockAction::Term(term)),
+                    }
+                } else {
+                    for (at, pane) in dock.panes.iter().enumerate() {
+                        Pane { key: "{pane.pod.id}-{at}", pane: pane.clone(), focused: split && at == dock.focused, on_action: action }
                     }
                 }
             }

@@ -390,7 +390,17 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         Icon { name: "argo" }
                         span { "Argo CD" }
                     }
-                    a { class: tab_class(!is_workloads(&active_path) && !active_path.starts_with("/argocd"), ""), href: "/",
+                    // The mockup's third tab is the dock switch, not a route: tapping it opens the
+                    // dock and tapping it again minimises, which is the only close a phone has.
+                    button {
+                        class: tab_class(crate::dock_target::DOCK_OPEN(), ""),
+                        r#type: "button",
+                        aria_pressed: "{crate::dock_target::DOCK_OPEN()}",
+                        "data-action": "dock-tab",
+                        onclick: move |_| {
+                            crate::dock_target::DOCK_REQUEST.signal()
+                                .set(crate::dock_target::DOCK_REQUEST() + 1);
+                        },
                         Icon { name: "dock" }
                         span { "Console" }
                     }

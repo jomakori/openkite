@@ -9,7 +9,7 @@
 //! answer back through the same pane.
 
 use dioxus::prelude::*;
-use openkite_ui::dock_target::{DOCK_REQUEST, SELECTED_ROW};
+use openkite_ui::dock_target::{DOCK_OPEN, DOCK_REQUEST, SELECTED_ROW};
 use openkite_ui::logs::{DockAction, DockTab, LogDock};
 use openkite_ui::logs_view::Dock;
 #[cfg(target_arch = "wasm32")]
@@ -60,7 +60,9 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         let target = target.clone();
         move || {
             let mut dock = LogDock::for_context(&target.cluster, &target.namespace);
-            dock.open = true;
+            // The mockup ships the dock closed (`aria-hidden="true"` until a tab opens it); opening
+            // it on load buried the page behind a 340px panel on a phone.
+            dock.open = false;
             dock.tab = DockTab::Terminal;
             dock
         }
@@ -78,9 +80,9 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         }
     });
 
-    // The topbar button toggles the dock: below 767px the mockup hides the in-dock toggle, so this
-    // is the only control a phone has. The click arrives as a bumped counter rather than a prop
-    // because the button lives outside the dock.
+    // The topbar button and the mobile Console tab toggle the dock: below 767px the mockup hides
+    // the in-dock toggle, so the bottom tab is what a phone uses. The click arrives as a bumped
+    // counter rather than a prop because both buttons live outside the dock.
     let mut seen_request = use_signal(|| *DOCK_REQUEST.peek());
     use_effect(move || {
         let request = DOCK_REQUEST();
@@ -90,6 +92,11 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             let open = dock.read().open;
             dock.write().open = !open;
         }
+    });
+
+    // Publish the state the Console tab renders from (`aria-pressed`, active style).
+    use_effect(move || {
+        DOCK_OPEN.signal().set(dock.read().open);
     });
 
     let on_action = use_callback({
