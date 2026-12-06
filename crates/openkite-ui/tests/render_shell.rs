@@ -107,8 +107,14 @@ fn the_footer_is_two_rows_and_still_reports_the_connection() {
 #[test]
 fn every_bottom_tab_pairs_an_icon_with_a_label() {
     let html = render("/workloads/pods", Counts::new());
-    let tabs = html.matches("<a class=\"bottom-tab").count();
-    assert_eq!(tabs, 3, "three tabs in the mockup's order: {html}");
+    // Two tabs are routes; the third is the dock switch the mockup wires as `#dockTab`.
+    let links = html.matches("<a class=\"bottom-tab").count();
+    let switches = html.matches("<button class=\"bottom-tab\"").count();
+    assert_eq!(
+        (links, switches),
+        (2, 1),
+        "three tabs in the mockup's order, the last one a switch: {html}"
+    );
     for label in ["Workloads", "Argo CD", "Console"] {
         assert!(
             html.contains(&format!("<span>{label}</span>")),

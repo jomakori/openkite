@@ -16,6 +16,11 @@ pub struct SelectedRow {
 /// The row the inspector is showing; `None` before the first selection.
 pub static SELECTED_ROW: GlobalSignal<Option<SelectedRow>> = Signal::global(|| None);
 
-/// Asks the dock to open. The shell's terminal button bumps it; the dock sits outside the page
-/// and cannot be reached by a prop, so the click travels through this counter instead.
+/// Asks the dock to toggle. The shell's terminal button and the mobile Console tab bump it; the
+/// dock sits outside the page and cannot be reached by a prop, so the click travels through this
+/// counter instead.
 pub static DOCK_REQUEST: GlobalSignal<u32> = Signal::global(|| 0);
+
+/// Whether the dock is open. The dock owns the state and publishes it here so the mobile Console
+/// tab can show `aria-pressed` and the active style, the way the mockup's bottom tab does.
+pub static DOCK_OPEN: GlobalSignal<bool> = Signal::global(|| false);

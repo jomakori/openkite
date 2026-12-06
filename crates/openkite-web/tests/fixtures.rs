@@ -243,9 +243,16 @@ async fn every_page_carries_the_mobile_drawer_and_tab_bar() {
 async fn the_phone_tab_bar_marks_the_open_view() {
     let live = Arc::new(fixtures::connect().await);
     let (_, overview) = fetch(live.clone(), "/").await;
+    // The third tab is the dock switch, not the overview route (the mockup's bottom bar carries
+    // Workloads, Argo CD and Console only), so no tab is marked on the overview page.
     assert!(
-        overview.contains("class=\"bottom-tab active\" href=\"/\""),
-        "the overview tab is not marked on the overview page"
+        !overview.contains("class=\"bottom-tab active\""),
+        "a tab is marked on the overview page, which has no tab of its own"
+    );
+    assert!(
+        overview.contains("class=\"bottom-tab\" type=\"button\"")
+            && overview.contains("\"dock-tab\""),
+        "the Console tab is not the dock switch"
     );
     let (_, table) = fetch(live.clone(), "/table").await;
     assert!(
