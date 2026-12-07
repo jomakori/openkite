@@ -115,6 +115,32 @@ async fn detail_for_a_missing_object_is_a_clean_404() {
 }
 
 #[tokio::test]
+async fn detail_for_a_project_returns_its_manifest_and_no_events() {
+    let (_apiserver, live) =
+        live_with_access(&[("get", "argoproj.io", "projects"), ("list", "", "events")]).await;
+    let (status, body) = post_detail(
+        live,
+        json!({ "group": "argoproj.io", "kind": "projects", "namespace": "argocd", "name": "demo-checkout" }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"].as_bool(), Some(true));
+    let detail = &body["detail"];
+    let yaml = detail["yaml"].as_str().expect("manifest");
+    assert!(yaml.contains("kind: AppProject"), "{yaml}");
+    assert!(yaml.contains("name: demo-checkout"), "{yaml}");
+    // A cluster-scoped worry is not this kind's: the pane shows the source repo the object
+    // actually declares.
+    assert!(yaml.contains("sourceRepos"), "{yaml}");
+    assert_eq!(
+        detail["events"].as_array().map(|e| e.len()),
+        Some(0),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn detail_for_an_unknown_kind_is_a_bad_request() {
     let (_apiserver, live) = live_with_access(&[]).await;
     let (status, body) = post_detail(
