@@ -18,9 +18,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The manifest bundles the desktop shell, and crates/openkite-desktop has no
-  # binary yet, so there is nothing to install into the bundle. The gate arms
-  # itself the moment an entry point lands.
   desktop-binary:
     name: Check the desktop binary exists
     runs-on: ubuntu-24.04
@@ -124,6 +121,11 @@ jobs:
       - name: Launch the installed app to verify it
         run: |
           set -euo pipefail
+          # The shell cannot start without a display, so resolve its dynamic
+          # libraries inside the sandbox instead: a bundle that ships a binary
+          # but not its shared objects fails here rather than at first run.
+          flatpak run --user --command=sh "$APP_ID" -c \
+            'if ldd /app/bin/openkite-desktop | grep "not found"; then exit 1; fi'
           flatpak run --user --command=true "$APP_ID"
       - name: Upload the bundle to the release
         env:
