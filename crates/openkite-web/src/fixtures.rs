@@ -80,6 +80,8 @@ async fn apiserver() -> &'static FakeApiserver {
                         ("", "events"),
                         ("apps", "deployments"),
                         ("argoproj.io", "applications"),
+                        ("argoproj.io", "projects"),
+                        ("argoproj.io", "repositories"),
                     ] {
                         for verb in ["list", "get", "watch"] {
                             server.allow_access(verb, group, resource, None);

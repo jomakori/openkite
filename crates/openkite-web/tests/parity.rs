@@ -60,6 +60,18 @@ async fn every_nav_surface_serves_its_table() {
         if !table_region(&body) {
             failures.push(format!("{path}: no rows and no empty state"));
         }
+        // An empty state is also what a rejected or unresolvable query renders, so the
+        // gate has to read the copy: a surface that cannot be read is not a surface that
+        // is empty.
+        for (needle, why) in [
+            ("unknown kind", "kind not in the registry"),
+            ("no rule allows", "no fixture grant"),
+            ("You cannot read", "request refused"),
+        ] {
+            if body.contains(needle) {
+                failures.push(format!("{path}: {why} ({needle})"));
+            }
+        }
         let tables = body.matches("class=\"resource-table").count();
         let inspectors = body.matches("id=\"inspector\"").count();
         if tables > 0 && inspectors != 1 {
@@ -75,6 +87,33 @@ async fn every_nav_surface_serves_its_table() {
         failures
     );
     println!("parity: {} nav surfaces serve a table", paths.len());
+}
+
+#[tokio::test]
+async fn argo_projects_and_repositories_serve_seeded_rows() {
+    let live = Arc::new(fixtures::connect().await);
+    let expected = [
+        ("/argocd/projects", "AppProject"),
+        ("/argocd/repositories", "Repository"),
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+    for (path, kind) in expected {
+        let (status, body) = fetch(live.clone(), path).await;
+        if status != StatusCode::OK {
+            failures.push(format!("{path}: {status}"));
+            continue;
+        }
+        if !body.contains("class=\"resource-table") {
+            failures.push(format!("{path}: no table for {kind}"));
+            continue;
+        }
+        if !body.contains("demo-") {
+            failures.push(format!("{path}: table has no {kind} rows"));
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
 #[tokio::test]
