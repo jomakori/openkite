@@ -214,6 +214,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the test suite
         run: cargo test --workspace --exclude openkite-desktop
+      - name: Run the parity gate against a seeded cluster
+        run: cargo test -p openkite-web --features fixtures --test parity
 
   benchmark-volume:
     name: Benchmark Volume
