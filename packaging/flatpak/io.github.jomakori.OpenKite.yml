@@ -41,6 +41,11 @@ modules:
     build-commands:
       - make -j"$FLATPAK_BUILDER_N_JOBS"
       - make install PREFIX=/app
+      # libxdo.pc is generated during `make` with the default prefix, so it
+      # points at /usr/local/lib and rustc then links -lxdo from nowhere. Point
+      # it at the prefix the library was actually installed into.
+      - sed -i 's|/usr/local|/app|g' /app/lib/pkgconfig/libxdo.pc
+      - grep -q '^libdir=/app/lib' /app/lib/pkgconfig/libxdo.pc
     sources:
       - type: archive
         url: https://github.com/jordansissel/xdotool/releases/download/v3.20211022.1/xdotool-3.20211022.1.tar.gz
