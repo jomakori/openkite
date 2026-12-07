@@ -27,6 +27,20 @@ cleanup:
   - /share/man
 
 modules:
+  # dioxus-desktop pulls global-hotkey and tray-icon on Linux, both of which
+  # link libxdo at run time. The GNOME SDK ships no xdo, so the linker fails
+  # with "cannot find -lxdo" and the bundle has nothing to install.
+  - name: xdotool
+    buildsystem: simple
+    build-commands:
+      - make -j"$FLATPAK_BUILDER_N_JOBS"
+      - make install PREFIX=/app
+    sources:
+      - type: archive
+        url: https://github.com/jordansissel/xdotool/releases/download/v3.20211022.1/xdotool-3.20211022.1.tar.gz
+        sha256: 96f0facfde6d78eacad35b91b0f46fecd0b35e474c03e00e30da3fdd345f9ada
+        strip-components: 1
+
   - name: openkite
     buildsystem: simple
     build-options:
