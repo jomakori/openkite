@@ -330,7 +330,53 @@ pub fn menu_script() -> String {
     }
   }
 
+  // ---- category filter ----------------------------------------------------
+
+  var NAV_FILTER_KEY = 'ok-nav-filter';
+  var NAV_ALL = 'All categories';
+
+  function navFilterButton() {
+    return document.querySelector('.nav-filter-btn');
+  }
+
+  // Hide every group but the chosen one; an empty value is "All categories". The label
+  // lives on the trigger so the reader can see the filter without opening the menu, and
+  // the picked row carries `on` so the menu shows it on the next open.
+  function applyNavFilter(value) {
+    var selected = value && value !== NAV_ALL ? value : '';
+    [].slice.call(document.querySelectorAll('.nav-section[data-nav-group]')).forEach(function (section) {
+      section.hidden = !!selected && section.getAttribute('data-nav-group') !== selected;
+    });
+    var button = navFilterButton();
+    if (button) {
+      var label = button.querySelector('span');
+      if (label) label.textContent = selected || NAV_ALL;
+      button.classList.toggle('on', !!selected);
+    }
+    [].slice.call(document.querySelectorAll('.nav-filter-menu [data-nav-group]')).forEach(function (item) {
+      item.classList.toggle('on', item.getAttribute('data-nav-group') === selected);
+    });
+    try {
+      if (selected) sessionStorage.setItem(NAV_FILTER_KEY, selected);
+      else sessionStorage.removeItem(NAV_FILTER_KEY);
+    } catch (err) { /* storage disabled: the filter still applies for this page */ }
+  }
+
+  function restoreNavFilter() {
+    var saved = '';
+    try { saved = sessionStorage.getItem(NAV_FILTER_KEY) || ''; } catch (err) { /* ignore */ }
+    applyNavFilter(saved);
+  }
+
   // ---- wiring (delegated) ------------------------------------------------
+
+  function focusItem(panel, index) {
+    if (!panel) return;
+    var items = [].slice.call(panel.querySelectorAll('[role^="menuitem"]:not([disabled])'));
+    if (!items.length) return;
+    var item = index < 0 ? items[items.length + index] : items[index];
+    if (item) item.focus();
+  }
 
   function toggle(trigger) {
     var panel = panelOf(trigger);
@@ -349,6 +395,12 @@ pub fn menu_script() -> String {
   }
 
   function onPanelClick(panel, target) {
+    var navItem = target.closest('[data-nav-group]');
+    if (navItem && panel.classList.contains('nav-filter-menu')) {
+      applyNavFilter(navItem.getAttribute('data-nav-group'));
+      closePanel(panel, true);
+      return true;
+    }
     var toggleItem = target.closest('[role="menuitemcheckbox"]');
     if (toggleItem) {
       var id = toggleItem.getAttribute('data-col');
@@ -391,6 +443,24 @@ pub fn menu_script() -> String {
     if (event.key === 'Escape') {
       if (closeAll(true)) event.preventDefault();
       return;
+    }
+    // The trigger is a real button, but headless and assistive input do not always
+    // synthesise a click from Enter or Space, so open explicitly and land on an item.
+    var menuTrigger = event.target.closest('[data-menu-trigger]');
+    if (menuTrigger) {
+      var alreadyOpen = menuTrigger.getAttribute('aria-expanded') === 'true';
+      if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+        event.preventDefault();
+        toggle(menuTrigger);
+        if (!alreadyOpen) focusItem(panelOf(menuTrigger), 0);
+        return;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (!alreadyOpen) toggle(menuTrigger);
+        focusItem(panelOf(menuTrigger), event.key === 'ArrowDown' ? 0 : -1);
+        return;
+      }
     }
     var panel = event.target.closest('[data-menu-pop]');
     if (!panel || !isOpen(panel)) return;
@@ -444,6 +514,9 @@ pub fn menu_script() -> String {
     [].slice.call(document.querySelectorAll('[data-menu-pop]')).forEach(function (panel) {
       if (panel.querySelector('[data-col-list]')) sync(panel);
     });
+    // The live tree replaced the server one, so the saved category has to be re-trimmed
+    // onto the new sections or the first client route would show every group again.
+    restoreNavFilter();
   });
 
   // Seed the column state from the server-rendered table; `sync` repeats this against
@@ -451,6 +524,7 @@ pub fn menu_script() -> String {
   [].slice.call(document.querySelectorAll('[data-menu-pop]')).forEach(function (panel) {
     if (panel.querySelector('[data-col-list]')) sync(panel);
   });
+  restoreNavFilter();
 })();
 </script>"#
         .to_string()
@@ -523,6 +597,33 @@ mod tests {
         assert!(
             !js.contains("panels.forEach"),
             "menu script must not bind listeners per panel node: they die on hydration"
+        );
+    }
+
+    #[test]
+    fn script_covers_the_category_filter_contract() {
+        let js = menu_script();
+        for needle in [
+            "NAV_FILTER_KEY = 'ok-nav-filter'",
+            "applyNavFilter",
+            "restoreNavFilter()",
+            ".nav-section[data-nav-group]",
+            "section.hidden = !!selected",
+            "button.classList.toggle('on', !!selected)",
+            "sessionStorage.setItem(NAV_FILTER_KEY",
+            "sessionStorage.removeItem(NAV_FILTER_KEY)",
+            "panel.classList.contains('nav-filter-menu')",
+            "focusItem(panelOf(menuTrigger), 0)",
+            "event.key === 'ArrowUp' || event.key === 'ArrowDown'",
+        ] {
+            assert!(js.contains(needle), "category filter script lost {needle}");
+        }
+        // The saved category must be re-applied both on first paint and after hydration,
+        // otherwise a client-side route would reveal every group again.
+        assert_eq!(
+            js.matches("restoreNavFilter();").count(),
+            2,
+            "restore needs an initial paint call and a hydration call"
         );
     }
 }

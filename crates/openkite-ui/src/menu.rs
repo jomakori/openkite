@@ -43,6 +43,17 @@ pub struct PopupMenuProps {
     /// `data-od-id` hook the prototype uses for design parity.
     #[props(default)]
     pub trigger_od_id: String,
+    /// Visible text shown on the trigger before the icon; empty for an icon-only trigger
+    /// (the column button). The nav category filter needs a visible label ("All
+    /// categories" or the chosen group), so this is opt-in rather than folded into
+    /// `trigger_title`, which is a tooltip and never shows on screen.
+    #[props(default)]
+    pub trigger_text: String,
+    /// Rotates the trigger icon into the small sideways "dd" chevron the reference sheet
+    /// styles under `.nav-filter-btn .dd` / `.crumb-btn .dd`; plain triggers (the column
+    /// picker) leave this false and keep the upright glyph.
+    #[props(default)]
+    pub trigger_icon_dd: bool,
     pub children: Element,
 }
 
@@ -68,8 +79,15 @@ pub fn PopupMenu(props: PopupMenuProps) -> Element {
             "data-menu-trigger": "{props.id}",
             "data-od-id": "{props.trigger_od_id}",
             title: "{props.trigger_title}",
+            if !props.trigger_text.is_empty() {
+                span { "{props.trigger_text}" }
+            }
             if !props.trigger_icon.is_empty() {
-                svg { class: "icon", "aria-hidden": "true", use { href: "{props.trigger_icon}" } }
+                svg {
+                    class: if props.trigger_icon_dd { "icon dd" } else { "icon" },
+                    "aria-hidden": "true",
+                    use { href: "{props.trigger_icon}" }
+                }
             }
         }
         button {

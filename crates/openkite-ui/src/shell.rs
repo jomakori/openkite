@@ -2,6 +2,7 @@
 
 use dioxus::prelude::*;
 
+use crate::menu::PopupMenu;
 use crate::nav::{build_nav, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS};
 use crate::search_sheet::{self, Key as SheetKey, Scope};
 use crate::search_sheet_view::{SearchSheet, SearchSheetProps};
@@ -267,9 +268,36 @@ pub fn AppShell(props: AppShellProps) -> Element {
                     span { class: "cluster-text", "{cluster}" }
                     Icon { name: "chevron" }
                 }
+                div { class: "nav-controls", "data-od-id": "nav-controls",
+                    PopupMenu {
+                        id: "navFilterMenu",
+                        label: "Menu categories",
+                        trigger: "navFilterBtn",
+                        class: "nav-filter-menu",
+                        trigger_class: "nav-filter-btn",
+                        trigger_text: "All categories",
+                        trigger_icon: "#i-chevron",
+                        trigger_icon_dd: true,
+                        trigger_od_id: "nav-filter",
+                        button { class: "rm-item on", r#type: "button", role: "menuitem", "data-nav-group": "",
+                            span { "All categories" }
+                        }
+                        for group in groups.iter() {
+                            button {
+                                key: "{group.title}",
+                                class: "rm-item",
+                                r#type: "button",
+                                role: "menuitem",
+                                "data-nav-group": "{group.title}",
+                                span { "{group.title}" }
+                                small { "{group.entries.len()}" }
+                            }
+                        }
+                    }
+                }
                 nav { class: "nav", aria_label: "Resource navigation",
                     for group in groups.iter() {
-                        div { class: "nav-section", key: "{group.title}",
+                        div { class: "nav-section", key: "{group.title}", "data-nav-group": "{group.title}",
                             button { class: "nav-group", r#type: "button", aria_expanded: "true",
                                 span { "{group.title}" }
                                 Icon { name: "chevron" }
