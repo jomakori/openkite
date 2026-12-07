@@ -41,11 +41,6 @@ modules:
     build-commands:
       - make -j"$FLATPAK_BUILDER_N_JOBS"
       - make install PREFIX=/app
-      # libxdo.pc is generated during `make` with the default prefix, so it
-      # points at /usr/local/lib and rustc then links -lxdo from nowhere. Point
-      # it at the prefix the library was actually installed into.
-      - sed -i 's|/usr/local|/app|g' /app/lib/pkgconfig/libxdo.pc
-      - grep -q '^libdir=/app/lib' /app/lib/pkgconfig/libxdo.pc
     sources:
       - type: archive
         url: https://github.com/jordansissel/xdotool/releases/download/v3.20211022.1/xdotool-3.20211022.1.tar.gz
@@ -62,6 +57,11 @@ modules:
       env:
         CARGO_HOME: /run/build/openkite/cargo
         RUSTUP_HOME: /run/build/openkite/rustup
+        # libxdo-sys's build script is one line — `cargo:rustc-link-lib=xdo` —
+        # with no pkg-config and no link search path, so ld looks for libxdo in
+        # the default dirs and never sees /app/lib where the module above
+        # installed it. -lxdo then fails on both arches.
+        RUSTFLAGS: -L/app/lib
     sources:
       # The workflow replaces these two placeholders with the tagged
       # release's source tarball and its measured checksum before building.
