@@ -370,6 +370,14 @@ pub fn menu_script() -> String {
 
   // ---- wiring (delegated) ------------------------------------------------
 
+  function focusItem(panel, index) {
+    if (!panel) return;
+    var items = [].slice.call(panel.querySelectorAll('[role^="menuitem"]:not([disabled])'));
+    if (!items.length) return;
+    var item = index < 0 ? items[items.length + index] : items[index];
+    if (item) item.focus();
+  }
+
   function toggle(trigger) {
     var panel = panelOf(trigger);
     if (!panel) return;
@@ -435,6 +443,24 @@ pub fn menu_script() -> String {
     if (event.key === 'Escape') {
       if (closeAll(true)) event.preventDefault();
       return;
+    }
+    // The trigger is a real button, but headless and assistive input do not always
+    // synthesise a click from Enter or Space, so open explicitly and land on an item.
+    var menuTrigger = event.target.closest('[data-menu-trigger]');
+    if (menuTrigger) {
+      var alreadyOpen = menuTrigger.getAttribute('aria-expanded') === 'true';
+      if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+        event.preventDefault();
+        toggle(menuTrigger);
+        if (!alreadyOpen) focusItem(panelOf(menuTrigger), 0);
+        return;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (!alreadyOpen) toggle(menuTrigger);
+        focusItem(panelOf(menuTrigger), event.key === 'ArrowDown' ? 0 : -1);
+        return;
+      }
     }
     var panel = event.target.closest('[data-menu-pop]');
     if (!panel || !isOpen(panel)) return;
@@ -587,6 +613,8 @@ mod tests {
             "sessionStorage.setItem(NAV_FILTER_KEY",
             "sessionStorage.removeItem(NAV_FILTER_KEY)",
             "panel.classList.contains('nav-filter-menu')",
+            "focusItem(panelOf(menuTrigger), 0)",
+            "event.key === 'ArrowUp' || event.key === 'ArrowDown'",
         ] {
             assert!(js.contains(needle), "category filter script lost {needle}");
         }
