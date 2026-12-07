@@ -283,3 +283,39 @@ fn the_search_orb_is_a_disclosure_over_the_search_sheet() {
         );
     }
 }
+
+#[test]
+fn nav_controls_filter_by_category() {
+    let html = render("/workloads/pods", Counts::new().with("pods", 12));
+
+    for anchor in [
+        r#"class="nav-controls""#,
+        r#"class="nav-filter-btn""#,
+        r#"id="navFilterBtn""#,
+        r#"id="navFilterMenu""#,
+        r#"class="menu-pop nav-filter-menu""#,
+        r#"aria-haspopup="menu""#,
+        r#"aria-expanded="false""#,
+        r#"aria-label="Menu categories""#,
+        r#">All categories<"#,
+    ] {
+        assert!(
+            html.contains(anchor),
+            "category filter is missing {anchor}: {html}"
+        );
+    }
+
+    // One row per catalogue group, each carrying the group name the runtime filter matches on.
+    let mut groups: Vec<&str> = CATALOGUE.iter().map(|kind| kind.group).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    assert!(groups.len() > 1, "the filter needs more than one category");
+    for group in groups {
+        let row = format!(r#"data-nav-group="{}""#, group);
+        assert_eq!(
+            html.matches(&row).count(),
+            2,
+            "expected the menu row and the nav section for {group}: {html}"
+        );
+    }
+}

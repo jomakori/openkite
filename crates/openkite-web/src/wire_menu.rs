@@ -330,6 +330,44 @@ pub fn menu_script() -> String {
     }
   }
 
+  // ---- category filter ----------------------------------------------------
+
+  var NAV_FILTER_KEY = 'ok-nav-filter';
+  var NAV_ALL = 'All categories';
+
+  function navFilterButton() {
+    return document.querySelector('.nav-filter-btn');
+  }
+
+  // Hide every group but the chosen one; an empty value is "All categories". The label
+  // lives on the trigger so the reader can see the filter without opening the menu, and
+  // the picked row carries `on` so the menu shows it on the next open.
+  function applyNavFilter(value) {
+    var selected = value && value !== NAV_ALL ? value : '';
+    [].slice.call(document.querySelectorAll('.nav-section[data-nav-group]')).forEach(function (section) {
+      section.hidden = !!selected && section.getAttribute('data-nav-group') !== selected;
+    });
+    var button = navFilterButton();
+    if (button) {
+      var label = button.querySelector('span');
+      if (label) label.textContent = selected || NAV_ALL;
+      button.classList.toggle('on', !!selected);
+    }
+    [].slice.call(document.querySelectorAll('.nav-filter-menu [data-nav-group]')).forEach(function (item) {
+      item.classList.toggle('on', item.getAttribute('data-nav-group') === selected);
+    });
+    try {
+      if (selected) sessionStorage.setItem(NAV_FILTER_KEY, selected);
+      else sessionStorage.removeItem(NAV_FILTER_KEY);
+    } catch (err) { /* storage disabled: the filter still applies for this page */ }
+  }
+
+  function restoreNavFilter() {
+    var saved = '';
+    try { saved = sessionStorage.getItem(NAV_FILTER_KEY) || ''; } catch (err) { /* ignore */ }
+    applyNavFilter(saved);
+  }
+
   // ---- wiring (delegated) ------------------------------------------------
 
   function toggle(trigger) {
@@ -349,6 +387,12 @@ pub fn menu_script() -> String {
   }
 
   function onPanelClick(panel, target) {
+    var navItem = target.closest('[data-nav-group]');
+    if (navItem && panel.classList.contains('nav-filter-menu')) {
+      applyNavFilter(navItem.getAttribute('data-nav-group'));
+      closePanel(panel, true);
+      return true;
+    }
     var toggleItem = target.closest('[role="menuitemcheckbox"]');
     if (toggleItem) {
       var id = toggleItem.getAttribute('data-col');
@@ -444,6 +488,9 @@ pub fn menu_script() -> String {
     [].slice.call(document.querySelectorAll('[data-menu-pop]')).forEach(function (panel) {
       if (panel.querySelector('[data-col-list]')) sync(panel);
     });
+    // The live tree replaced the server one, so the saved category has to be re-trimmed
+    // onto the new sections or the first client route would show every group again.
+    restoreNavFilter();
   });
 
   // Seed the column state from the server-rendered table; `sync` repeats this against
@@ -451,6 +498,7 @@ pub fn menu_script() -> String {
   [].slice.call(document.querySelectorAll('[data-menu-pop]')).forEach(function (panel) {
     if (panel.querySelector('[data-col-list]')) sync(panel);
   });
+  restoreNavFilter();
 })();
 </script>"#
         .to_string()
@@ -523,6 +571,31 @@ mod tests {
         assert!(
             !js.contains("panels.forEach"),
             "menu script must not bind listeners per panel node: they die on hydration"
+        );
+    }
+
+    #[test]
+    fn script_covers_the_category_filter_contract() {
+        let js = menu_script();
+        for needle in [
+            "NAV_FILTER_KEY = 'ok-nav-filter'",
+            "applyNavFilter",
+            "restoreNavFilter()",
+            ".nav-section[data-nav-group]",
+            "section.hidden = !!selected",
+            "button.classList.toggle('on', !!selected)",
+            "sessionStorage.setItem(NAV_FILTER_KEY",
+            "sessionStorage.removeItem(NAV_FILTER_KEY)",
+            "panel.classList.contains('nav-filter-menu')",
+        ] {
+            assert!(js.contains(needle), "category filter script lost {needle}");
+        }
+        // The saved category must be re-applied both on first paint and after hydration,
+        // otherwise a client-side route would reveal every group again.
+        assert_eq!(
+            js.matches("restoreNavFilter();").count(),
+            2,
+            "restore needs an initial paint call and a hydration call"
         );
     }
 }
