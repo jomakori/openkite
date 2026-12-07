@@ -280,7 +280,11 @@ fn project(name: &str, repos: Vec<&str>) -> Value {
     json!({
         "apiVersion": "argoproj.io/v1alpha1",
         "kind": "AppProject",
-        "metadata": {"name": format!("demo-{name}"), "namespace": "argocd"},
+        "metadata": {
+            "name": format!("demo-{name}"),
+            "namespace": "argocd",
+            "creationTimestamp": "2026-01-04T09:15:00Z",
+        },
         "spec": {
             "sourceRepos": repos,
             "destinations": [{"server": "https://kubernetes.default.svc", "namespace": NAMESPACE}],
@@ -293,7 +297,11 @@ fn repository(name: &str, url: &str, repo_type: &str) -> Value {
     json!({
         "apiVersion": "argoproj.io/v1alpha1",
         "kind": "Repository",
-        "metadata": {"name": format!("demo-{name}"), "namespace": "argocd"},
+        "metadata": {
+            "name": format!("demo-{name}"),
+            "namespace": "argocd",
+            "creationTimestamp": "2026-01-04T09:16:00Z",
+        },
         "spec": {"type": repo_type, "url": url},
     })
 }
