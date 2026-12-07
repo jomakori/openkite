@@ -6,6 +6,12 @@ sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
 command: openkite-desktop
 
+# flatpak-builder splits debug info with eu-strip, which comes from elfutils and
+# is absent from this SDK: both arches die right after install with
+# "Failed to execute child process eu-strip". Nothing here needs debuginfo.
+build-options:
+  no-debuginfo: true
+
 finish-args:
   # Display and GPU acceleration for the GTK + WebKitGTK shell.
   - --share=ipc
@@ -51,6 +57,11 @@ modules:
       env:
         CARGO_HOME: /run/build/openkite/cargo
         RUSTUP_HOME: /run/build/openkite/rustup
+        # libxdo-sys's build script is one line — `cargo:rustc-link-lib=xdo` —
+        # with no pkg-config and no link search path, so ld looks for libxdo in
+        # the default dirs and never sees /app/lib where the module above
+        # installed it. -lxdo then fails on both arches.
+        RUSTFLAGS: -L/app/lib
     sources:
       # The workflow replaces these two placeholders with the tagged
       # release's source tarball and its measured checksum before building.
@@ -66,16 +77,12 @@ modules:
         --default-toolchain "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
       - $CARGO_HOME/bin/cargo build --release --locked -p openkite-desktop
       - install -Dm0755 target/release/openkite-desktop /app/bin/openkite-desktop
-
-  - name: openkite-metadata
-    buildsystem: simple
-    sources:
-      - type: dir
-        path: .
-    build-commands:
-      - install -Dm0644 io.github.jomakori.OpenKite.desktop
+      # App metadata ships in the source tarball, so it is installed here: the
+      # workflow renders the manifest into $RUNNER_TEMP, where a separate module
+      # with `path: .` would find no files at all.
+      - install -Dm0644 packaging/flatpak/io.github.jomakori.OpenKite.desktop
         /app/share/applications/io.github.jomakori.OpenKite.desktop
-      - install -Dm0644 io.github.jomakori.OpenKite.metainfo.xml
+      - install -Dm0644 packaging/flatpak/io.github.jomakori.OpenKite.metainfo.xml
         /app/share/metainfo/io.github.jomakori.OpenKite.metainfo.xml
-      - install -Dm0644 io.github.jomakori.OpenKite.svg
+      - install -Dm0644 packaging/flatpak/io.github.jomakori.OpenKite.svg
         /app/share/icons/hicolor/scalable/apps/io.github.jomakori.OpenKite.svg
