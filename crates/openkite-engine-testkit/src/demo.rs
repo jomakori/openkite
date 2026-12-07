@@ -17,6 +17,8 @@ struct Kinds {
     events: ResourceDef,
     deployments: ResourceDef,
     applications: ResourceDef,
+    projects: ResourceDef,
+    repositories: ResourceDef,
 }
 
 impl Kinds {
@@ -34,12 +36,23 @@ impl Kinds {
                 "applications",
                 true,
             ),
+            // Namespaced like Application: real AppProjects and repo connections live
+            // in the Argo CD install namespace, same as the fixture's "argocd" namespace.
+            projects: ResourceDef::new("argoproj.io", "v1alpha1", "AppProject", "projects", true),
+            repositories: ResourceDef::new(
+                "argoproj.io",
+                "v1alpha1",
+                "Repository",
+                "repositories",
+                true,
+            ),
         }
     }
 }
 
 /// A small cluster: three namespaces, two nodes, four deployments, six pods across the
-/// phases the console colours differently, two events, one ArgoCD application.
+/// phases the console colours differently, two events, one ArgoCD application, two
+/// AppProjects and two repo connections.
 pub fn scenario() -> Scenario {
     let kinds = Kinds::new();
     let mut scenario = Scenario::new()
@@ -48,7 +61,9 @@ pub fn scenario() -> Scenario {
         .with_resource(kinds.pods.clone())
         .with_resource(kinds.events.clone())
         .with_resource(kinds.deployments.clone())
-        .with_resource(kinds.applications.clone());
+        .with_resource(kinds.applications.clone())
+        .with_resource(kinds.projects.clone())
+        .with_resource(kinds.repositories.clone());
 
     for name in ["demo", "kube-system", "argocd"] {
         scenario = scenario.add(
@@ -219,10 +234,33 @@ pub fn scenario() -> Scenario {
         }),
     );
 
-    scenario.add(
+    scenario = scenario.add(
         &kinds.applications,
         application("checkout", "Synced", "Healthy"),
-    )
+    );
+
+    for (name, repos) in [
+        ("checkout", vec!["https://github.com/jomakori/openkite"]),
+        (
+            "storefront",
+            vec!["https://github.com/jomakori/openkite-storefront"],
+        ),
+    ] {
+        scenario = scenario.add(&kinds.projects, project(name, repos));
+    }
+
+    for (name, url, repo_type) in [
+        ("openkite", "https://github.com/jomakori/openkite", "git"),
+        (
+            "openkite-storefront",
+            "https://github.com/jomakori/openkite-storefront",
+            "git",
+        ),
+    ] {
+        scenario = scenario.add(&kinds.repositories, repository(name, url, repo_type));
+    }
+
+    scenario
 }
 
 /// Deterministic pod uid, so events can point at a pod the fixture also seeds.
@@ -235,6 +273,29 @@ fn pod_uid(index: usize) -> String {
 fn minutes_ago(minutes: u64) -> String {
     let then = Timestamp::now() - std::time::Duration::from_secs(minutes * 60);
     then.to_string()
+}
+
+/// One ArgoCD AppProject: the repo allow-list and destination the Argo panel shows.
+fn project(name: &str, repos: Vec<&str>) -> Value {
+    json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "AppProject",
+        "metadata": {"name": format!("demo-{name}"), "namespace": "argocd"},
+        "spec": {
+            "sourceRepos": repos,
+            "destinations": [{"server": "https://kubernetes.default.svc", "namespace": NAMESPACE}],
+        },
+    })
+}
+
+/// One ArgoCD repository connection.
+fn repository(name: &str, url: &str, repo_type: &str) -> Value {
+    json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Repository",
+        "metadata": {"name": format!("demo-{name}"), "namespace": "argocd"},
+        "spec": {"type": repo_type, "url": url},
+    })
 }
 
 /// One ArgoCD application as the console's Argo panel reads it.
