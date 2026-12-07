@@ -97,6 +97,30 @@ the shipped selector beside it. Re-introducing one is a regression, not a style 
 | .switcher .switcher-row .account-pop | .cluster-menu .user-menu (surface itself still deferred) |
 | .table-header | `thead th` / `.th-sort` |
 
+## Parity gate
+
+Two test files hold this document to its claims; both run in CI.
+
+`crates/openkite-ui/tests/parity.rs` reads the surface table and the retired table above:
+
+- every class on a **shipped** row must be styled in `console.css` — 156 of 156 today;
+- every class the table names must appear in the frozen mockup — 163 of 163 today;
+- the classes the console names somewhere in its crate sources are counted, and the total may
+  only fall below `MARKUP_FLOOR` (117 of 156, 75.0%) if the change that lowers it is rejected —
+  close a gap, raise the floor, never lower it;
+- no retired name may reappear as a selector or a class value.
+
+`crates/openkite-web/tests/parity.rs` serves the app against fixtures and walks the nav the
+*served* catalogue produces, so a link the sidebar renders is a link the router resolves: each
+surface answers 200 with rows or an explicit empty state (31 surfaces cluster-less, 10 with the
+fixture cluster seeded), and a table carries exactly one inspector panel.
+
+The 39 shipped classes still styled but not named in the console are the tracked remainder of the
+parity work — `argo-*`, `stat-*`/`ov-grid`, `nav-*`, `table-scroll`, `event-list`, `log-pane`,
+`topn-*`, `seg-ic*`, `sel-count`, `theme-toggle`, `chip-x`, `inspector-title`/`-actions`,
+`dock-pane`, `page-actions`, `crumb-menu`, `card-swipe-actions`. Pick them up per surface; the
+floor moves with each one closed.
+
 ## Not in this document
 
 Command palette scope chips, drag-and-drop column reordering and the dock tab strip evolve past the
