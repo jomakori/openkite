@@ -417,3 +417,27 @@ fn the_usage_panel_has_its_own_expand_control_with_tools_at_the_trailing_edge() 
         "only the panel owns an expand control now, not each gauge: {html}"
     );
 }
+
+#[test]
+fn the_usage_panel_plots_both_windows_under_its_gauges() {
+    let mut d = data();
+    d.metrics.source = openkite_ui::metrics::MetricSource::MetricsServer;
+    d.metrics.cpu = openkite_ui::metrics::Series::with_samples([12u8, 30, 48]);
+    d.metrics.mem = openkite_ui::metrics::Series::with_samples([40u8, 55, 70]);
+    let html = render(layout(), d);
+    let band = html
+        .split("data-od-id=\"usage-trends\"")
+        .nth(1)
+        .expect("usage chart grid missing");
+    assert_eq!(band.matches("chart-card").count(), 2, "{html}");
+    assert_eq!(
+        band.matches("class=\"line\"").count(),
+        2,
+        "one plotted line per card: {html}"
+    );
+    assert!(
+        html.find("data-sum=\"usage\"").expect("usage panel")
+            < html.find("usage-trends").expect("usage grid"),
+        "the grid sits inside the usage panel, under its gauges: {html}"
+    );
+}

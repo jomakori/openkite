@@ -42,8 +42,15 @@ async fn overview_counts_the_seeded_cluster() {
     let (status, body) = fetch(live, "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains(fixtures::CONTEXT), "cluster label missing");
+    // The fixture apiserver answers no metrics.k8s.io, so every trend card is expected to
+    // sit in its own empty state; the cluster itself must still read as populated.
+    assert_eq!(
+        body.matches("data-state=\"unavailable\"").count(),
+        2,
+        "only the trend cards may be empty: {body}"
+    );
     assert!(
-        !body.contains("unavailable"),
+        body.contains("data-od-id=\"overview-attention\""),
         "fixtures must not read as an empty console"
     );
 }

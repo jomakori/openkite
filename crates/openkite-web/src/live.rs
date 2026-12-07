@@ -1658,8 +1658,14 @@ fn metrics_view(
     };
     let cpu = aggregate_pct(nodes, node_usage, "cpu").unwrap_or_else(|| pressure.cpu_pct());
     let mem = aggregate_pct(nodes, node_usage, "memory").unwrap_or_else(|| pressure.mem_pct());
-    view.offer("cpu", cpu);
-    view.offer("mem", mem);
+    // The cluster already keeps one feed per trend column; reusing it means the band grows
+    // a sample per page load instead of resetting to a single point on every request.
+    if let Some(window) = feed_trend("cluster/cpu", cpu, true) {
+        view.cpu = window;
+    }
+    if let Some(window) = feed_trend("cluster/mem", mem, true) {
+        view.mem = window;
+    }
     view
 }
 

@@ -222,6 +222,29 @@ fn card(
     }
 }
 
+/// The mockup draws the usage panel as gauges over a chart grid; the same two windows the
+/// gauges drill into are plotted here, so a spike is visible before clicking through.
+fn usage_charts(metrics: &MetricsView) -> Element {
+    let cards = [
+        ("CPU", "var(--accent)", metrics.cpu.clone()),
+        ("Memory", "var(--violet)", metrics.mem.clone()),
+    ];
+    rsx! {
+        div { class: "chart-grid", "data-od-id": "usage-trends",
+            for (label, colour, window) in cards {
+                WorkloadChart {
+                    title: "{label}",
+                    sub: String::new(),
+                    series: vec![WorkloadSeries::new(label, colour, window)],
+                    source: metrics.source,
+                    threshold: metrics.threshold,
+                    visible: true,
+                }
+            }
+        }
+    }
+}
+
 fn body(
     id: WidgetId,
     data: &OverviewData,
@@ -510,6 +533,7 @@ fn UsageCard(props: UsageCardProps) -> Element {
                 gauges: vec![("CPU", cpu, "cpu"), ("Memory", mem, "mem")],
                 on_open: move |series| panel_state.write().open_metric(series),
             }
+            {usage_charts(&data.metrics)}
         },
     };
     rsx! {

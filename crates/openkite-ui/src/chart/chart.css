@@ -25,8 +25,10 @@
 
 .chart-card .cs {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  row-gap: 2px;
 }
 
 .chart-src {
@@ -80,4 +82,13 @@
   border: 1px dashed var(--border);
   border-radius: var(--r-sm);
   font-style: italic;
+}
+
+/* The overview usage band holds one card per window. The reference sheet's phone rule
+   keeps two columns, which leaves a ~134 px card and wraps the source chip mid-word, so
+   the band stacks instead. */
+@media (max-width: 767px) {
+  .chart-grid[data-od-id="usage-trends"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
