@@ -6,6 +6,12 @@ sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
 command: openkite-desktop
 
+# flatpak-builder splits debug info with eu-strip, which comes from elfutils and
+# is absent from this SDK: both arches die right after install with
+# "Failed to execute child process eu-strip". Nothing here needs debuginfo.
+build-options:
+  no-debuginfo: true
+
 finish-args:
   # Display and GPU acceleration for the GTK + WebKitGTK shell.
   - --share=ipc
