@@ -310,6 +310,7 @@ mod tests {
             &openkite_ui::Sort::default(),
             &openkite_ui::Permissions::allow_all(),
             None,
+            Vec::new(),
         );
         serde_json::to_string(&wire).expect("table payload serializes")
     }

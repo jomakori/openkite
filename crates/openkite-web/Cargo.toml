@@ -85,5 +85,6 @@ web-sys = { version = "=0.3.107", features = ["Document", "Node", "EventTarget",
 # target, but both pull tokio transitively (http-body-util/tower runtime glue), so they
 # stay out of the wasm32 dependency graph the same way the server deps above do.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+http.workspace = true
 http-body-util.workspace = true
 tower.workspace = true

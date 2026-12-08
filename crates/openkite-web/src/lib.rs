@@ -483,10 +483,15 @@ mod server {
     ) -> Response {
         let found = state.live.rows_for(&key, None, trends).await;
         let rows = found.rows;
+        let columns = found.columns;
         let counts = counts.with(&key, rows.len());
         let connection = state.live.connection();
         let cluster = state.live.cluster();
         let permissions = state.live.permissions_for_kind(&key).await;
+        let table_state = TableState {
+            columns,
+            ..TableState::default()
+        };
         Html(render_table_page(TablePageProps {
             kind: key,
             label,
@@ -499,7 +504,7 @@ mod server {
             permissions,
             active_path: path,
             group: None,
-            state: TableState::default(),
+            state: table_state,
             targets: Vec::new(),
             subtitle: None,
         }))
@@ -515,6 +520,7 @@ mod server {
             &props.state.sort,
             &props.permissions,
             props.degraded.clone(),
+            props.state.columns.clone(),
         );
         let title = format!("openkite · {}", props.label);
         render_table_document(props, payload, &title)

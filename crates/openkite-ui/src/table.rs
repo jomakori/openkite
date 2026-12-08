@@ -14,6 +14,28 @@ pub struct Column {
     pub label: &'static str,
 }
 
+/// A column resolved for one page. Kinds the app has no hand-written table for take their
+/// columns from the API server's own printer columns, so both halves are owned here.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ColumnView {
+    pub id: String,
+    pub label: String,
+}
+
+impl ColumnView {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        ColumnView {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+
+    /// Widen one hand-written column.
+    pub fn of(column: &Column) -> Self {
+        ColumnView::new(column.id, column.label)
+    }
+}
+
 /// A table row: identity plus the cell values keyed by column id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -250,6 +272,10 @@ pub struct TableState {
     /// View-local column order set from the column menu; empty means catalogue order.
     /// Only the pinned identity column and the columns this kind actually has are honoured.
     pub order: Vec<String>,
+    /// Columns this kind is served with. Empty for a kind with a hand-written table; a
+    /// discovered kind fills it from the printer columns its API server advertises, which
+    /// is why no kind needs its own entry in the static tables to render.
+    pub columns: Vec<ColumnView>,
     pub expanded: BTreeSet<String>,
 }
 
@@ -266,6 +292,7 @@ impl Default for TableState {
             hidden: BTreeSet::new(),
             filters: BTreeMap::new(),
             order: Vec::new(),
+            columns: Vec::new(),
             expanded: BTreeSet::new(),
         }
     }
@@ -277,21 +304,39 @@ impl TableState {
         columns(kind).first().map(|col| col.id).unwrap_or("name")
     }
 
+    /// Every column this page serves: the discovered set when the kind was resolved from
+    /// discovery, the hand-written table otherwise. This is the one place a kind's columns
+    /// are chosen, so adding a kind never adds a branch anywhere else.
+    pub fn base_columns(&self, kind: &str) -> Vec<ColumnView> {
+        if !self.columns.is_empty() {
+            return self.columns.clone();
+        }
+        columns(kind).iter().map(ColumnView::of).collect()
+    }
+
+    /// The identity column for this page.
+    pub fn pinned(&self, kind: &str) -> String {
+        self.base_columns(kind)
+            .first()
+            .map(|col| col.id.clone())
+            .unwrap_or_else(|| "name".to_string())
+    }
+
     /// Every column for `kind`, in the order this view has arranged them. Ids the
     /// view does not know are ignored; columns it has never seen keep catalogue order.
-    pub fn ordered_columns(&self, kind: &str) -> Vec<Column> {
-        let all = columns(kind);
-        let mut out: Vec<Column> = Vec::with_capacity(all.len());
+    pub fn ordered_columns(&self, kind: &str) -> Vec<ColumnView> {
+        let all = self.base_columns(kind);
+        let mut out: Vec<ColumnView> = Vec::with_capacity(all.len());
         for id in &self.order {
-            if let Some(col) = all.iter().find(|col| col.id == id.as_str()) {
+            if let Some(col) = all.iter().find(|col| col.id == *id) {
                 if !out.iter().any(|seen| seen.id == col.id) {
-                    out.push(*col);
+                    out.push(col.clone());
                 }
             }
         }
         for col in all {
             if !out.iter().any(|seen| seen.id == col.id) {
-                out.push(*col);
+                out.push(col);
             }
         }
         out
@@ -299,18 +344,18 @@ impl TableState {
 
     /// Columns actually rendered: the pinned identity column always leads and is
     /// always visible, as in the prototype.
-    pub fn visible_columns(&self, kind: &str) -> Vec<Column> {
-        let pinned = Self::pinned_column(kind);
+    pub fn visible_columns(&self, kind: &str) -> Vec<ColumnView> {
+        let pinned = self.pinned(kind);
         self.ordered_columns(kind)
             .into_iter()
-            .filter(|col| col.id == pinned || !self.hidden.contains(col.id))
+            .filter(|col| col.id == pinned || !self.hidden.contains(&col.id))
             .collect()
     }
 
     /// Whether the column menu may disable `column`: never the pinned column, and
     /// never the last one still visible.
     pub fn can_hide(&self, kind: &str, column: &str) -> bool {
-        if column == Self::pinned_column(kind) {
+        if column == self.pinned(kind) {
             return false;
         }
         // The trend column is an extra beside the pinned identity column, so hiding it
@@ -364,11 +409,15 @@ impl TableState {
         if !self.hidden.is_empty() {
             return true;
         }
-        let catalogue: Vec<&str> = columns(kind).iter().map(|col| col.id).collect();
-        let current: Vec<&str> = self
+        let catalogue: Vec<String> = self
+            .base_columns(kind)
+            .iter()
+            .map(|col| col.id.clone())
+            .collect();
+        let current: Vec<String> = self
             .ordered_columns(kind)
             .iter()
-            .map(|col| col.id)
+            .map(|col| col.id.clone())
             .collect();
         current != catalogue
     }
@@ -382,7 +431,7 @@ impl TableState {
     /// Columns for a measured list: the kind's own set with the trend column after
     /// `age`, unless it is hidden. Hiding it is how a list stops asking for readings,
     /// so the column picker doubles as the pause control.
-    pub fn columns_with_trend(&self, kind: &str) -> Vec<Column> {
+    pub fn columns_with_trend(&self, kind: &str) -> Vec<ColumnView> {
         let mut cols = self.visible_columns(kind);
         if !trend_kinds(kind)
             || self.hidden.contains(TREND_COLUMN.id)
@@ -395,13 +444,13 @@ impl TableState {
             .position(|col| col.id == "age")
             .map(|index| index + 1)
             .unwrap_or(cols.len());
-        cols.insert(at, TREND_COLUMN);
+        cols.insert(at, ColumnView::of(&TREND_COLUMN));
         cols
     }
 
     /// Every column the menu must offer: the view's order plus the measured trend column
     /// when this list renders one, hidden columns included so they can be switched back.
-    pub fn menu_columns(&self, kind: &str, measured: bool) -> Vec<Column> {
+    pub fn menu_columns(&self, kind: &str, measured: bool) -> Vec<ColumnView> {
         let mut cols = self.ordered_columns(kind);
         if !measured || !trend_kinds(kind) || cols.iter().any(|col| col.id == TREND_COLUMN.id) {
             return cols;
@@ -411,7 +460,7 @@ impl TableState {
             .position(|col| col.id == "age")
             .map(|index| index + 1)
             .unwrap_or(cols.len());
-        cols.insert(at, TREND_COLUMN);
+        cols.insert(at, ColumnView::of(&TREND_COLUMN));
         cols
     }
 

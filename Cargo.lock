@@ -4011,6 +4011,7 @@ name = "openkite-engine"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "http",
  "k8s-openapi",
  "kube",
  "openkite-api",
@@ -4057,6 +4058,7 @@ dependencies = [
  "dioxus",
  "dioxus-ssr",
  "dioxus-web",
+ "http",
  "http-body-util",
  "k8s-openapi",
  "kube",

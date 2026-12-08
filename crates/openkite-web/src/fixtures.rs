@@ -82,6 +82,7 @@ async fn apiserver() -> &'static FakeApiserver {
                         ("argoproj.io", "applications"),
                         ("argoproj.io", "projects"),
                         ("argoproj.io", "repositories"),
+                        (demo::GADGET_GROUP, demo::GADGET_PLURAL),
                     ] {
                         for verb in ["list", "get", "watch"] {
                             server.allow_access(verb, group, resource, None);
