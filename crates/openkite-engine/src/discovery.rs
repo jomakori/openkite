@@ -5,13 +5,14 @@ use kube::core::discovery::v2::{
 };
 use kube::Client;
 
-use crate::catalogue::{Catalogue, CatalogueEntry};
+use crate::catalogue::{Catalogue, CatalogueEntry, PrinterColumn};
 use crate::error::EngineError;
 
 /// Fetch every served GVK from the core group and every other API group.
 pub async fn fetch(client: &Client) -> Result<Catalogue, EngineError> {
     let mut entries = core_entries(client).await?;
     entries.extend(group_entries(client).await?);
+    attach_printer_columns(client, &mut entries).await;
     Ok(Catalogue { entries })
 }
 
@@ -135,6 +136,63 @@ fn entry_from_v2(
         short_names: resource.short_names,
         categories: resource.categories,
         additional_printer_columns: Vec::new(),
+    }
+}
+
+/// One resource in a legacy `APIResourceList`, keeping the printer columns the typed
+/// `k8s_openapi` resource type drops.
+#[derive(serde::Deserialize)]
+struct ResourceDoc {
+    name: String,
+    #[serde(default, rename = "additionalPrinterColumns")]
+    additional_printer_columns: Vec<PrinterColumn>,
+}
+
+#[derive(serde::Deserialize)]
+struct ResourceListDoc {
+    #[serde(default)]
+    resources: Vec<ResourceDoc>,
+}
+
+/// Fill in `additionalPrinterColumns` from the legacy per-group-version resource lists.
+///
+/// Aggregated discovery (`apidiscovery.k8s.io/v2`) does not model printer columns, so a
+/// catalogue built from it alone loses the server's own table columns. Every API server
+/// still serves the legacy list at `/api/<version>` and `/apis/<group>/<version>`; read it
+/// and merge the columns onto the matching entries. Failures are cosmetic-only and ignored:
+/// an entry without columns falls back to name/namespace/age.
+async fn attach_printer_columns(client: &Client, entries: &mut [CatalogueEntry]) {
+    let mut group_versions: Vec<(String, String)> = Vec::new();
+    for entry in entries.iter() {
+        let pair = (entry.group.clone(), entry.version.clone());
+        if !group_versions.contains(&pair) {
+            group_versions.push(pair);
+        }
+    }
+
+    for (group, version) in group_versions {
+        let path = if group.is_empty() {
+            format!("/api/{version}")
+        } else {
+            format!("/apis/{group}/{version}")
+        };
+        let Ok(request) = http::Request::get(&path).body(Vec::new()) else {
+            continue;
+        };
+        let Ok(text) = client.request_text(request).await else {
+            continue;
+        };
+        let Ok(list) = serde_json::from_str::<ResourceListDoc>(&text) else {
+            continue;
+        };
+
+        for resource in list.resources {
+            for entry in entries.iter_mut().filter(|entry| {
+                entry.group == group && entry.version == version && entry.plural == resource.name
+            }) {
+                entry.additional_printer_columns = resource.additional_printer_columns.clone();
+            }
+        }
     }
 }
 

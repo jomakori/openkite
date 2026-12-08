@@ -26,7 +26,7 @@ use openkite_ui::overview::{
     ArgoRow, CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout,
 };
 use openkite_ui::shell::{Connection, Counts};
-use openkite_ui::table::Row;
+use openkite_ui::table::{ColumnView, Row};
 use openkite_ui::{CatalogueKind, CATALOGUE};
 
 use crate::actions_api::{ActionFailure, ActionRequest};
@@ -44,6 +44,9 @@ pub enum Live {
 /// Rows for one kind's table, or an empty set with the reason the caller can show instead.
 pub struct KindRows {
     pub rows: Vec<Row>,
+    /// Columns the API server advertises for the kind. Empty means the kind has a
+    /// hand-written table, so the UI falls back to it.
+    pub columns: Vec<ColumnView>,
     pub degraded: Option<String>,
 }
 
@@ -668,6 +671,7 @@ impl Live {
         let Live::Connected(engine) = self else {
             return KindRows {
                 rows: Vec::new(),
+                columns: Vec::new(),
                 degraded: Some("engine unavailable".to_owned()),
             };
         };
@@ -679,6 +683,8 @@ impl Live {
         if kind_key == "pods" && namespace.is_none() {
             return KindRows {
                 rows: self.table(trends).await,
+                // The typed pod projection has hand-written columns.
+                columns: Vec::new(),
                 degraded: None,
             };
         }
@@ -688,6 +694,7 @@ impl Live {
             Err(error) => {
                 return KindRows {
                     rows: Vec::new(),
+                    columns: Vec::new(),
                     degraded: Some(format!("catalogue discovery failed: {error}")),
                 };
             }
@@ -701,6 +708,7 @@ impl Live {
         else {
             return KindRows {
                 rows: Vec::new(),
+                columns: Vec::new(),
                 degraded: Some(format!("unknown kind: {kind_key}")),
             };
         };
@@ -737,11 +745,13 @@ impl Live {
                     .collect();
                 KindRows {
                     rows: crate::kinds::rows_from_objects(&objects, &columns, now_secs()),
+                    columns: crate::kinds::columns_from_printer_columns(&columns),
                     degraded: None,
                 }
             }
             None => KindRows {
                 rows: Vec::new(),
+                columns: Vec::new(),
                 degraded: Some(format!("{kind_key} query failed or timed out")),
             },
         }

@@ -4,10 +4,17 @@
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{json, Value};
 
-use crate::{ResourceDef, Scenario};
+use crate::{PrinterColumn, ResourceDef, Scenario};
 
 /// Namespace every seeded workload lives in.
 pub const NAMESPACE: &str = "demo";
+
+/// A custom resource the console has no hand-written table for: discovery is the only
+/// place its columns come from.
+pub const GADGET_GROUP: &str = "example.com";
+pub const GADGET_VERSION: &str = "v1";
+pub const GADGET_KIND: &str = "Gadget";
+pub const GADGET_PLURAL: &str = "gadgets";
 
 /// The kinds the console reads, one definition each.
 struct Kinds {
@@ -19,6 +26,7 @@ struct Kinds {
     applications: ResourceDef,
     projects: ResourceDef,
     repositories: ResourceDef,
+    gadgets: ResourceDef,
 }
 
 impl Kinds {
@@ -46,6 +54,20 @@ impl Kinds {
                 "repositories",
                 true,
             ),
+            gadgets: {
+                let mut def = ResourceDef::new(
+                    GADGET_GROUP,
+                    GADGET_VERSION,
+                    GADGET_KIND,
+                    GADGET_PLURAL,
+                    true,
+                );
+                def.printer_columns = vec![
+                    PrinterColumn::new("Status", "string", ".status.phase", 0),
+                    PrinterColumn::new("Capacity", "string", ".spec.capacity", 0),
+                ];
+                def
+            },
         }
     }
 }
@@ -63,7 +85,8 @@ pub fn scenario() -> Scenario {
         .with_resource(kinds.deployments.clone())
         .with_resource(kinds.applications.clone())
         .with_resource(kinds.projects.clone())
-        .with_resource(kinds.repositories.clone());
+        .with_resource(kinds.repositories.clone())
+        .with_resource(kinds.gadgets.clone());
 
     for name in ["demo", "kube-system", "argocd"] {
         scenario = scenario.add(
@@ -258,6 +281,23 @@ pub fn scenario() -> Scenario {
         ),
     ] {
         scenario = scenario.add(&kinds.repositories, repository(name, url, repo_type));
+    }
+
+    for (name, phase, capacity) in [("rack-a", "Ready", "3"), ("rack-b", "Draining", "8")] {
+        scenario = scenario.add(
+            &kinds.gadgets,
+            json!({
+                "apiVersion": format!("{GADGET_GROUP}/{GADGET_VERSION}"),
+                "kind": GADGET_KIND,
+                "metadata": {
+                    "name": name,
+                    "namespace": NAMESPACE,
+                    "creationTimestamp": "2026-01-05T10:00:00Z",
+                },
+                "spec": {"capacity": capacity},
+                "status": {"phase": phase},
+            }),
+        );
     }
 
     scenario

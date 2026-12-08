@@ -3,7 +3,7 @@
 //! wiring lands in a later slice.
 
 use openkite_engine::catalogue::PrinterColumn;
-use openkite_ui::table::Row;
+use openkite_ui::table::{ColumnView, Row};
 use serde_json::Value;
 
 /// Resolve a dotted path (e.g. `metadata.name`, `spec.replicas`) against a JSON
@@ -91,6 +91,21 @@ pub fn age_from_timestamp(timestamp: &str, now_secs: i64) -> String {
         Ok(when) => format_age_secs(Some(now_secs - when.unix_timestamp())),
         Err(_) => timestamp.to_string(),
     }
+}
+
+/// The table header for a discovered kind: the identity column first, then one column
+/// per `additionalPrinterColumns` entry. Column ids come from the same `column_id` the
+/// row cells are keyed with, so header and cells cannot drift.
+pub fn columns_from_printer_columns(columns: &[PrinterColumn]) -> Vec<ColumnView> {
+    let mut out = vec![ColumnView::new("name", "Name")];
+    for column in columns {
+        let id = column_id(&column.name);
+        if out.iter().any(|col| col.id == id) {
+            continue;
+        }
+        out.push(ColumnView::new(id, column.name.as_str()));
+    }
+    out
 }
 
 /// Build one `Row` per object: `id` is `metadata.uid` (falling back to

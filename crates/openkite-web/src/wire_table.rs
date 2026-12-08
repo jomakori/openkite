@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use openkite_ui::access::{Permissions, Verb};
 use openkite_ui::metrics::Series;
+use openkite_ui::table::ColumnView;
 use openkite_ui::{Row, Sort, SortDir, TableState};
 
 /// Id of the script tag [`table_script`] emits.
@@ -38,6 +39,10 @@ pub struct TablePageWire {
     /// Row id -> the object that row stands for. Empty for ordinary tables.
     #[serde(default)]
     pub targets: Vec<crate::wire_events::DetailTarget>,
+    /// Columns the kind is served with, when discovery supplied them. Empty means the
+    /// kind has a hand-written table and the client resolves it from `kind` alone.
+    #[serde(default)]
+    pub columns: Vec<ColumnView>,
 }
 
 impl TablePageWire {
@@ -45,6 +50,7 @@ impl TablePageWire {
     pub fn state(&self) -> TableState {
         TableState {
             sort: self.sort.to_sort(),
+            columns: self.columns.clone(),
             ..TableState::default()
         }
     }
@@ -183,6 +189,7 @@ pub fn table_page(
     sort: &Sort,
     permissions: &Permissions,
     degraded: Option<String>,
+    columns: Vec<ColumnView>,
 ) -> TablePageWire {
     TablePageWire {
         kind: kind.into(),
@@ -194,6 +201,7 @@ pub fn table_page(
         degraded,
         group: None,
         targets: Vec::new(),
+        columns,
     }
 }
 
@@ -237,6 +245,7 @@ mod tests {
             &sort,
             &permissions,
             None,
+            Vec::new(),
         );
         let json = serde_json::to_string(&wire).expect("payload serializes");
         let back: TablePageWire = serde_json::from_str(&json).expect("payload parses");

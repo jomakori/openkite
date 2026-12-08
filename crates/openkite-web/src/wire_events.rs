@@ -114,6 +114,7 @@ pub fn events_page(
         degraded,
         group: Some("Cluster".to_owned()),
         targets,
+        columns: Vec::new(),
     }
 }
 

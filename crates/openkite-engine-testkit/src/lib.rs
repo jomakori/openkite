@@ -38,6 +38,28 @@ pub struct ResourceDef {
     pub verbs: Vec<String>,
     pub short_names: Vec<String>,
     pub categories: Vec<String>,
+    pub printer_columns: Vec<PrinterColumn>,
+}
+
+/// One `additionalPrinterColumns` entry advertised for a kind.
+#[derive(Clone, Debug)]
+pub struct PrinterColumn {
+    pub name: String,
+    pub column_type: String,
+    pub json_path: String,
+    pub priority: i32,
+}
+
+impl PrinterColumn {
+    /// Builds one printer column from its display name, OpenAPI type and JSONPath.
+    pub fn new(name: &str, column_type: &str, json_path: &str, priority: i32) -> Self {
+        Self {
+            name: name.to_string(),
+            column_type: column_type.to_string(),
+            json_path: json_path.to_string(),
+            priority,
+        }
+    }
 }
 
 impl ResourceDef {
@@ -64,6 +86,7 @@ impl ResourceDef {
             .collect(),
             short_names: Vec::new(),
             categories: Vec::new(),
+            printer_columns: Vec::new(),
         }
     }
 

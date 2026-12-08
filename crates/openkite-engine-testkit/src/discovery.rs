@@ -35,6 +35,21 @@ fn legacy_resource(def: &ResourceDef) -> Value {
     if !def.categories.is_empty() {
         entry.insert("categories".to_owned(), json!(def.categories));
     }
+    if !def.printer_columns.is_empty() {
+        let columns: Vec<Value> = def
+            .printer_columns
+            .iter()
+            .map(|column| {
+                json!({
+                    "name": column.name,
+                    "type": column.column_type,
+                    "jsonPath": column.json_path,
+                    "priority": column.priority,
+                })
+            })
+            .collect();
+        entry.insert("additionalPrinterColumns".to_owned(), json!(columns));
+    }
     Value::Object(entry)
 }
 

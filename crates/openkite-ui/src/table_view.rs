@@ -169,7 +169,7 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
     // server dropped could never come back without a round trip.
     let measured = props.rows.iter().any(|row| row.trend.is_some());
     let cols = state.menu_columns(&props.kind, measured);
-    let pinned = TableState::pinned_column(&props.kind);
+    let pinned = state.pinned(&props.kind);
     let height = state.density.row_height();
     let icon = icon_for(&props.kind);
     let on_scroll = props.on_scroll;
@@ -413,9 +413,9 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                                     r#type: "button",
                                     class: "rm-item nf-item",
                                     role: "menuitemcheckbox",
-                                    "aria-checked": if state.hidden.contains(col.id) { "false" } else { "true" },
+                                    "aria-checked": if state.hidden.contains(&col.id) { "false" } else { "true" },
                                     "data-col": "{col.id}",
-                                    disabled: !state.can_hide(&menu_kind, col.id),
+                                    disabled: !state.can_hide(&menu_kind, &col.id),
                                     span { class: "nf-box", "aria-hidden": "true" }
                                     span { class: "rm-text", "{col.label}" }
                                 }
@@ -476,22 +476,22 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                                 th { "aria-sort": if state.sort.column == col.id { state.sort.dir.aria() } else { "none" },
                                     "data-col": "{col.id}",
                                     "data-col-label": "{col.label}",
-                                    hidden: col.id != pinned && state.hidden.contains(col.id),
+                                    hidden: col.id != pinned && state.hidden.contains(&col.id),
                                     button {
                                         class: "th-sort",
                                         r#type: "button",
                                         "data-sort": "{col.id}",
                                         onclick: {
-                                            let id = col.id;
+                                            let id = col.id.clone();
                                             let st = state.clone();
                                             move |_| {
                                                 let mut next = st.clone();
-                                                next.sort = st.sort.clicked(id);
+                                                next.sort = st.sort.clicked(&id);
                                                 emit.call(next);
                                             }
                                         },
                                         "{col.label}"
-                                        span { class: "sort-mark", "{sort_mark(&state.sort, col.id)}" }
+                                        span { class: "sort-mark", "{sort_mark(&state.sort, &col.id)}" }
                                     }
                                 }
                             }
@@ -505,9 +505,9 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                         },
                         for row in rendered.iter().cloned() {
                             RowView {
-                                cols: cols.iter().skip(1).map(|col| (col.id, col.label)).collect::<Vec<_>>(),
-                                first_label: cols.first().map(|col| col.label).unwrap_or("Name"),
-                                first_id: cols.first().map(|col| col.id).unwrap_or("name"),
+                                cols: cols.iter().skip(1).map(|col| (col.id.clone(), col.label.clone())).collect::<Vec<_>>(),
+                                first_label: cols.first().map(|col| col.label.clone()).unwrap_or_else(|| "Name".to_string()),
+                                first_id: cols.first().map(|col| col.id.clone()).unwrap_or_else(|| "name".to_string()),
                                 icon: icon.to_string(),
                                 row: row.clone(),
                                 state: state.clone(),
@@ -554,9 +554,9 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
 #[derive(Props, Clone, PartialEq, Debug)]
 pub struct RowViewProps {
     pub row: Row,
-    pub first_label: &'static str,
-    pub first_id: &'static str,
-    pub cols: Vec<(&'static str, &'static str)>,
+    pub first_label: String,
+    pub first_id: String,
+    pub cols: Vec<(String, String)>,
     pub icon: String,
     pub state: TableState,
     pub on_open: EventHandler<String>,
@@ -713,8 +713,8 @@ fn RowView(props: RowViewProps) -> Element {
                 td {
                     "data-label": "{col.1}",
                     "data-col": "{col.0}",
-                    hidden: props.state.hidden.contains(col.0),
-                    {cell_body(&row, col.0, threshold)}
+                    hidden: props.state.hidden.contains(&col.0),
+                    {cell_body(&row, &col.0, threshold)}
                 }
             }
             td { class: "col-act", "data-label": "Actions",
@@ -763,7 +763,7 @@ fn RowView(props: RowViewProps) -> Element {
                         }
                     }
                     for col in props.cols.iter() {
-                        td { "data-label": "{col.1}", {cell_body(&kid, col.0, threshold)} }
+                        td { "data-label": "{col.1}", {cell_body(&kid, &col.0, threshold)} }
                     }
                     td { class: "col-act" }
                 }
