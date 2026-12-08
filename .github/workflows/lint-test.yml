@@ -318,6 +318,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -333,6 +334,30 @@ jobs:
       - name: Read the version this binary will ship as
         id: version
         run: echo "version=$(svu next | sed 's/^v//')" >> "$GITHUB_OUTPUT"
+      - name: Compute the binary build matrix
+        id: matrix
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |-
+          set -euo pipefail
+          full='[
+            {"os":"ubuntu-24.04","target":"linux-amd64"},
+            {"os":"ubuntu-24.04-arm","target":"linux-arm64"},
+            {"os":"macos-26-intel","target":"darwin-amd64"},
+            {"os":"macos-26","target":"darwin-arm64"},
+            {"os":"windows-latest","target":"windows-amd64"},
+            {"os":"windows-11-arm","target":"windows-arm64"}
+          ]'
+          if [ "$EVENT" = 'pull_request' ]; then
+            # allow: the hosted macos-26 arm64 runner pool has repeatedly
+            # failed to acquire a runner for PR capacity, so PR checks no
+            # longer gate on darwin-arm64; push/merge_group and the release
+            # path (build-artifacts.yml) still build and ship that binary.
+            include="$(printf '%s' "$full" | jq -c '[.[] | select(.target != "darwin-arm64")]')"
+          else
+            include="$(printf '%s' "$full" | jq -c '.')"
+          fi
+          echo "matrix=$(jq -nc --argjson include "$include" '{include: $include}')" >> "$GITHUB_OUTPUT"
 
   build-binaries:
     name: Build Binaries
@@ -340,20 +365,7 @@ jobs:
     if: needs.require-label.outputs.run == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: linux-amd64
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-          - os: macos-26-intel
-            target: darwin-amd64
-          - os: macos-26
-            target: darwin-arm64
-          - os: windows-latest
-            target: windows-amd64
-          - os: windows-11-arm
-            target: windows-arm64
+      matrix: ${{ fromJson(needs.resolve-version.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
