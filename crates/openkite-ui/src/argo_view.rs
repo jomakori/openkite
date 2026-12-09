@@ -121,6 +121,7 @@ pub fn ArgoDrilldown(props: ArgoDrilldownProps) -> Element {
                 div { class: "kv-row", dt { "Sync" } dd { StatusPill { value: app.sync.clone() } } }
                 div { class: "kv-row", dt { "Health" } dd { StatusPill { value: app.health.clone() } } }
                 div { class: "kv-row", dt { "Revision" } dd { "{app.revision}" } }
+                div { class: "kv-row", dt { "Repository" } dd { span { class: "mono", "{app.repository}" } } }
                 div { class: "kv-row", dt { "Destination" } dd { "{app.destination}" } }
             }
             if app.resources.is_empty() {

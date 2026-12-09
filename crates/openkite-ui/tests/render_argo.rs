@@ -2,9 +2,11 @@
 //! drilldown are asserted on real markup, not just on the model.
 
 use dioxus::prelude::*;
-use openkite_ui::argo::{applications, group_by_project, ArgoApplication};
+use openkite_ui::argo::{application_at, applications, group_by_project, ArgoApplication};
 use openkite_ui::argo_view::{ArgoApplications, ArgoDrilldown};
 use serde_json::json;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 fn object(
     name: &str,
@@ -95,21 +97,30 @@ fn grid_renders_the_repository_and_age_columns() {
         html.contains("class=\"mono\">https://github.com/jomakori/openkite<"),
         "grid did not render the repository URL in a mono cell\n{html}"
     );
+}
 
-    // The age cell carries a kubectl-style duration in the mockup's mono, muted cell.
+#[test]
+fn grid_renders_the_exact_age_for_a_fixed_clock() {
+    // Clock and creation timestamp are both fixed, so the age cell's value is asserted
+    // exactly instead of only checking its shape — "0s" and "1y" would both have passed
+    // the old shape-only check. `object()` hardcodes the creation timestamp to
+    // 2024-06-01T00:00:00Z, so the fixed clock has to start from that same instant.
+    let created = OffsetDateTime::parse("2024-06-01T00:00:00Z", &Rfc3339)
+        .unwrap()
+        .unix_timestamp();
+    let object = object("demo-checkout", "checkout", "Synced", "Healthy", json!([]));
+    let app = application_at(&object, created + 3 * 86_400 + 47);
+    let html = render_grid(vec![app]);
+
     let age = &html[at(&html, "data-col=\"age\"")..];
     let value_at = at(age, "class=\"muted mono\">") + "class=\"muted mono\">".len();
     let age_value: String = age[value_at..]
         .chars()
         .take_while(|ch| *ch != '<')
         .collect();
-    assert!(
-        age_value
-            .trim_end_matches(['s', 'm', 'h', 'd', 'y'])
-            .chars()
-            .all(|ch| ch.is_ascii_digit())
-            && age_value.ends_with(['s', 'm', 'h', 'd', 'y']),
-        "age cell is not a kubectl-style duration: {age_value:?}\n{html}"
+    assert_eq!(
+        age_value, "3d",
+        "age cell did not render the exact value\n{html}"
     );
 }
 
@@ -117,7 +128,7 @@ fn grid_renders_the_repository_and_age_columns() {
 fn grid_renders_name_namespace_project_sync_and_health() {
     let html = render_grid(scenario());
 
-    // Header row carries the five columns the ticket names.
+    // Header row carries the seven columns the ticket names.
     for column in ["Name", "Namespace", "Project", "Sync", "Health"] {
         assert!(
             html.contains(&format!("data-col-label=\"{column}\"")),
@@ -213,6 +224,12 @@ fn drilldown_lists_every_managed_resource_with_its_sync_state() {
     assert!(
         html.contains(">demo<"),
         "drilldown lost the destination\n{html}"
+    );
+    // The frozen design's application inspector also shows Repository (openkite-console.js
+    // kv('Repository', mono)), so the drilldown must answer the question the grid does.
+    assert!(
+        html.contains("<dt>Repository</dt><dd><span class=\"mono\">https://github.com/jomakori/openkite</span></dd>"),
+        "drilldown lost the Repository row\n{html}"
     );
 
     // Every managed resource, with kind, name, namespace and its own sync state.

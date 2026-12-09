@@ -54,15 +54,11 @@ pub fn cell(obj: &Value, path: &str) -> Option<String> {
 /// Render an age in seconds the way `kubectl` does: the single largest whole unit
 /// (days, hours, minutes, seconds). `None` or a negative value (clock skew, no
 /// creation timestamp) renders as `-`.
+///
+/// Delegates to [`openkite_ui::format_age`], the one age formatter the whole console
+/// uses, so this crate does not keep its own copy of the unit buckets.
 pub fn format_age_secs(age_secs: Option<i64>) -> String {
-    match age_secs {
-        None => "-".to_string(),
-        Some(s) if s < 0 => "-".to_string(),
-        Some(s) if s < 60 => format!("{s}s"),
-        Some(s) if s < 3600 => format!("{}m", s / 60),
-        Some(s) if s < 86400 => format!("{}h", s / 3600),
-        Some(s) => format!("{}d", s / 86400),
-    }
+    openkite_ui::format_age(age_secs)
 }
 
 /// The `openkite-ui` column id a printer column feeds. The table reads cells by

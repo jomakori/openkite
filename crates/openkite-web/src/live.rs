@@ -1654,15 +1654,14 @@ fn span_of(first: Option<u64>, last: Option<u64>) -> String {
     }
 }
 
-/// kubectl-style duration: `40s`, `5m`, `2h`, `3d`, `1y`.
+/// kubectl-style duration: `40s`, `5m`, `2h`, `3d`, `400d` — capped at days, matching the
+/// frozen design's events age (`docs/reference/opendesign-console/openkite-console.js:3597`
+/// never reaches a year unit either). Delegates to [`openkite_ui::format_age`], the one age
+/// formatter the whole console uses, instead of keeping its own copy of the unit buckets.
+/// Callers only ever pass a non-negative, already-clamped difference, so the `None`/negative
+/// branch of `format_age` never triggers here.
 fn units(seconds: i64) -> String {
-    match seconds.max(0) {
-        0..=59 => format!("{seconds}s"),
-        60..=3599 => format!("{}m", seconds / 60),
-        3600..=86_399 => format!("{}h", seconds / 3600),
-        86_400..=31_535_999 => format!("{}d", seconds / 86_400),
-        _ => format!("{}y", seconds / 31_536_000),
-    }
+    openkite_ui::format_age(Some(seconds))
 }
 
 /// Collapses raw events into the rows the events view renders: one row per cause inside the
