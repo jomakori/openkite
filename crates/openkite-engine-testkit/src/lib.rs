@@ -1,4 +1,5 @@
 //! In-process fake Kubernetes apiserver for engine integration tests.
+pub mod core_kinds;
 pub mod demo;
 mod discovery;
 pub mod helm;
