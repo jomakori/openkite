@@ -7,14 +7,38 @@ use dioxus::prelude::*;
 
 use crate::logs::{DockAction, DockTab, Level, LogDock, LogPane};
 use crate::term_view::TerminalPane;
+use crate::{HostCapabilities, HostCapability, HostFeature};
 
 /// Props for [`Dock`].
 #[derive(Props, Clone, PartialEq)]
 pub struct DockProps {
     /// Pane state plus the picker's candidates.
     pub dock: LogDock,
+    /// What the host carrying this dock can do. Required: a dock that is not told which host it is
+    /// on has to guess, and guessing is how the terminal ends up offered where it cannot run.
+    pub host: HostCapabilities,
     /// Called with every toolbar, tab or pane intent.
     pub on_action: EventHandler<DockAction>,
+}
+
+/// The terminal, or why it is not here.
+///
+/// The reason comes from the host's own descriptor, so the sentence the reader gets names the
+/// missing ability and the real cause instead of a generic "unavailable".
+fn terminal_unavailable(capability: &HostCapability) -> Element {
+    let reason = capability
+        .reason()
+        .unwrap_or("this host has no exec channel");
+    let line = format!("terminal needs the desktop app, because {reason}");
+    rsx! {
+        div {
+            class: "log-empty",
+            role: "status",
+            "data-term-hatch": "true",
+            "data-testid": "term-hatch",
+            "{line}"
+        }
+    }
 }
 
 /// The bottom log dock.
@@ -23,6 +47,8 @@ pub fn Dock(props: DockProps) -> Element {
     let dock = props.dock.clone();
     let action = props.on_action;
     let split = dock.split();
+    let terminal = props.host.capability(HostFeature::Terminal);
+    let can_terminal = terminal.is_available();
     let problems: usize = dock.panes.iter().map(|pane| pane.problems()).sum();
 
     rsx! {
@@ -113,9 +139,13 @@ pub fn Dock(props: DockProps) -> Element {
             // so the terminal is still part of the served page before anyone taps the Console tab.
             div { class: if split && dock.tab == DockTab::Logs { "dock-body split" } else { "dock-body" },
                 if dock.tab == DockTab::Terminal {
-                    TerminalPane {
-                        pane: dock.term.clone(),
-                        on_action: move |term| action.call(DockAction::Term(term)),
+                    if can_terminal {
+                        TerminalPane {
+                            pane: dock.term.clone(),
+                            on_action: move |term| action.call(DockAction::Term(term)),
+                        }
+                    } else {
+                        {terminal_unavailable(terminal)}
                     }
                 } else {
                     for (at, pane) in dock.panes.iter().enumerate() {

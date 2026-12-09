@@ -10,6 +10,7 @@ use openkite_ui::logs_view::Dock;
 use openkite_ui::AppShell;
 use openkite_ui::Connection;
 use openkite_ui::Counts;
+use openkite_ui::HostCapabilities;
 
 fn pod(name: &str) -> PodChoice {
     PodChoice::new(&format!("pod/prod/{name}"), name, "prod").with_containers(&["main"])
@@ -68,7 +69,7 @@ fn Harness(props: HarnessProps) -> Element {
             active_path: "/pods".to_string(),
             cluster: "prod-eu".to_string(),
             connection: Connection::Live,
-            dock: rsx! { Dock { dock: props.dock.clone(), on_action } },
+            dock: rsx! { Dock { dock: props.dock.clone(), host: HostCapabilities::desktop(), on_action } },
             div { class: "page-body",
                 h1 { "Pods" }
                 p { class: "muted", "The log dock is open for api-7d9c4f8b6-2xqzt." }

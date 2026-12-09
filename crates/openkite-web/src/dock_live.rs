@@ -150,7 +150,7 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             "data-term-pod": "{target.pod}",
             "data-term-cluster": "{target.cluster}",
             onmounted: move |_| keep_focus(),
-            Dock { dock: dock.read().clone(), on_action }
+            Dock { dock: dock.read().clone(), host: crate::host_capabilities(), on_action }
         }
     }
 }

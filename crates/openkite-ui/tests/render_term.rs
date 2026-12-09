@@ -8,6 +8,7 @@ use dioxus::prelude::*;
 use openkite_ui::logs::{DockAction, DockTab, LogDock};
 use openkite_ui::logs_view::Dock;
 use openkite_ui::term::{TermAction, TermKind, TermLine, TermOutcome, TermPane};
+use openkite_ui::HostCapabilities;
 
 // ---- harness
 
@@ -19,7 +20,7 @@ struct HarnessProps {
 #[allow(non_snake_case)]
 fn Harness(props: HarnessProps) -> Element {
     let on_action = use_callback(|_: DockAction| {});
-    rsx! { Dock { dock: props.dock.clone(), on_action } }
+    rsx! { Dock { dock: props.dock.clone(), host: HostCapabilities::desktop(), on_action } }
 }
 
 fn render(dock: LogDock) -> String {

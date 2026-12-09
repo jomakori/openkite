@@ -14,6 +14,14 @@ pub mod wire_overview;
 pub mod wire_shell;
 pub mod wire_table;
 pub use shell_root::ShellRoot;
+
+/// What this host can do — the one place the browser shell says it.
+///
+/// Views take this descriptor instead of asking what they were compiled for, so the same
+/// components render the real control on the desktop shell and the explanation here.
+pub fn host_capabilities() -> openkite_ui::HostCapabilities {
+    openkite_ui::HostCapabilities::web()
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub mod actions_api;
 #[cfg(not(target_arch = "wasm32"))]
