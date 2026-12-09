@@ -50,6 +50,13 @@ pub struct KindRows {
     pub degraded: Option<String>,
 }
 
+/// Raw objects of one kind, as [`Live::objects_for`] returns them: the list plus the reason
+/// the list is empty when a query degraded.
+pub struct ObjectsFound {
+    pub objects: Vec<serde_json::Value>,
+    pub degraded: Option<String>,
+}
+
 /// Whether a pod the terminal dock is about to run a command in actually exists.
 ///
 /// A plain `Result` would conflate "no cluster to ask" with "asked, and the pod is gone": the
@@ -758,6 +765,71 @@ impl Live {
                 rows: Vec::new(),
                 columns: Vec::new(),
                 degraded: Some(format!("{kind_key} query failed or timed out")),
+            },
+        }
+    }
+
+    /// The raw objects of `plural`, resolved through discovery exactly as [`Self::rows_for`]
+    /// does. Surfaces that project more of an object than a table row (the Argo CD grid reads
+    /// `spec.project` and `status.resources`) take the objects themselves instead of rows.
+    /// Failures degrade to no objects plus a reason, never to an error page.
+    pub async fn objects_for(&self, plural: &str, namespace: Option<&str>) -> ObjectsFound {
+        let Live::Connected(engine) = self else {
+            return ObjectsFound {
+                objects: Vec::new(),
+                degraded: Some("engine unavailable".to_owned()),
+            };
+        };
+
+        let snapshot = match engine.catalogue().await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return ObjectsFound {
+                    objects: Vec::new(),
+                    degraded: Some(format!("catalogue discovery failed: {error}")),
+                };
+            }
+        };
+
+        let Some(entry) = snapshot
+            .catalogue
+            .entries
+            .iter()
+            .find(|entry| entry.plural == plural)
+        else {
+            return ObjectsFound {
+                objects: Vec::new(),
+                degraded: Some(format!("unknown kind: {plural}")),
+            };
+        };
+
+        let resource = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind {
+                group: entry.group.clone(),
+                version: entry.version.clone(),
+                kind: entry.kind.clone(),
+            },
+            &entry.plural,
+        );
+
+        let client = engine.client();
+        let api: Api<DynamicObject> = match (entry.namespaced, namespace) {
+            (true, Some(ns)) => Api::namespaced_with(client, ns, &resource),
+            _ => Api::all_with(client, &resource),
+        };
+
+        match timed(api.list(&ListParams::default())).await {
+            Some(list) => ObjectsFound {
+                objects: list
+                    .items
+                    .iter()
+                    .filter_map(|item| serde_json::to_value(item).ok())
+                    .collect(),
+                degraded: None,
+            },
+            None => ObjectsFound {
+                objects: Vec::new(),
+                degraded: Some(format!("{plural} query failed or timed out")),
             },
         }
     }
