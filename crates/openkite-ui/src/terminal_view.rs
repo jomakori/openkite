@@ -38,6 +38,8 @@ pub fn Terminal(props: TerminalProps) -> Element {
         None => format!("{}/{}", session.namespace, session.pod),
     };
 
+    let mut draft = use_signal(String::new);
+
     rsx! {
         section {
             class: "terminal-pane",
@@ -69,16 +71,22 @@ pub fn Terminal(props: TerminalProps) -> Element {
                 form {
                     class: "terminal-input-row",
                     onsubmit: move |event: FormEvent| {
+                        // Enter is a submit: without this the browser navigates and the
+                        // session, its scrollback and the whole dock go with it.
+                        event.prevent_default();
                         event.stop_propagation();
                         let line = match event.get_first("line") {
                             Some(FormValue::Text(text)) => text,
                             _ => String::new(),
                         };
                         action.call(TerminalAction::Submit(line));
+                        draft.set(String::new());
                     },
                     input {
                         class: "terminal-input mono",
                         name: "line",
+                        value: "{draft}",
+                        oninput: move |event| draft.set(event.value()),
                         "aria-label": "Shell input",
                         autocomplete: "off",
                         spellcheck: "false",

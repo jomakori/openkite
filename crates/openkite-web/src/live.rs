@@ -107,6 +107,17 @@ impl Live {
         }
     }
 
+    /// The cluster client this console talks to, or `None` when no cluster connected.
+    ///
+    /// Used by the API routes that need the typed kube client directly (shell pods, exec) rather
+    /// than a projected view-model.
+    pub fn client(&self) -> Option<kube::Client> {
+        match self {
+            Live::Connected(engine) => Some(engine.client()),
+            Live::Unavailable => None,
+        }
+    }
+
     /// Cluster label shown in the shell chrome.
     pub fn cluster(&self) -> String {
         match self {

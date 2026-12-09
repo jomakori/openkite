@@ -90,7 +90,7 @@ impl ShellBridge {
     ///
     /// # Errors
     /// [`DriverError::ResizeNotSupported`] on a non-tty session.
-    pub async fn resize(&self, resize: ExecResize) -> Result<(), DriverError> {
+    pub async fn resize(&mut self, resize: ExecResize) -> Result<(), DriverError> {
         self.session.resize(resize.cols, resize.rows).await
     }
 

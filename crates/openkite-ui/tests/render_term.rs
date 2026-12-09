@@ -8,6 +8,8 @@ use dioxus::prelude::*;
 use openkite_ui::logs::{DockAction, DockTab, LogDock};
 use openkite_ui::logs_view::Dock;
 use openkite_ui::term::{TermAction, TermKind, TermLine, TermOutcome, TermPane};
+use openkite_ui::term_view::TerminalPane;
+use openkite_ui::terminal::TerminalSession;
 use openkite_ui::HostCapabilities;
 
 // ---- harness
@@ -23,8 +25,27 @@ fn Harness(props: HarnessProps) -> Element {
     rsx! { Dock { dock: props.dock.clone(), host: HostCapabilities::desktop(), on_action } }
 }
 
-fn render(dock: LogDock) -> String {
+fn render_dock(dock: LogDock) -> String {
     let mut dom = VirtualDom::new_with_props(Harness, HarnessProps { dock });
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+#[derive(Props, Clone, PartialEq)]
+struct PaneProps {
+    pane: TermPane,
+}
+
+#[allow(non_snake_case)]
+fn PaneHarness(props: PaneProps) -> Element {
+    let on_action = use_callback(|_: TermAction| {});
+    rsx! { TerminalPane { pane: props.pane.clone(), on_action } }
+}
+
+/// Renders the pane component itself: the dock's terminal tab no longer mounts it, because a
+/// real shell session replaced the console, but a host that still runs `/api/term` renders this.
+fn render_pane(pane: TermPane) -> String {
+    let mut dom = VirtualDom::new_with_props(PaneHarness, PaneProps { pane });
     dom.rebuild_in_place();
     dioxus_ssr::render(&dom)
 }
@@ -73,7 +94,7 @@ fn texts(pane: &TermPane) -> Vec<String> {
 
 #[test]
 fn the_terminal_pane_emits_the_console_classes() {
-    let html = render(terminal_dock());
+    let html = render_pane(terminal_dock().term);
 
     assert!(html.contains("class=\"dpane term\""), "{html}");
     assert!(html.contains("class=\"term-out\""), "{html}");
@@ -89,12 +110,12 @@ fn the_terminal_pane_emits_the_console_classes() {
 
 #[test]
 fn the_prompt_comes_from_the_console_context_not_from_the_view() {
-    let html = render(terminal_dock());
+    let html = render_pane(terminal_dock().term);
     assert!(html.contains("prod-us-east-1:payments$"), "{html}");
 
     let mut switched = terminal_dock();
     switched.set_context("staging-eu-west-1", "checkout");
-    let html = render(switched);
+    let html = render_pane(switched.term);
     assert!(html.contains("staging-eu-west-1:checkout$"), "{html}");
 }
 
@@ -106,9 +127,38 @@ fn the_terminal_tab_opens_the_dock_and_renders_the_pane() {
     assert!(dock.open);
     assert_eq!(dock.tab, DockTab::Terminal);
 
-    let html = render(dock);
+    let html = render_dock(dock);
     assert!(html.contains("data-tab=\"term\""), "{html}");
-    assert!(html.contains("class=\"dpane term\""), "{html}");
+    assert!(
+        !html.contains("class=\"term-prompt\""),
+        "the tab must not mount the retired console prompt: {html}"
+    );
+    assert!(
+        html.contains("data-testid=\"term-idle\""),
+        "with no session yet the tab says what it is doing: {html}"
+    );
+}
+
+#[test]
+fn a_live_session_renders_what_the_pty_said_and_nothing_else() {
+    let mut dock = terminal_dock();
+    dock.start_shell(
+        "openkite-shell-1a2b3c4d",
+        TerminalSession::new("payments", "openkite-shell-1a2b3c4d", 80, 24),
+    );
+    if let Some(session) = dock.shell.as_mut() {
+        session.apply_output("$ kubectl get pods\n");
+        session.apply_output("api-0   Running\n");
+    }
+
+    let html = render_dock(dock);
+    assert!(html.contains("$ kubectl get pods"), "{html}");
+    assert!(html.contains("api-0   Running"), "{html}");
+    assert!(
+        !html.contains("term-prompt"),
+        "no invented prompt advances on top: {html}"
+    );
+    assert!(!html.contains("prod-us-east-1:payments$"), "{html}");
 }
 
 // ---- behaviour, driven through a stubbed engine
@@ -332,8 +382,14 @@ fn the_input_locks_and_is_marked_busy_while_a_command_runs() {
         .apply(TermAction::Input("kubectl get pods".to_string()));
     let run = dock.term.submit().expect("the terminal runs a command");
 
-    let html = render(dock.clone());
-    let prompt = prompt_markup(&html);
+    let html = render_dock(dock.clone());
+    let pane_html = render_pane(dock.term.clone());
+    let prompt = prompt_markup(&pane_html);
+    // The dock body no longer mounts the console, so its chrome is all this test may ask of it.
+    assert!(
+        term_tab(&html).contains("tab-pin"),
+        "the tab marks the run: {html}"
+    );
     // `readonly` keeps the field focusable: a `disabled` input swallows the Ctrl-C that cancels
     // the run, which is the one key the pane must still hear while busy.
     assert!(prompt.contains("readonly"), "{prompt}");
@@ -347,23 +403,31 @@ fn the_input_locks_and_is_marked_busy_while_a_command_runs() {
         prompt.contains("aria-disabled=\"true\""),
         "the shut prompt is announced as such: {prompt}"
     );
-    assert!(html.contains("data-busy=\"true\""), "{html}");
+    assert!(pane_html.contains("data-busy=\"true\""), "{pane_html}");
     assert!(
-        html.contains("aria-busy=\"true\""),
-        "the pane reports the run to assistive tech: {html}"
+        pane_html.contains("aria-busy=\"true\""),
+        "the pane reports the run to assistive tech: {pane_html}"
     );
-    assert!(html.contains(">running<"), "a visible busy state: {html}");
     assert!(
-        html.contains("running…"),
-        "the input says why it is shut: {html}"
+        pane_html.contains(">running<"),
+        "a visible busy state: {pane_html}"
+    );
+    assert!(
+        pane_html.contains("running…"),
+        "the input says why it is shut: {pane_html}"
     );
 
     assert!(dock.term.finish(run.id, TermOutcome::ok("pod-a 1/1")));
-    let html = render(dock);
-    let prompt = prompt_markup(&html);
+    let html = render_dock(dock.clone());
+    let pane_html = render_pane(dock.term.clone());
+    assert!(
+        !term_tab(&html).contains("tab-pin"),
+        "the marker goes: {html}"
+    );
+    let prompt = prompt_markup(&pane_html);
     assert!(!prompt.contains("readonly"), "{prompt}");
-    assert!(html.contains("data-busy=\"false\""), "{html}");
-    assert!(html.contains(">ready<"), "{html}");
+    assert!(pane_html.contains("data-busy=\"false\""), "{pane_html}");
+    assert!(pane_html.contains(">ready<"), "{pane_html}");
 }
 
 // ---- busy, driven the way the live dock drives it (`DockAction`, not the pane directly)
@@ -372,7 +436,7 @@ fn the_input_locks_and_is_marked_busy_while_a_command_runs() {
 fn the_dock_marks_the_terminal_tab_while_a_run_is_in_flight() {
     let mut dock = terminal_dock();
     assert!(
-        !term_tab(&render(dock.clone())).contains("tab-pin"),
+        !term_tab(&render_dock(dock.clone())).contains("tab-pin"),
         "an idle tab has nothing to pin"
     );
 
@@ -382,15 +446,18 @@ fn the_dock_marks_the_terminal_tab_while_a_run_is_in_flight() {
         "the dock hands Enter to the pane, which echoes and goes busy"
     );
 
-    let html = render(dock.clone());
+    let html = render_dock(dock.clone());
     assert!(
         term_tab(&html).contains("class=\"tab-pin\""),
         "the Terminal tab must say a command is running: {html}"
     );
-    assert!(prompt_markup(&html).contains("readonly"), "{html}");
+    assert!(
+        prompt_markup(&render_pane(dock.term.clone())).contains("readonly"),
+        "{html}"
+    );
 
     assert!(dock.term.finish(1, TermOutcome::ok("pod-a 1/1")));
-    let html = render(dock);
+    let html = render_dock(dock);
     assert!(
         !term_tab(&html).contains("tab-pin"),
         "the marker goes when the answer lands: {html}"
@@ -420,18 +487,22 @@ fn ctrl_c_through_the_dock_clears_busy_and_the_tab_marker() {
         "kubectl logs -f api".to_string(),
     )));
     assert!(dock.apply(DockAction::Term(TermAction::Submit)));
-    assert!(term_tab(&render(dock.clone())).contains("tab-pin"));
+    assert!(term_tab(&render_dock(dock.clone())).contains("tab-pin"));
 
     assert!(dock.apply(DockAction::Term(TermAction::Cancel)));
     assert!(!dock.term.busy(), "the prompt is the user's again");
 
-    let html = render(dock.clone());
+    let html = render_dock(dock.clone());
+    let pane_html = render_pane(dock.term.clone());
     assert!(
         !term_tab(&html).contains("tab-pin"),
         "the marker goes with the run: {html}"
     );
-    assert!(html.contains("data-busy=\"false\""), "{html}");
-    assert!(!prompt_markup(&html).contains("readonly"), "{html}");
+    assert!(pane_html.contains("data-busy=\"false\""), "{pane_html}");
+    assert!(
+        !prompt_markup(&pane_html).contains("readonly"),
+        "{pane_html}"
+    );
 
     // The answer was already on the wire when Ctrl-C landed: it must not resurrect either state.
     assert!(!dock
@@ -481,19 +552,24 @@ fn output_wraps_instead_of_widening_the_page() {
     let run = dock.term.submit().expect("submission runs");
     let long = "kubectl get pods -o wide ".repeat(20);
     assert!(dock.term.finish(run.id, TermOutcome::ok(long)));
-    let html = render(dock);
+    let pane_html = render_pane(dock.term.clone());
+    let html = render_dock(dock);
 
-    assert!(html.contains("dpane-main"), "{html}");
+    assert!(pane_html.contains("dpane-main"), "{pane_html}");
+    assert!(
+        !pane_html.contains("nowrap"),
+        "nothing may opt out of wrapping: {pane_html}"
+    );
     assert!(
         !html.contains("nowrap"),
-        "nothing may opt out of wrapping: {html}"
+        "the dock chrome may not opt out of wrapping either: {html}"
     );
     assert!(
-        !html.contains("style=\"width"),
-        "no inline width may widen the dock: {html}"
+        !pane_html.contains("style=\"width"),
+        "no inline width may widen the pane: {pane_html}"
     );
     assert!(
-        !html.contains("<pre"),
-        "a <pre> block reintroduces horizontal overflow: {html}"
+        !pane_html.contains("<pre"),
+        "a <pre> block reintroduces horizontal overflow: {pane_html}"
     );
 }

@@ -124,30 +124,25 @@ async fn the_pods_page_serves_the_dock_and_its_terminal_pane() {
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_of(response).await;
 
-    for needle in [
-        "class=\"dock",
-        "data-tab=\"term\"",
-        "term-out",
-        "term-prompt",
-        "term-ps",
-    ] {
+    for needle in ["class=\"dock", "data-tab=\"term\"", "term-idle"] {
         assert!(
             html.contains(needle),
-            "the served pods page cannot reach the terminal: no {needle}"
+            "the served pods page cannot open a shell: no {needle}"
         );
     }
     assert!(
         !html.contains("data-term-hatch=\"true\""),
         "the browser host explains a terminal it has and can answer"
     );
-    assert!(
-        html.contains("data-term-ns=\""),
-        "the dock has no target for the terminal, so a submit has nowhere to go"
-    );
-    assert!(
-        html.contains("data-term-pod=\""),
-        "the dock has no pod for the terminal, so a submit has nowhere to go"
-    );
+    // The retired console is gone: the tab offers a session the server creates, not a command
+    // the page builds from the selected pod. The dock root still names its target, which is what
+    // the session create reads.
+    for needle in ["term-prompt", "term-out"] {
+        assert!(
+            !html.contains(needle),
+            "the served page still carries the retired console: {needle}"
+        );
+    }
 }
 
 /// The terminal has exactly one implementation: the pane's own reducer, which the hydration
@@ -178,11 +173,11 @@ async fn the_served_page_has_no_second_terminal_submit_path() {
     // painted twice: once as the copied markup, once by the live dock.
     let body = page_body(&html);
     assert!(
-        !body.contains("dock-slot") && !body.contains("term-out"),
+        !body.contains("dock-slot") && !body.contains("term-idle"),
         "#page-body carries the dock, so hydration would paint a second terminal"
     );
     assert_eq!(
-        html.matches("data-term-ns").count(),
+        html.matches("data-term-ns=").count(),
         1,
         "the served page carries more than one terminal target"
     );

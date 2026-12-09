@@ -10,11 +10,12 @@
 
 use dioxus::prelude::*;
 use openkite_ui::dock_target::{DOCK_OPEN, DOCK_REQUEST, SELECTED_ROW};
-use openkite_ui::logs::{DockAction, DockTab, LogDock};
+use openkite_ui::logs::{DockAction, DockTab, LogDock, ShellCall};
 use openkite_ui::logs_view::Dock;
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::term::TermKind;
 use openkite_ui::term::{TermAction, TermLine, TermOutcome};
+use openkite_ui::terminal::TerminalSession;
 
 /// The pod the page's dock runs commands in, read from the wrapper's `data-term-*` attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -80,6 +81,58 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         }
     });
 
+    let shell_namespace = target.namespace.clone();
+
+    // A terminal tab with no session asks the server for one. The pane is installed before the
+    // call goes out because `POST /api/shell` blocks until the shell pod is Ready: the user sees
+    // the connecting state from the first frame instead of an empty panel.
+    use_effect(move || {
+        let state = dock.read().clone();
+        if !state.open || state.tab != DockTab::Terminal || state.shell.is_some() {
+            return;
+        }
+        let mut dock = dock;
+        let namespace = shell_namespace.clone();
+        spawn(async move {
+            dock.write().shell = Some(TerminalSession::new(&namespace, "", 80, 24));
+            match create_shell().await {
+                Ok((id, namespace, pod)) => {
+                    let session = TerminalSession::new(&namespace, &pod, 80, 24);
+                    let mut state = dock.write();
+                    state.start_shell(id.clone(), session);
+                    drop(state);
+                    stream_shell(dock, id);
+                }
+                Err(reason) => {
+                    if let Some(session) = dock.write().shell.as_mut() {
+                        session.fail(&reason);
+                    }
+                }
+            }
+        });
+    });
+
+    // Closing the dock or leaving the terminal tab ends the session: a shell pod running with no
+    // pane behind it is exactly the leak the server's janitor exists to catch.
+    use_effect(move || {
+        let state = dock.read().clone();
+        let wanted = state.open && state.tab == DockTab::Terminal;
+        if wanted || (state.shell.is_none() && state.shell_id.is_none()) {
+            return;
+        }
+        let mut dock = dock;
+        let done = {
+            let mut state = dock.write();
+            state.end_shell();
+            state.take_shell_done()
+        };
+        if !done.is_empty() {
+            spawn(async move {
+                close_shells(dock, done).await;
+            });
+        }
+    });
+
     // The topbar button and the mobile Console tab toggle the dock: below 767px the mockup hides
     // the in-dock toggle, so the bottom tab is what a phone uses. The click arrives as a bumped
     // counter rather than a prop because both buttons live outside the dock.
@@ -105,6 +158,21 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             // Submit is the one action with a network edge behind it: the pane has already echoed
             // the command and gone busy by the time it returns a request, so all that is left is
             // to run it and hand the answer back under the id it was issued with.
+            if matches!(action, DockAction::Shell(_)) {
+                let mut dock = dock;
+                let (calls, done) = {
+                    let mut state = dock.write();
+                    state.apply(action);
+                    (state.take_shell_calls(), state.take_shell_done())
+                };
+                if !calls.is_empty() || !done.is_empty() {
+                    spawn(async move {
+                        close_shells(dock, done).await;
+                        feed_shell(dock, calls).await;
+                    });
+                }
+                return;
+            }
             let DockAction::Term(TermAction::Submit) = &action else {
                 let cancelled = matches!(action, DockAction::Term(TermAction::Cancel));
                 dock.write().apply(action);
@@ -239,6 +307,211 @@ async fn post(target: &DockTarget, command: &str) -> Result<Vec<TermLine>, Strin
 async fn post(_target: &DockTarget, _command: &str) -> Result<Vec<TermLine>, String> {
     // The dock only exists in the browser; the server renders it for the first paint.
     Err("this build has no browser to run the command from".to_owned())
+}
+
+/// The shell route's create answer, mirrored so the client and the server agree on the wire
+/// without the server module (axum, tokio) reaching the wasm build.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, serde::Deserialize)]
+struct ShellCreated {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    namespace: String,
+}
+
+/// One frame the stream script sends back over the eval channel.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum ShellFrame {
+    /// Bytes the pty produced.
+    Out { text: String },
+    /// The transport failed; the server's words go into the pane unchanged.
+    Fail { error: String },
+    /// The remote shell exited and the body ended.
+    End,
+}
+
+/// Creates a shell session and reads back what it is attached to.
+#[cfg(target_arch = "wasm32")]
+async fn create_shell() -> Result<(String, String, String), String> {
+    let body = send_json("POST", "/api/shell", None).await?;
+    let created: ShellCreated =
+        serde_json::from_str(&body).map_err(|error| format!("unreadable shell answer: {error}"))?;
+    if created.id.is_empty() {
+        return Err("the shell route answered without a session id".to_owned());
+    }
+    Ok((created.id.clone(), created.namespace, created.id))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn create_shell() -> Result<(String, String, String), String> {
+    Err("this build has no browser to open a shell from".to_owned())
+}
+
+/// Reads the session's chunked body in the browser and hands each chunk to [`stream_shell`].
+///
+/// `web-sys` has no `ReadableStreamDefaultReader` here, so the read loop lives in one `eval`
+/// script and posts what it decoded: the pty has no framing of its own, so text is decoded
+/// streaming and applied as it arrives.
+#[cfg(target_arch = "wasm32")]
+fn stream_shell(mut dock: Signal<LogDock>, id: String) {
+    let path = format!("/api/shell/{id}/stream");
+    let script = format!(
+        r#"(async function () {{
+  try {{
+    const response = await fetch("{path}", {{ cache: "no-store" }});
+    if (!response.ok) {{
+      let reason = "shell stream refused (" + response.status + ")";
+      try {{ const body = await response.json(); if (body && body.error) reason = body.error; }} catch (e) {{}}
+      dioxus.send({{ kind: "fail", error: reason }});
+      return;
+    }}
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {{
+      const step = await reader.read();
+      if (step.done) break;
+      dioxus.send({{ kind: "out", text: decoder.decode(step.value, {{ stream: true }}) }});
+    }}
+    dioxus.send({{ kind: "end" }});
+  }} catch (error) {{
+    dioxus.send({{ kind: "fail", error: String(error) }});
+  }}
+}})();"#
+    );
+    spawn(async move {
+        let mut eval = document::eval(&script);
+        loop {
+            // A replaced session owns a different id: frames for the old one must not land in
+            // the new pane, and its output stream is already orphaned.
+            if dock.read().shell_id.as_deref() != Some(id.as_str()) {
+                return;
+            }
+            match eval.recv::<ShellFrame>().await {
+                Ok(ShellFrame::Out { text }) => {
+                    if let Some(session) = dock.write().shell.as_mut() {
+                        session.apply_output(&text);
+                    }
+                }
+                Ok(ShellFrame::Fail { error }) => {
+                    let done = {
+                        let mut state = dock.write();
+                        if let Some(session) = state.shell.as_mut() {
+                            session.fail(&error);
+                        }
+                        state.take_shell_done()
+                    };
+                    close_shells(dock, done).await;
+                    return;
+                }
+                // The body ended: the shell exited, so the pane closes and the pod goes away.
+                Ok(ShellFrame::End) => {
+                    let done = {
+                        let mut state = dock.write();
+                        if let Some(session) = state.shell.as_mut() {
+                            session.close();
+                        }
+                        state.take_shell_done()
+                    };
+                    close_shells(dock, done).await;
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_shell(_dock: Signal<LogDock>, _id: String) {}
+
+/// Posts the input and resize calls the pane produced.
+#[cfg(target_arch = "wasm32")]
+async fn feed_shell(mut dock: Signal<LogDock>, calls: Vec<ShellCall>) {
+    for call in calls {
+        let (path, body) = match call {
+            ShellCall::Input { id, data } => (
+                format!("/api/shell/{id}/input"),
+                serde_json::json!({ "data": data }),
+            ),
+            ShellCall::Resize { id, cols, rows } => (
+                format!("/api/shell/{id}/resize"),
+                serde_json::json!({ "cols": cols, "rows": rows }),
+            ),
+        };
+        if let Err(reason) = send_json("POST", &path, Some(body)).await {
+            if let Some(session) = dock.write().shell.as_mut() {
+                session.fail(&reason);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn feed_shell(_dock: Signal<LogDock>, _calls: Vec<ShellCall>) {}
+
+/// Deletes the sessions the pane is done with, pod and all.
+#[cfg(target_arch = "wasm32")]
+async fn close_shells(_dock: Signal<LogDock>, ids: Vec<String>) {
+    for id in ids {
+        // A session that is already gone answers 404: the intent was to end it, so that is done.
+        let _ = send_json("DELETE", &format!("/api/shell/{id}"), None).await;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn close_shells(_dock: Signal<LogDock>, _ids: Vec<String>) {}
+
+/// One JSON request to the console's own API, refusing with the server's own words.
+#[cfg(target_arch = "wasm32")]
+async fn send_json(
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<String, String> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{Headers, Request, RequestInit, Response};
+
+    fn describe(error: wasm_bindgen::JsValue) -> String {
+        error.as_string().unwrap_or_else(|| format!("{error:?}"))
+    }
+
+    let init = RequestInit::new();
+    init.set_method(method);
+    if let Some(body) = body {
+        init.set_body(&wasm_bindgen::JsValue::from_str(&body.to_string()));
+        let headers = Headers::new().map_err(describe)?;
+        headers
+            .set("content-type", "application/json")
+            .map_err(describe)?;
+        init.set_headers(&headers);
+    }
+
+    let window = web_sys::window().ok_or("no window to open a shell from")?;
+    let request = Request::new_with_str_and_init(path, &init).map_err(describe)?;
+    let response = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(describe)?;
+    let response: Response = response
+        .dyn_into()
+        .map_err(|_| "the shell request did not answer".to_owned())?;
+    let text = JsFuture::from(response.text().map_err(describe)?)
+        .await
+        .map_err(describe)?;
+    let text = text.as_string().unwrap_or_default();
+
+    if !response.ok() {
+        let reason = serde_json::from_str::<TermRefusal>(&text)
+            .ok()
+            .filter(|refusal| !refusal.error.is_empty())
+            .map(|refusal| refusal.error)
+            .unwrap_or_else(|| format!("{method} {path} refused ({})", response.status()));
+        return Err(reason);
+    }
+    Ok(text)
 }
 
 /// Maps a wire kind back onto the pane's own, defaulting to output.
