@@ -717,7 +717,7 @@ pub fn pill_class(status: &str) -> &'static str {
 /// `tone()` and the stylesheet spell it (`success` / `warn` / `danger`). Used by the
 /// `pill`-styled cells; [`pill_class`] keeps the older status vocabulary.
 pub fn severity_tone(value: &str) -> &'static str {
-    const WARN: [&str; 7] = [
+    const WARN: [&str; 8] = [
         "Disabled",
         "Pending",
         "Warning",
@@ -725,6 +725,8 @@ pub fn severity_tone(value: &str) -> &'static str {
         "Progressing",
         "Unknown",
         "Superseded",
+        // Argo CD's own drift vocabulary: an application whose live state differs from git.
+        "OutOfSync",
     ];
     const DANGER: [&str; 6] = ["Fail", "NotReady", "Lost", "Error", "Degraded", "False"];
     if DANGER.iter().any(|needle| value.contains(needle)) {
