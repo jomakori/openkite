@@ -15,6 +15,11 @@ use wasm_bindgen::JsCast;
 
 use crate::wire_events::DetailTarget;
 
+/// How often an open metrics tab re-reads usage. The sample cadence is the chart's resolution:
+/// asking faster just draws a busier line over the same snapshot.
+#[cfg(target_arch = "wasm32")]
+const METRICS_POLL_MS: u32 = 15_000;
+
 #[derive(Props, Clone, PartialEq)]
 pub struct TableViewProps {
     /// Catalogue kind, e.g. `pods`.
@@ -91,10 +96,32 @@ pub fn TableView(props: TableViewProps) -> Element {
     // drop guard inside `request_detail` turns that into an aborted fetch. Switching is the
     // only write that reaches the signal with a new object — the table gets the inspected id
     // as a prop so the selected row follows the panel.
+    // Usage is a snapshot: the server answers with the reading it has now, so a chart only
+    // fills if the panel asks again. Poll while the metrics tab is open and the panel is up;
+    // every other tab keeps the one read it already has.
+    #[cfg(target_arch = "wasm32")]
+    let mut tick = use_signal(|| 0u32);
+    #[cfg(target_arch = "wasm32")]
+    let _ticker = use_future(move || async move {
+        loop {
+            let script = format!(
+                "new Promise((done) => setTimeout(done, {}))",
+                METRICS_POLL_MS
+            );
+            let _ = dioxus::document::eval(&script).await;
+            let state = inspector();
+            if state.open.is_some() && state.tab == Tab::Metrics {
+                tick += 1;
+            }
+        }
+    });
+
     let fetch_kind = props.kind.clone();
     let fetch_rows = props.rows.clone();
     let fetch_targets = props.targets.clone();
     let detail = use_resource(move || {
+        #[cfg(target_arch = "wasm32")]
+        let _ = tick();
         let kind = fetch_kind.clone();
         let rows = fetch_rows.clone();
         let targets = fetch_targets.clone();

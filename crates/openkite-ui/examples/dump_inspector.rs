@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 use openkite_ui::inspector::{
-    Container, Detail, DetailState, Event, Gauge, InspectorData, InspectorState, Manifest,
+    Container, Detail, DetailState, Event, InspectorData, InspectorState, Manifest, MetricCard,
     ResourceLink, SchemaNode, Tab,
 };
 use openkite_ui::inspector_view::Inspector;
@@ -99,16 +99,22 @@ fn data() -> InspectorData {
         detail_state: DetailState::Loaded,
         detail_error: None,
         detail_note: None,
-        gauges: vec![
-            Gauge {
-                label: "CPU",
+        metrics: vec![
+            MetricCard {
+                label: "CPU".to_string(),
                 value: "180m / 500m".to_string(),
                 pct: 36,
+                samples: vec![24, 30, 28, 33, 36],
+                reported: 1,
+                wanted: 1,
             },
-            Gauge {
-                label: "Memory",
+            MetricCard {
+                label: "Memory".to_string(),
                 value: "420Mi / 512Mi".to_string(),
                 pct: 82,
+                samples: vec![62, 68, 74, 78, 82],
+                reported: 1,
+                wanted: 1,
             },
         ],
         containers: vec![

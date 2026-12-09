@@ -3,8 +3,8 @@
 use dioxus::prelude::*;
 use openkite_ui::detail::DetailReply;
 use openkite_ui::inspector::{
-    action_bar, tabs_for, Container, Detail, DetailState, Event, Gauge, InspectorData,
-    InspectorState, Manifest, ResourceLink, SchemaNode, Tab,
+    action_bar, tabs_for, Container, Detail, DetailState, Event, InspectorData, InspectorState,
+    Manifest, MetricCard, ResourceLink, SchemaNode, Tab,
 };
 use openkite_ui::inspector_view::Inspector;
 use openkite_ui::nav::CATALOGUE;
@@ -215,26 +215,35 @@ fn containers_panel_renders_one_card_per_container() {
 }
 
 #[test]
-fn metrics_panel_uses_gauges() {
+fn metrics_panel_draws_a_chart_card_per_metric() {
     let data = InspectorData {
-        gauges: vec![
-            Gauge {
-                label: "CPU",
+        metrics: vec![
+            MetricCard {
+                label: "CPU".to_string(),
                 value: "180m / 500m".to_string(),
                 pct: 36,
+                samples: vec![24, 30, 36],
+                reported: 1,
+                wanted: 1,
             },
-            Gauge {
-                label: "Memory",
+            MetricCard {
+                label: "Memory".to_string(),
                 value: "420Mi / 512Mi".to_string(),
-                pct: 140,
+                pct: 82,
+                samples: vec![70, 76, 82],
+                reported: 2,
+                wanted: 3,
             },
         ],
         ..InspectorData::default()
     };
     let html = render("pods", open_on("pods", Tab::Metrics), data);
-    assert_eq!(html.matches("class=\"meter\"").count(), 2, "{html}");
-    assert!(html.contains("width:36%"), "{html}");
-    assert!(html.contains("width:100%"), "clamped: {html}");
+    assert_eq!(html.matches("class=\"chart-card\"").count(), 2, "{html}");
+    assert!(html.contains("data-metric=\"CPU\""), "{html}");
+    assert!(html.contains("180m / 500m"), "{html}");
+    assert!(html.contains("class=\"spark\""), "{html}");
+    assert!(html.contains("2/3 pods reporting"), "{html}");
+    assert!(!html.contains("class=\"meter\""), "no bar gauges: {html}");
 }
 
 /// The reply the server actually sends for a pod, parsed off the wire and folded into the

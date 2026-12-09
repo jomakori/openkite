@@ -21,6 +21,7 @@ use openkite_engine::catalogue::{columns_for, CatalogueEntry};
 use openkite_engine::Engine;
 use openkite_ui::detail::{DetailEvent, DetailMetrics, ObjectDetail};
 use openkite_ui::inspector::Container;
+use openkite_ui::inspector::MetricCard;
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
 use openkite_ui::overview::{
     ArgoRow, CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout,
@@ -1086,15 +1087,30 @@ async fn pod_detail_metrics(
     let (cpu_used, mem_used) = (summed("/usage/cpu"), summed("/usage/memory"));
     let (cpu_request, mem_request) = pod_json_requests(raw);
 
-    (
-        Some(DetailMetrics {
-            cpu: usage_pair(cpu_used, cpu_request, format_cpu),
-            cpu_pct: percent(cpu_used, cpu_request),
-            mem: usage_pair(mem_used, mem_request, format_memory),
-            mem_pct: percent(mem_used, mem_request),
-        }),
-        None,
-    )
+    // One card per resource, each carrying the reading that produced it. History past this
+    // point is the panel's: it appends a sample per refresh it actually sees.
+    let mut cards = Vec::new();
+    for (label, used, request, format) in [
+        (
+            "CPU",
+            cpu_used,
+            cpu_request,
+            format_cpu as fn(f64) -> String,
+        ),
+        ("Memory", mem_used, mem_request, format_memory),
+    ] {
+        let pct = percent(used, request);
+        cards.push(MetricCard {
+            label: label.to_owned(),
+            value: usage_pair(used, request, format),
+            pct,
+            samples: vec![pct],
+            reported: 1,
+            wanted: 1,
+        });
+    }
+
+    (Some(DetailMetrics { cards }), None)
 }
 
 /// Usage against requests, or the bare usage when the pod requests nothing to compare to.

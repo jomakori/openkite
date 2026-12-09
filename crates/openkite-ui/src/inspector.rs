@@ -55,26 +55,17 @@ impl Tab {
     }
 }
 
-/// Kinds that publish metrics; everything else only gets the overview, YAML and events.
-pub const METRIC_KINDS: &[&str] = &[
-    "pods",
-    "deployments",
-    "statefulsets",
-    "daemonsets",
-    "replicasets",
-    "namespaces",
-    "nodes",
-];
-
 /// Tab set for a kind, in render order — the prototype's `tabsDef` rule for rule.
+///
+/// Every kind gets a Metrics tab because the detail request can measure anything that
+/// owns pods: a pod directly, a workload through its selector, a namespace through the
+/// pods it holds. A kind that owns nothing simply reports no cards.
 pub fn tabs_for(kind: &str) -> Vec<Tab> {
     let mut tabs = vec![Tab::Overview];
     if kind == "pods" {
         tabs.push(Tab::Containers);
     }
-    if METRIC_KINDS.contains(&kind) {
-        tabs.push(Tab::Metrics);
-    }
+    tabs.push(Tab::Metrics);
     match kind {
         "crds" => tabs.extend([Tab::Resources, Tab::Schema]),
         "helm" => tabs.push(Tab::Resources),
@@ -96,6 +87,9 @@ pub struct InspectorState {
     pub tab: Tab,
     /// Whether the overflow action menu is showing.
     pub menu_open: bool,
+    /// The chart window the metrics row asks the server for. It survives switching
+    /// objects, so a reader who widened to 24h keeps that window as they browse.
+    pub range: Range,
 }
 
 impl InspectorState {
@@ -123,6 +117,16 @@ impl InspectorState {
 
     pub fn toggle_menu(&mut self) {
         self.menu_open = !self.menu_open;
+    }
+
+    /// Choose a chart window. Returns whether it changed, so the page only issues a new
+    /// detail request when the window really moved.
+    pub fn set_range(&mut self, range: Range) -> bool {
+        if self.range == range {
+            return false;
+        }
+        self.range = range;
+        true
     }
 
     pub fn is_open(&self) -> bool {
@@ -304,13 +308,88 @@ pub struct Detail {
     pub conditions: Vec<(String, bool)>,
 }
 
-/// One usage gauge in the overview and metrics panels.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Gauge {
-    pub label: &'static str,
+/// A chart window the metrics panel offers. The id is the wire value the detail request
+/// carries and the chip's `data-range`; the window is how far back the server looks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Range {
+    #[serde(rename = "15m")]
+    FifteenMinutes,
+    #[default]
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "6h")]
+    SixHours,
+    #[serde(rename = "24h")]
+    OneDay,
+}
+
+impl Range {
+    /// Every window, in the order the chips read.
+    pub const ALL: [Range; 4] = [
+        Range::FifteenMinutes,
+        Range::OneHour,
+        Range::SixHours,
+        Range::OneDay,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Range::FifteenMinutes => "15m",
+            Range::OneHour => "1h",
+            Range::SixHours => "6h",
+            Range::OneDay => "24h",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.id()
+    }
+
+    /// How far back a reading may be and still belong to this window.
+    pub fn window(self) -> std::time::Duration {
+        match self {
+            Range::FifteenMinutes => std::time::Duration::from_secs(15 * 60),
+            Range::OneHour => std::time::Duration::from_secs(60 * 60),
+            Range::SixHours => std::time::Duration::from_secs(6 * 60 * 60),
+            Range::OneDay => std::time::Duration::from_secs(24 * 60 * 60),
+        }
+    }
+}
+
+/// One usage reading the metrics panel draws: the current value, its share of what was
+/// reserved, and the samples behind it.
+///
+/// `reported`/`wanted` are pod counts, so a workload whose pods are not all sampled says
+/// `n/m pods reporting` rather than pretending the aggregate covers every pod.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MetricCard {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
     pub value: String,
-    /// Fill percentage, clamped when rendered.
+    /// Usage as a share of the reserved request, clamped to 100 when drawn.
+    #[serde(default)]
     pub pct: u8,
+    /// Readings inside the requested window, oldest first.
+    #[serde(default)]
+    pub samples: Vec<u8>,
+    #[serde(default)]
+    pub reported: u32,
+    #[serde(default)]
+    pub wanted: u32,
+}
+
+impl MetricCard {
+    /// The samples as a chart series.
+    pub fn series(&self) -> crate::metrics::Series {
+        crate::metrics::Series::with_samples(self.samples.iter().copied())
+    }
+
+    /// `n/m pods reporting` when the aggregate is missing pods, `None` when it is whole.
+    pub fn reporting(&self) -> Option<String> {
+        (self.reported < self.wanted)
+            .then(|| format!("{}/{} pods reporting", self.reported, self.wanted))
+    }
 }
 
 /// One container card in the Containers panel.
@@ -383,7 +462,8 @@ impl SchemaNode {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InspectorData {
     pub detail: Detail,
-    pub gauges: Vec<Gauge>,
+    /// Usage cards, one per measured resource, with the samples behind them.
+    pub metrics: Vec<MetricCard>,
     pub containers: Vec<Container>,
     pub events: Vec<Event>,
     pub resources: Vec<ResourceLink>,
@@ -465,10 +545,23 @@ mod tests {
         );
         assert_eq!(
             tab_ids("crds"),
-            ["overview", "resources", "schema", "yaml", "events"]
+            [
+                "overview",
+                "metrics",
+                "resources",
+                "schema",
+                "yaml",
+                "events"
+            ]
         );
-        assert_eq!(tab_ids("helm"), ["overview", "resources", "yaml", "events"]);
-        assert_eq!(tab_ids("services"), ["overview", "yaml", "events"]);
+        assert_eq!(
+            tab_ids("helm"),
+            ["overview", "metrics", "resources", "yaml", "events"]
+        );
+        assert_eq!(
+            tab_ids("services"),
+            ["overview", "metrics", "yaml", "events"]
+        );
     }
 
     #[test]
@@ -533,9 +626,52 @@ mod tests {
     fn unavailable_tabs_are_refused() {
         let mut state = InspectorState::default();
         assert!(state.open("svc/a"));
-        assert!(!state.show_tab("services", Tab::Metrics));
+        assert!(!state.show_tab("services", Tab::Schema));
         assert_eq!(state.tab, Tab::Overview);
+        assert!(state.show_tab("services", Tab::Metrics));
         assert!(state.show_tab("services", Tab::Yaml));
+    }
+
+    /// The window a reader picks is what the next detail request carries; asking for the
+    /// window already showing is not a change and must not refetch.
+    #[test]
+    fn choosing_a_range_reports_only_real_changes() {
+        let mut state = InspectorState::default();
+        assert_eq!(state.range, Range::OneHour);
+        assert!(!state.set_range(Range::OneHour));
+        assert!(state.set_range(Range::OneDay));
+        assert_eq!(state.range, Range::OneDay);
+        assert!(state.open("pod/b"));
+        assert_eq!(state.range, Range::OneDay, "the window survives a switch");
+    }
+
+    #[test]
+    fn ranges_read_as_their_chip_labels() {
+        assert_eq!(Range::ALL.map(Range::id), ["15m", "1h", "6h", "24h"]);
+        assert_eq!(Range::default(), Range::OneHour);
+        assert_eq!(Range::FifteenMinutes.window().as_secs(), 900);
+        assert_eq!(Range::OneDay.window().as_secs(), 86_400);
+    }
+
+    /// A card that covers every pod says nothing extra; a partial aggregate names the
+    /// gap so the value is not read as the whole workload.
+    #[test]
+    fn a_partial_aggregate_names_its_reporting_gap() {
+        let whole = MetricCard {
+            label: "CPU".into(),
+            value: "12m/40m".into(),
+            pct: 30,
+            samples: vec![20, 26, 30],
+            reported: 3,
+            wanted: 3,
+        };
+        assert_eq!(whole.reporting(), None);
+        let partial = MetricCard {
+            reported: 2,
+            ..whole.clone()
+        };
+        assert_eq!(partial.reporting().as_deref(), Some("2/3 pods reporting"));
+        assert_eq!(whole.series().samples(), [20, 26, 30]);
     }
 
     #[test]

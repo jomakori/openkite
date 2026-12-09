@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::inspector::{Container, DetailState, Event, Gauge, InspectorData, Manifest};
+use crate::inspector::{Container, DetailState, Event, InspectorData, Manifest, MetricCard};
 
 /// One object's detail as the server serves it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,18 +50,11 @@ pub struct DetailEvent {
     pub span: String,
 }
 
-/// Live usage against the object's own requests.
+/// Live usage as the metrics panel draws it: one card per measured resource.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DetailMetrics {
-    /// Rendered usage against requests, e.g. `180m of 250m`.
     #[serde(default)]
-    pub cpu: String,
-    #[serde(default)]
-    pub cpu_pct: u8,
-    #[serde(default)]
-    pub mem: String,
-    #[serde(default)]
-    pub mem_pct: u8,
+    pub cards: Vec<MetricCard>,
 }
 
 /// The reply envelope: `ok` mirrors the HTTP status so the client has one thing to check,
@@ -82,31 +75,11 @@ impl ObjectDetail {
         data.containers = self.containers.clone();
         data.manifest = self.yaml.as_ref().map(Manifest::new);
         data.events = self.events.iter().map(DetailEvent::to_event).collect();
-        data.gauges = self.gauges();
+        data.metrics = self.metrics.clone().map(|m| m.cards).unwrap_or_default();
         data.detail_note = self.note.clone();
         data.detail_error = None;
         data.detail_state = DetailState::Loaded;
         data
-    }
-
-    /// The two gauges the metrics panel plots, or an empty list when the cluster reports
-    /// no usage for this object.
-    pub fn gauges(&self) -> Vec<Gauge> {
-        let Some(metrics) = self.metrics.as_ref() else {
-            return Vec::new();
-        };
-        vec![
-            Gauge {
-                label: "CPU",
-                value: metrics.cpu.clone(),
-                pct: metrics.cpu_pct.min(100),
-            },
-            Gauge {
-                label: "Memory",
-                value: metrics.mem.clone(),
-                pct: metrics.mem_pct.min(100),
-            },
-        ]
     }
 }
 
