@@ -11,6 +11,7 @@ pub mod error;
 pub mod events;
 pub mod exec;
 pub mod governor;
+pub mod helm;
 pub mod informer;
 pub mod interest;
 pub mod kubeconfig;

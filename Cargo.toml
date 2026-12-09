@@ -10,6 +10,8 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 axum = "=0.8.9"
+base64 = "=0.22.1"
+flate2 = "=1.1.11"
 futures-util = "=0.3.34"
 dioxus = "=0.7.10"
 http = "=1.5.0"

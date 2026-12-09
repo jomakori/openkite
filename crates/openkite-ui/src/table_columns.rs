@@ -581,8 +581,8 @@ pub const KIND_COLUMNS: &[(&str, &[Column])] = &[
                 label: "Name",
             },
             Column {
-                id: "chart",
-                label: "Chart",
+                id: "ns",
+                label: "Namespace",
             },
             Column {
                 id: "revision",
@@ -593,12 +593,16 @@ pub const KIND_COLUMNS: &[(&str, &[Column])] = &[
                 label: "Status",
             },
             Column {
-                id: "resources",
-                label: "Resources",
+                id: "chart",
+                label: "Chart",
+            },
+            Column {
+                id: "app-version",
+                label: "App Version",
             },
             Column {
                 id: "age",
-                label: "Updated",
+                label: "Age",
             },
         ],
     ),
