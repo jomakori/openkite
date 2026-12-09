@@ -41,8 +41,9 @@ pub struct ArgoApplication {
     /// Where the manifests come from: `spec.source.repoURL`, or the first `spec.sources`
     /// entry for a multi-source application. `-` when the object carries neither.
     pub repository: String,
-    /// Age since `metadata.creationTimestamp`, kubectl-style (`12s`, `5m`, `3h`, `9d`,
-    /// `2y`). Empty when the object carries no timestamp, as on the other tables.
+    /// Age since `metadata.creationTimestamp`, kubectl-style (`12s`, `5m`, `3h`, `9d`),
+    /// capped at days per the frozen design. `-` when the object carries no timestamp or
+    /// one this console cannot read, matching every other table.
     pub age: String,
     /// Destination namespace (or server, for a cluster-scoped destination).
     pub destination: String,
@@ -78,7 +79,7 @@ pub fn application(object: &Value) -> ArgoApplication {
 }
 
 /// [`application`] with the clock injected, so the age column is testable.
-fn application_at(object: &Value, now: i64) -> ArgoApplication {
+pub fn application_at(object: &Value, now: i64) -> ArgoApplication {
     let name = text(object, "/metadata/name");
     let namespace = text(object, "/metadata/namespace");
     let project = non_empty(text(object, "/spec/project")).unwrap_or_else(|| "default".to_owned());
@@ -174,13 +175,17 @@ pub fn attention_count(applications: &[ArgoApplication]) -> usize {
         .count()
 }
 
-/// Age of an object from its RFC 3339 creation timestamp, kubectl-style. Empty when the
-/// object carries no timestamp or one this console cannot read.
+/// Age of an object from its RFC 3339 creation timestamp, kubectl-style. `-` when the
+/// object carries no timestamp or one this console cannot read, matching every other
+/// absent field in this grid and every other table.
+///
+/// Formatting itself delegates to [`crate::age::format_age`] — the one place the whole
+/// console computes an age — instead of keeping its own copy of the unit buckets.
 fn age_at(timestamp: &str, now: i64) -> String {
     let Ok(created) = OffsetDateTime::parse(timestamp, &Rfc3339) else {
-        return String::new();
+        return "-".to_owned();
     };
-    seconds_unit(now.saturating_sub(created.unix_timestamp()).max(0))
+    crate::age::format_age(Some(now.saturating_sub(created.unix_timestamp())))
 }
 
 fn now_seconds() -> i64 {
@@ -188,18 +193,6 @@ fn now_seconds() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// kubectl-style duration: `40s`, `5m`, `2h`, `3d`, `1y`. Same units the resource tables
-/// print, kept here so the model renders without the web crate.
-fn seconds_unit(seconds: i64) -> String {
-    match seconds.max(0) {
-        0..=59 => format!("{seconds}s"),
-        60..=3599 => format!("{}m", seconds / 60),
-        3600..=86_399 => format!("{}h", seconds / 3600),
-        86_400..=31_535_999 => format!("{}d", seconds / 86_400),
-        _ => format!("{}y", seconds / 31_536_000),
-    }
 }
 
 fn text(value: &Value, pointer: &str) -> String {
@@ -285,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_age_in_kubectl_units() {
+    fn renders_age_at_every_unit_boundary() {
         let created = OffsetDateTime::parse("2024-01-01T00:00:00Z", &Rfc3339)
             .unwrap()
             .unix_timestamp();
@@ -298,18 +291,43 @@ mod tests {
             "spec": { "project": "practice" }
         });
 
-        assert_eq!(application_at(&object, created + 3 * 86_400 + 47).age, "3d");
-        assert_eq!(application_at(&object, created + 5 * 60).age, "5m");
+        let cases: [(i64, &str); 10] = [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (59 * 60, "59m"),
+            (3600, "1h"),
+            (23 * 3600, "23h"),
+            (86_400, "1d"),
+            (364 * 86_400, "364d"),
+            (365 * 86_400, "365d"),
+            (400 * 86_400, "400d"),
+        ];
+        for (offset, want) in cases {
+            assert_eq!(
+                application_at(&object, created + offset).age,
+                want,
+                "offset = {offset}"
+            );
+        }
     }
 
     #[test]
-    fn an_application_without_a_creation_timestamp_has_no_age() {
-        let app = application(&json!({
+    fn absent_or_unparsable_timestamps_render_a_dash() {
+        let no_timestamp = application(&json!({
             "metadata": { "name": "demo-new", "namespace": "argocd" }
         }));
+        assert_eq!(no_timestamp.age, "-");
+        assert_eq!(no_timestamp.repository, "-");
 
-        assert_eq!(app.age, "");
-        assert_eq!(app.repository, "-");
+        let unparsable = application(&json!({
+            "metadata": {
+                "name": "demo-bad-clock",
+                "namespace": "argocd",
+                "creationTimestamp": "not-a-timestamp"
+            }
+        }));
+        assert_eq!(unparsable.age, "-");
     }
 
     #[test]
