@@ -14,7 +14,11 @@ fn object(
     resources: serde_json::Value,
 ) -> serde_json::Value {
     json!({
-        "metadata": { "name": name, "namespace": "argocd" },
+        "metadata": {
+            "name": name,
+            "namespace": "argocd",
+            "creationTimestamp": "2024-06-01T00:00:00Z"
+        },
         "spec": {
             "project": project,
             "source": { "repoURL": "https://github.com/jomakori/openkite", "targetRevision": "main" },
@@ -72,6 +76,41 @@ fn render_drilldown(app: ArgoApplication) -> String {
 fn at(html: &str, needle: &str) -> usize {
     html.find(needle)
         .unwrap_or_else(|| panic!("{needle} missing from\n{html}"))
+}
+
+#[test]
+fn grid_renders_the_repository_and_age_columns() {
+    let html = render_grid(scenario());
+
+    // Both columns are headers of the grid; dropping either one fails here.
+    for column in ["Repository", "Age"] {
+        assert!(
+            html.contains(&format!("data-col-label=\"{column}\"")),
+            "grid has no {column} column\n{html}"
+        );
+    }
+
+    // The repository cell carries the source URL, in the mockup's `mono` cell class.
+    assert!(
+        html.contains("class=\"mono\">https://github.com/jomakori/openkite<"),
+        "grid did not render the repository URL in a mono cell\n{html}"
+    );
+
+    // The age cell carries a kubectl-style duration in the mockup's mono, muted cell.
+    let age = &html[at(&html, "data-col=\"age\"")..];
+    let value_at = at(age, "class=\"muted mono\">") + "class=\"muted mono\">".len();
+    let age_value: String = age[value_at..]
+        .chars()
+        .take_while(|ch| *ch != '<')
+        .collect();
+    assert!(
+        age_value
+            .trim_end_matches(['s', 'm', 'h', 'd', 'y'])
+            .chars()
+            .all(|ch| ch.is_ascii_digit())
+            && age_value.ends_with(['s', 'm', 'h', 'd', 'y']),
+        "age cell is not a kubectl-style duration: {age_value:?}\n{html}"
+    );
 }
 
 #[test]
