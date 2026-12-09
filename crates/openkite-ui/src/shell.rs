@@ -260,7 +260,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
         div { class: "app",
             aside { class: "sidebar",
                 div { class: "brand",
-                    span { class: "brand-mark", Icon { name: "cluster" } }
+                    span { class: "brand-mark", Icon { name: "kite" } }
                     span { class: "brand-word", "Open" strong { "Kite" } }
                 }
                 button { class: "cluster-btn", r#type: "button", aria_label: "Switch cluster",
@@ -339,7 +339,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         }
                     }
                     div { class: "foot-meta",
-                        span { class: "version", "v{env!(\"CARGO_PKG_VERSION\")}" }
+                        span { class: "version", "v{env!(\"OPENKITE_VERSION\")}" }
                         span { class: "status-line",
                             span { class: "dot {connection.tone()}" }
                             span { "{connection.label()}" }

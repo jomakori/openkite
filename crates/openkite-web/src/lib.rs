@@ -94,7 +94,8 @@ mod server {
     /// Absolute path the `asset!` macro bakes into icon hrefs at compile time inside
     /// `openkite-ui` (no bundler runs for this plain `cargo` build); stripped below so
     /// the inline sprite's fragment ids resolve instead of a dead filesystem link.
-    const UI_CRATE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../openkite-ui");
+    /// Brand mark the browser tab shows. Same glyph as the sidebar brand and the sprite.
+    const FAVICON_SVG: &str = include_str!("../../openkite-ui/assets/favicon.svg");
 
     #[derive(Clone)]
     struct AppState {
@@ -114,7 +115,8 @@ mod server {
             .route("/{group}/{kind}", get(kind_page))
             .route("/styles/console.css", get(styles))
             .route("/styles/charts.css", get(chart_styles))
-            .route("/styles/search.css", get(search_styles));
+            .route("/styles/search.css", get(search_styles))
+            .route("/favicon.svg", get(favicon));
         #[cfg(feature = "hydrate")]
         let router = router.route("/assets/{*path}", get(assets::serve));
         // The action route has its own, narrower state (`Arc<Live>`, not the whole
@@ -161,6 +163,10 @@ mod server {
 
     async fn healthz() -> &'static str {
         "ok"
+    }
+
+    async fn favicon() -> impl IntoResponse {
+        ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG)
     }
 
     async fn styles() -> impl IntoResponse {
@@ -507,9 +513,7 @@ mod server {
         props_script: &str,
         page_script: &str,
     ) -> String {
-        let mut body = body_inner;
-        body = body.replace(&format!("{UI_CRATE_DIR}/assets/icons.svg#"), "#");
-        body = body.replace(&format!("{UI_CRATE_DIR}#"), "#");
+        let body = body_inner;
         let script_tag = assets::script_tag();
         let shell_script = crate::wire_shell::shell_script();
         let menu_script = crate::wire_menu::menu_script();
@@ -520,7 +524,7 @@ mod server {
             format!("{props_script}\n{page_script}\n")
         };
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n<link rel=\"stylesheet\" href=\"/styles/search.css\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n<link rel=\"stylesheet\" href=\"/styles/search.css\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
         )
     }
 
