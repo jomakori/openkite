@@ -301,8 +301,5 @@ fn level_class(level: Level) -> String {
 }
 
 fn icon(name: &str) -> String {
-    format!(
-        "<svg class=\"icon\" aria-hidden=\"true\"><use href=\"{}/assets/icons.svg#i-{name}\"></use></svg>",
-        env!("CARGO_MANIFEST_DIR")
-    )
+    format!("<svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-{name}\"></use></svg>")
 }

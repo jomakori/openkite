@@ -214,3 +214,64 @@ async fn events_renders_the_console_shell() {
         "the empty state states the aggregation window: {body}"
     );
 }
+
+#[tokio::test]
+async fn favicon_serves_the_brand_mark() {
+    let response = test_router()
+        .oneshot(
+            Request::get("/favicon.svg")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/svg+xml"
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let svg = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        svg.contains("<svg"),
+        "favicon is not an svg document: {svg}"
+    );
+    assert!(
+        svg.contains("M16 3l11.5 10L16 28 4.5 13 16 3z"),
+        "favicon is not the kite mark"
+    );
+}
+
+/// The sprite is inlined into the served document, so icon references must be bare
+/// fragments. A build-machine path here means the browser 404s every glyph.
+#[tokio::test]
+async fn served_pages_reference_icons_by_fragment_only() {
+    let response = test_router()
+        .oneshot(
+            Request::get("/overview")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        !html.contains("icons.svg"),
+        "icon reference leaks a sprite path"
+    );
+    assert!(
+        !html.contains("CARGO_MANIFEST_DIR"),
+        "icon reference leaks a build path"
+    );
+    assert!(
+        html.contains("href=\"#i-kite\""),
+        "brand mark is not the kite glyph"
+    );
+    assert!(
+        html.contains("class=\"version\">v"),
+        "footer does not report a version at all"
+    );
+}
