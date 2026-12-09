@@ -73,8 +73,9 @@ impl Kinds {
 }
 
 /// A small cluster: three namespaces, two nodes, four deployments, six pods across the
-/// phases the console colours differently, two events, one ArgoCD application, two
-/// AppProjects and two repo connections.
+/// phases the console colours differently, two events, four ArgoCD applications across
+/// three projects (one degraded, one out of sync, one never synced), three AppProjects and
+/// two repo connections.
 pub fn scenario() -> Scenario {
     let kinds = Kinds::new();
     let mut scenario = Scenario::new()
@@ -257,10 +258,51 @@ pub fn scenario() -> Scenario {
         }),
     );
 
-    scenario = scenario.add(
-        &kinds.applications,
-        application("checkout", "Synced", "Healthy"),
-    );
+    // Four applications across three projects, seeded out of order so the grid's
+    // project-then-name sort is observable: one perfectly healthy, one out of sync, one
+    // degraded, and one that has never synced (empty `status.resources`).
+    for (name, project, revision, sync, health, resources) in [
+        (
+            "search",
+            "storefront",
+            "7b31f0a",
+            "Synced",
+            "Degraded",
+            &[
+                ("Deployment", "search", NAMESPACE, "Synced"),
+                ("StatefulSet", "search-index", NAMESPACE, "Synced"),
+            ][..],
+        ),
+        (
+            "checkout",
+            "checkout",
+            "1e0c4bd",
+            "Synced",
+            "Healthy",
+            &[
+                ("Deployment", "checkout", NAMESPACE, "Synced"),
+                ("Service", "checkout", NAMESPACE, "Synced"),
+                ("ConfigMap", "checkout-config", NAMESPACE, "Synced"),
+            ][..],
+        ),
+        (
+            "cart",
+            "storefront",
+            "7b31f0a",
+            "OutOfSync",
+            "Healthy",
+            &[
+                ("Deployment", "cart", NAMESPACE, "OutOfSync"),
+                ("Service", "cart", NAMESPACE, "Synced"),
+            ][..],
+        ),
+        ("sandbox", "practice", "-", "Synced", "Healthy", &[][..]),
+    ] {
+        scenario = scenario.add(
+            &kinds.applications,
+            application(name, project, revision, sync, health, resources),
+        );
+    }
 
     for (name, repos) in [
         ("checkout", vec!["https://github.com/jomakori/openkite"]),
@@ -268,6 +310,7 @@ pub fn scenario() -> Scenario {
             "storefront",
             vec!["https://github.com/jomakori/openkite-storefront"],
         ),
+        ("practice", vec!["https://github.com/jomakori/openkite"]),
     ] {
         scenario = scenario.add(&kinds.projects, project(name, repos));
     }
@@ -346,13 +389,29 @@ fn repository(name: &str, url: &str, repo_type: &str) -> Value {
     })
 }
 
-/// One ArgoCD application as the console's Argo panel reads it.
-fn application(name: &str, sync: &str, health: &str) -> Value {
+/// One ArgoCD application: its project, the revision it syncs to, and the objects the
+/// application manages (Argo CD reports those under `status.resources`). An application
+/// that has not synced yet carries an empty resource list.
+fn application(
+    name: &str,
+    project: &str,
+    revision: &str,
+    sync: &str,
+    health: &str,
+    resources: &[(&str, &str, &str, &str)],
+) -> Value {
+    let resources: Vec<Value> = resources
+        .iter()
+        .map(|(kind, name, namespace, status)| {
+            json!({ "kind": kind, "name": name, "namespace": namespace, "status": status })
+        })
+        .collect();
     json!({
         "apiVersion": "argoproj.io/v1alpha1",
         "kind": "Application",
         "metadata": {"name": format!("demo-{name}"), "namespace": "argocd"},
         "spec": {
+            "project": project,
             "source": {
                 "repoURL": "https://github.com/jomakori/openkite",
                 "targetRevision": "main",
@@ -361,8 +420,9 @@ fn application(name: &str, sync: &str, health: &str) -> Value {
             "destination": {"namespace": NAMESPACE},
         },
         "status": {
-            "sync": {"status": sync},
+            "sync": {"status": sync, "revision": revision},
             "health": {"status": health},
+            "resources": resources,
         },
     })
 }
