@@ -51,7 +51,7 @@ openkite-engine = { path = "../openkite-engine", version = "0.1.0" }
 openkite-engine-testkit = { path = "../openkite-engine-testkit", version = "0.1.0", optional = true }
 serde_yaml_ng.workspace = true
 tokio.workspace = true
-time = { version = "0.3.55", features = ["parsing"] }
+time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

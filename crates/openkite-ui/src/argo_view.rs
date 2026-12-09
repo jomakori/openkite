@@ -49,6 +49,8 @@ pub fn ArgoApplications(props: ArgoApplicationsProps) -> Element {
                                     th { "data-col": "project", "data-col-label": "Project", "Project" }
                                     th { "data-col": "sync", "data-col-label": "Sync", "Sync" }
                                     th { "data-col": "health", "data-col-label": "Health", "Health" }
+                                    th { "data-col": "repo", "data-col-label": "Repository", "Repository" }
+                                    th { "data-col": "age", "data-col-label": "Age", "Age" }
                                 }
                             }
                             tbody {
@@ -79,6 +81,16 @@ pub fn ArgoApplications(props: ArgoApplicationsProps) -> Element {
                                         }
                                         td { "data-label": "Health", "data-col": "health",
                                             span { class: "cell-value", StatusPill { value: app.health.clone() } }
+                                        }
+                                        td { "data-label": "Repository", "data-col": "repo",
+                                            span { class: "cell-value",
+                                                span { class: "mono", "{app.repository}" }
+                                            }
+                                        }
+                                        td { "data-label": "Age", "data-col": "age",
+                                            span { class: "cell-value",
+                                                span { class: "muted mono", "{app.age}" }
+                                            }
                                         }
                                     }
                                 }
