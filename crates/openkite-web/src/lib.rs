@@ -1,7 +1,6 @@
 //! Browser shell: axum server that server-renders the openkite-ui console from
 //! live cluster data (see `live.rs` for the cluster adapter).
 
-pub mod argo_page;
 pub mod dock_live;
 mod shell_root;
 pub mod table_page;
@@ -67,13 +66,11 @@ mod server {
         build_nav, entry_for_path, AppShell, CatalogueKind, Connection, Counts, Overview, VIEWS,
     };
 
-    use crate::argo_page::{ArgoAppPage, ArgoAppPageProps, ArgoGridPage, ArgoGridPageProps};
     use crate::assets;
     use crate::dock_live::{DockLive, DockTarget};
     use crate::wire;
     use crate::wire_overview;
     use crate::Live;
-    use openkite_ui::argo;
 
     /// Version baked in at build time; the release workflow passes the git tag.
     const BUILD_VERSION: &str = match option_env!("OPENKITE_VERSION") {
@@ -110,8 +107,6 @@ mod server {
             .route("/overview", get(overview))
             .route("/table", get(table))
             .route("/events", get(events))
-            .route("/argocd", get(argocd_page))
-            .route("/argocd/applications/{name}", get(argo_application_page))
             .route("/{group}/{kind}", get(kind_page))
             .route("/styles/console.css", get(styles))
             .route("/styles/charts.css", get(chart_styles))
@@ -256,100 +251,6 @@ mod server {
             Counts::new(),
         )
         .await
-    }
-
-    /// `/argocd` is the Argo CD applications grid: every `Application` the apiserver serves,
-    /// grouped by project, sync and health in the columns. The objects are read through
-    /// discovery (`Live::objects_for`), so no Argo CD API is involved and a cluster without
-    /// the CRD renders the degraded note instead of an error page.
-    async fn argocd_page(State(state): State<AppState>) -> Response {
-        let found = state.live.objects_for(argo::APPLICATIONS, None).await;
-        let apps = argo::applications(&found.objects);
-        render_argo_grid(&state, apps, found.degraded).await
-    }
-
-    /// One application's drilldown, addressed by name. The list is already read for the
-    /// grid, so the page never issues a second, differently-scoped request.
-    async fn argo_application_page(
-        State(state): State<AppState>,
-        Path(name): Path<String>,
-    ) -> Response {
-        let found = state.live.objects_for(argo::APPLICATIONS, None).await;
-        let apps = argo::applications(&found.objects);
-        let total = apps.len();
-        let Some(app) = apps.into_iter().find(|app| app.name == name) else {
-            return not_found().await.into_response();
-        };
-        render_argo_app(&state, app, total).await
-    }
-
-    /// The grid document: the applications grouped by project, inside the shared shell.
-    async fn render_argo_grid(
-        state: &AppState,
-        apps: Vec<argo::ArgoApplication>,
-        degraded: Option<String>,
-    ) -> Response {
-        let kinds = state.live.catalogue_kinds().await;
-        let connection = state.live.connection();
-        let cluster = state.live.cluster();
-        let counts = Counts::new().with(argo::APPLICATIONS, apps.len());
-        let groups = argo::group_by_project(apps);
-        let mut dom = VirtualDom::new_with_props(
-            ArgoGridPage,
-            ArgoGridPageProps {
-                groups,
-                kinds: kinds.clone(),
-                cluster: cluster.clone(),
-                connection,
-                counts: counts.clone(),
-                degraded,
-            },
-        );
-        dom.rebuild_in_place();
-        let props_script = wire::props_script(&wire::shell_props(
-            &counts, &kinds, "/argocd", cluster, connection,
-        ));
-        Html(html_document(
-            "openkite · Argo CD",
-            dioxus_ssr::render(&dom),
-            &props_script,
-            "",
-        ))
-        .into_response()
-    }
-
-    /// The drilldown document. `total` keeps the sidebar's Applications badge honest: it
-    /// counts every application, not the one this page is about.
-    async fn render_argo_app(
-        state: &AppState,
-        app: argo::ArgoApplication,
-        total: usize,
-    ) -> Response {
-        let kinds = state.live.catalogue_kinds().await;
-        let connection = state.live.connection();
-        let cluster = state.live.cluster();
-        let counts = Counts::new().with(argo::APPLICATIONS, total);
-        let mut dom = VirtualDom::new_with_props(
-            ArgoAppPage,
-            ArgoAppPageProps {
-                app,
-                kinds: kinds.clone(),
-                cluster: cluster.clone(),
-                connection,
-                counts: counts.clone(),
-            },
-        );
-        dom.rebuild_in_place();
-        let props_script = wire::props_script(&wire::shell_props(
-            &counts, &kinds, "/argocd", cluster, connection,
-        ));
-        Html(html_document(
-            "openkite · Argo CD",
-            dioxus_ssr::render(&dom),
-            &props_script,
-            "",
-        ))
-        .into_response()
     }
 
     async fn not_found() -> impl IntoResponse {
@@ -563,9 +464,9 @@ mod server {
         )
     }
 
-    /// Loads one kind's rows and renders the shared table page. `/table`, `/{group}/{kind}`
-    /// and `/argocd` all come through here, so both surfaces emit the same payload and the
-    /// same hydrated components.
+    /// Loads one kind's rows and renders the shared table page. `/table` and `/{group}/{kind}`
+    /// both come through here, so both surfaces emit the same payload and the same hydrated
+    /// components.
     async fn kind_view(
         state: &AppState,
         path: String,

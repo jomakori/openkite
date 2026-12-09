@@ -414,7 +414,9 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         Icon { name: "workloads" }
                         span { "Workloads" }
                     }
-                    a { class: tab_class(active_path.starts_with("/argocd"), " argo"), href: "/argocd",
+                    // Argo CD Applications are a custom resource now, so the tab is a shortcut
+                    // into the kind page the sidebar links to, not a route of their own.
+                    a { class: tab_class(active_path == APPLICATIONS_PATH, " argo"), href: APPLICATIONS_PATH,
                         Icon { name: "argo" }
                         span { "Argo CD" }
                     }
@@ -543,6 +545,10 @@ fn is_workloads(active_path: &str) -> bool {
     active_path == "/table" || active_path.starts_with("/workloads")
 }
 
+/// The mobile tab's target: the Argo CD Applications kind page, which the sidebar reaches
+/// through the same catalogue path (`nav::entry_path`). A test keeps the two in step.
+const APPLICATIONS_PATH: &str = "/custom-resources/applications";
+
 /// Class for one mobile tab: `bottom-tab` plus `active` when it names the current view.
 fn tab_class(active: bool, extra: &str) -> String {
     if active {
@@ -564,7 +570,16 @@ mod tests {
         assert!(is_workloads("/table"));
         assert!(!is_workloads("/overview"));
         assert!(!is_workloads("/cluster/events"));
-        assert!(!is_workloads("/argocd"));
+        assert!(!is_workloads(APPLICATIONS_PATH));
+    }
+
+    #[test]
+    fn the_argo_tab_targets_the_applications_kind_page() {
+        assert_eq!(
+            APPLICATIONS_PATH,
+            crate::nav::entry_path("Custom Resources", "applications"),
+            "the mobile tab drifted from the sidebar's catalogue path"
+        );
     }
 
     #[test]

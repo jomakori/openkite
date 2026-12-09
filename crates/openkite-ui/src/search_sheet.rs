@@ -709,12 +709,17 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_nav_entry_is_not_indexed() {
-        // `Projects` and `Repositories` are the nav tree's "soon" rows.
-        for query in ["projects", "repositories"] {
+    fn argo_kinds_are_indexed_under_custom_resources() {
+        // The Argo CD kinds are ordinary nav entries now, so the sheet routes them to the
+        // generic custom-resource pages instead of hiding them as "soon" rows.
+        for (query, href) in [
+            ("applicationsets", "/custom-resources/applicationsets"),
+            ("appprojects", "/custom-resources/appprojects"),
+        ] {
+            let rows = searched(query).rows();
             assert!(
-                searched(query).rows().is_empty(),
-                "`{query}` is disabled but indexed: {:?}",
+                rows.iter().any(|row| row.href == href),
+                "`{query}` is not indexed at {href}: {:?}",
                 titles(&searched(query))
             );
         }
