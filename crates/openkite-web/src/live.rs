@@ -744,7 +744,12 @@ impl Live {
                     .filter_map(|item| serde_json::to_value(item).ok())
                     .collect();
                 KindRows {
-                    rows: crate::kinds::rows_from_objects(&objects, &columns, now_secs()),
+                    rows: crate::kinds::rows_from_objects(
+                        &objects,
+                        &columns,
+                        &entry.kind,
+                        now_secs(),
+                    ),
                     columns: crate::kinds::columns_from_printer_columns(&columns),
                     degraded: None,
                 }

@@ -311,3 +311,74 @@ pub fn project_metadata_only(meta: &ObjectMeta, kind: &str) -> Row {
         status: RowStatus::Metadata,
     }
 }
+
+/// A resource map (`{"cpu": "2", "pods": "6"}`) as readable `cpu=2, pods=6`.
+///
+/// The generic printer-column resolver can only render a map as raw JSON, which is not a
+/// table cell; quantities keep their own units because Kubernetes never normalises them.
+fn resource_map(value: Option<&serde_json::Value>) -> Option<String> {
+    let map = value?.as_object()?;
+    let mut pairs: Vec<String> = map
+        .iter()
+        .map(|(key, value)| format!("{key}={}", scalar(value)))
+        .collect();
+    pairs.sort();
+    Some(pairs.join(", "))
+}
+
+/// One JSON scalar as text; nested structures keep their JSON rather than vanishing.
+fn scalar(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => "-".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// A cell that reads better than the apiserver's own `additionalPrinterColumns` JSONPath.
+///
+/// Some kinds declare a column whose path lands on a map or on an array of maps
+/// (ResourceQuota's `hard`/`used`, LimitRange's `type`/`max`); a plain JSONPath renders
+/// those as raw JSON, so the row is worse than the server's own `kubectl` output. Only
+/// those (kind, column) pairs are matched here — every other kind reaches the table
+/// through discovery alone, with no code naming it.
+///
+/// `column` is the printer column's display name exactly as declared. Returns `None` when
+/// nothing improves on the declared path, so the caller keeps the generic resolution.
+pub fn projected_cell(kind: &str, column: &str, object: &serde_json::Value) -> Option<String> {
+    match kind {
+        "ResourceQuota" => project_resource_quota(column, object),
+        "LimitRange" => project_limit_range(column, object),
+        _ => None,
+    }
+}
+
+/// ResourceQuota's `Request`/`Limit` columns point at `status.used`/`status.hard`.
+fn project_resource_quota(column: &str, object: &serde_json::Value) -> Option<String> {
+    match column {
+        "Request" => resource_map(object.pointer("/status/used")),
+        "Limit" => resource_map(object.pointer("/status/hard")),
+        _ => None,
+    }
+}
+
+/// LimitRange's `Type` column reads only `limits[0]`, hiding the range's other entries;
+/// `Max` lands on a map. Both are rendered from the whole `spec.limits` list.
+fn project_limit_range(column: &str, object: &serde_json::Value) -> Option<String> {
+    let limits = object.pointer("/spec/limits")?.as_array()?;
+    match column {
+        "Type" => {
+            let types: Vec<&str> = limits
+                .iter()
+                .filter_map(|limit| limit.get("type")?.as_str())
+                .collect();
+            if types.is_empty() {
+                None
+            } else {
+                Some(types.join(", "))
+            }
+        }
+        "Max" => resource_map(limits.first()?.get("max")),
+        _ => None,
+    }
+}

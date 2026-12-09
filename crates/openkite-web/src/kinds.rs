@@ -113,7 +113,16 @@ pub fn columns_from_printer_columns(columns: &[PrinterColumn]) -> Vec<ColumnView
 /// `metadata.name`, `namespace` is `metadata.namespace` (`None` for cluster-scoped
 /// kinds), and each cell is resolved from the matching printer column's jsonPath. A
 /// column whose path is empty or fails to resolve renders as `-`.
-pub fn rows_from_objects(objects: &[Value], columns: &[PrinterColumn], now_secs: i64) -> Vec<Row> {
+///
+/// A column whose declared path would only produce raw JSON (a map or an array of maps)
+/// is handed to the engine's per-kind projection first; kinds with no projection fall
+/// through to the generic resolution untouched.
+pub fn rows_from_objects(
+    objects: &[Value],
+    columns: &[PrinterColumn],
+    kind: &str,
+    now_secs: i64,
+) -> Vec<Row> {
     objects
         .iter()
         .map(|obj| {
@@ -126,16 +135,20 @@ pub fn rows_from_objects(objects: &[Value], columns: &[PrinterColumn], now_secs:
             row.namespace = cell(obj, "metadata.namespace");
 
             for column in columns {
-                let value = if column.json_path.is_empty() {
-                    "-".to_string()
-                } else {
-                    let raw = cell(obj, &column.json_path).unwrap_or_else(|| "-".to_string());
-                    if column.column_type == "date" {
-                        age_from_timestamp(&raw, now_secs)
-                    } else {
-                        raw
-                    }
-                };
+                let value =
+                    match openkite_engine::projection::projected_cell(kind, &column.name, obj) {
+                        Some(projected) => projected,
+                        None if column.json_path.is_empty() => "-".to_string(),
+                        None => {
+                            let raw =
+                                cell(obj, &column.json_path).unwrap_or_else(|| "-".to_string());
+                            if column.column_type == "date" {
+                                age_from_timestamp(&raw, now_secs)
+                            } else {
+                                raw
+                            }
+                        }
+                    };
                 row.cells.insert(column_id(&column.name), value);
             }
 
@@ -208,7 +221,7 @@ mod tests {
             printer_column("Empty", ""),
         ];
 
-        let rows = rows_from_objects(&objects, &columns, 1_800_000_000);
+        let rows = rows_from_objects(&objects, &columns, "Pod", 1_800_000_000);
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.id, "abc-123");
@@ -225,7 +238,7 @@ mod tests {
         })];
         let columns: Vec<PrinterColumn> = vec![];
 
-        let rows = rows_from_objects(&objects, &columns, 1_800_000_000);
+        let rows = rows_from_objects(&objects, &columns, "Namespace", 1_800_000_000);
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.id, "default");
