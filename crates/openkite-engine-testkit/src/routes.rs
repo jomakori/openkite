@@ -30,7 +30,7 @@ pub(crate) fn router(store: Arc<Store>) -> Router {
         .route("/api/{version}/{plural}", get(list_core))
         .route(
             "/api/{version}/namespaces/{namespace}/{plural}",
-            get(list_core_namespaced),
+            get(list_core_namespaced).post(create_core),
         )
         .route(
             "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
@@ -251,14 +251,35 @@ async fn create_group(
     Path((group, version, namespace, plural)): Path<(String, String, String, String)>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !has_resource(&store, &group, &version, &plural) {
-        return status::not_found(&group, &version, &plural);
+    create_namespaced(&store, &group, &version, &namespace, &plural, body)
+}
+
+/// Accepts a create for a core-group namespaced resource (for example a Secret), the
+/// path Helm release rollbacks write to.
+async fn create_core(
+    State(store): State<Arc<Store>>,
+    Path((version, namespace, plural)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    create_namespaced(&store, "", &version, &namespace, &plural, body)
+}
+
+fn create_namespaced(
+    store: &Store,
+    group: &str,
+    version: &str,
+    namespace: &str,
+    plural: &str,
+    body: Value,
+) -> Response {
+    if !has_resource(store, group, version, plural) {
+        return status::not_found(group, version, plural);
     }
     let mut object = body;
     if object.pointer("/metadata/namespace").is_none() {
         object["metadata"]["namespace"] = json!(namespace);
     }
-    let created = store.apply(&gvk(&group, &version, &plural), Event::Added, object);
+    let created = store.apply(&gvk(group, version, plural), Event::Added, object);
     (axum::http::StatusCode::CREATED, Json(created)).into_response()
 }
 

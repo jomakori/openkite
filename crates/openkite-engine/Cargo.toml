@@ -18,6 +18,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 futures-util.workspace = true
+base64.workspace = true
+flate2.workspace = true
+serde_yaml_ng.workspace = true
 
 [dev-dependencies]
 openkite-engine-testkit = { path = "../openkite-engine-testkit" }
