@@ -2,6 +2,7 @@
 pub mod core_kinds;
 pub mod demo;
 mod discovery;
+pub mod gateway_kinds;
 pub mod helm;
 mod routes;
 mod status;
