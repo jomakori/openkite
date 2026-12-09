@@ -43,25 +43,64 @@ fn bool_at(values: &Value, path: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// One field's label row: name plus, when required, a visible `(required)` marker that
-/// reads back under OCR without any new CSS class.
-fn label(field: &Field, path: &str) -> Element {
-    rsx! {
-        label { class: "mono muted", r#for: "{path}",
-            "{field.name}"
-            if field.required {
-                " (required)"
-            }
-        }
-    }
-}
-
 fn bounds_hint(minimum: Option<f64>, maximum: Option<f64>) -> Option<String> {
     match (minimum, maximum) {
         (Some(min), Some(max)) => Some(format!("{min}–{max}")),
         (Some(min), None) => Some(format!("≥ {min}")),
         (None, Some(max)) => Some(format!("≤ {max}")),
         (None, None) => None,
+    }
+}
+
+/// Typed text to the number the schema declares. Integers stay integers: a round trip
+/// through f64 would store 3 as 3.0, echo "3.0" back, and hand an int-or-string field a
+/// float token that the apiserver rejects.
+fn parse_number(text: &str, integer: bool) -> Option<serde_json::Number> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if integer {
+        text.parse::<i64>().ok().map(serde_json::Number::from)
+    } else {
+        text.parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+    }
+}
+
+/// A number input together with its bounds. `integer` decides whether typed text becomes a
+/// JSON integer or a float, because those are different tokens to the apiserver.
+fn number_control(
+    integer: bool,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    values: &Value,
+    path: &str,
+    on_change: EventHandler<Change>,
+) -> Element {
+    let current = text_at(values, path);
+    let hint = bounds_hint(minimum, maximum);
+    rsx! {
+        input {
+            r#type: "number",
+            id: "{path}",
+            value: "{current}",
+            min: minimum.map(|value| value.to_string()),
+            max: maximum.map(|value| value.to_string()),
+            oninput: {
+                let path = path.to_owned();
+                move |event| {
+                    let text = event.value();
+                    let value = parse_number(&text, integer)
+                        .map_or(Value::String(text), Value::Number);
+                    on_change.call(Change::Set { path: path.clone(), value });
+                }
+            },
+        }
+        if let Some(hint) = hint {
+            span { class: "muted", "{hint}" }
+        }
     }
 }
 
@@ -86,7 +125,6 @@ fn control(
             let current = text_at(values, path);
             rsx! {
                 input {
-                    class: "input",
                     id: "{path}",
                     value: "{current}",
                     oninput: {
@@ -103,7 +141,6 @@ fn control(
             let current = text_at(values, path);
             rsx! {
                 select {
-                    class: "input",
                     id: "{path}",
                     value: "{current}",
                     onchange: {
@@ -137,31 +174,11 @@ fn control(
                 }
             }
         }
-        FieldKind::Integer { minimum, maximum } | FieldKind::Number { minimum, maximum } => {
-            let current = text_at(values, path);
-            let hint = bounds_hint(*minimum, *maximum);
-            rsx! {
-                input {
-                    class: "input mono",
-                    r#type: "number",
-                    id: "{path}",
-                    value: "{current}",
-                    min: minimum.map(|value| value.to_string()),
-                    max: maximum.map(|value| value.to_string()),
-                    oninput: {
-                        let path = path.to_owned();
-                        move |event| {
-                            let text = event.value();
-                            let parsed = text.parse::<f64>().ok().and_then(serde_json::Number::from_f64);
-                            let value = parsed.map_or(Value::String(text), Value::Number);
-                            on_change.call(Change::Set { path: path.clone(), value });
-                        }
-                    },
-                }
-                if let Some(hint) = hint {
-                    span { class: "muted", "{hint}" }
-                }
-            }
+        FieldKind::Integer { minimum, maximum } => {
+            number_control(true, *minimum, *maximum, values, path, on_change)
+        }
+        FieldKind::Number { minimum, maximum } => {
+            number_control(false, *minimum, *maximum, values, path, on_change)
         }
         FieldKind::IntOrString => {
             // `.seg` is the segmented block the console already ships; the pressed side
@@ -201,25 +218,24 @@ fn control(
                             "string"
                         }
                     }
-                    input {
-                        class: "input mono",
-                        id: "{path}",
-                        value: "{current}",
-                        oninput: {
-                            let path = path.to_owned();
-                            move |event| {
-                                let text = event.value();
-                                let value = if numeric {
-                                    text.parse::<f64>()
-                                        .ok()
-                                        .and_then(serde_json::Number::from_f64)
-                                        .map_or(Value::String(text), Value::Number)
-                                } else {
-                                    Value::String(text)
-                                };
-                                on_change.call(Change::Set { path: path.clone(), value });
-                            }
-                        },
+                    label { class: "field",
+                        input {
+                            id: "{path}",
+                            value: "{current}",
+                            oninput: {
+                                let path = path.to_owned();
+                                move |event| {
+                                    let text = event.value();
+                                    let value = if numeric {
+                                        parse_number(&text, true)
+                                            .map_or(Value::String(text), Value::Number)
+                                    } else {
+                                        Value::String(text)
+                                    };
+                                    on_change.call(Change::Set { path: path.clone(), value });
+                                }
+                            },
+                        }
                     }
                 }
             }
@@ -230,7 +246,7 @@ fn control(
                 .unwrap_or_default();
             rsx! {
                 textarea {
-                    class: "input mono",
+                    class: "yaml-ed mono",
                     id: "{path}",
                     value: "{current}",
                     oninput: {
@@ -304,27 +320,30 @@ fn control(
                     ul { class: "set-list",
                         for key in keys {
                             li { class: "set-item", key: "{key}",
-                                input {
-                                    class: "input mono",
-                                    "data-map-key": "{key}",
-                                    value: "{key}",
-                                    onchange: {
-                                        let path = path.to_owned();
-                                        let from = key.clone();
-                                        move |event| on_change.call(Change::RenameEntry {
-                                            path: path.clone(),
-                                            from: from.clone(),
-                                            to: event.value(),
-                                        })
-                                    },
+                                label { class: "field",
+                                    input {
+                                        "data-map-key": "{key}",
+                                        value: "{key}",
+                                        onchange: {
+                                            let path = path.to_owned();
+                                            let from = key.clone();
+                                            move |event| on_change.call(Change::RenameEntry {
+                                                path: path.clone(),
+                                                from: from.clone(),
+                                                to: event.value(),
+                                            })
+                                        },
+                                    }
                                 }
-                                {control(
-                                    value_kind,
-                                    &key,
-                                    &entry_path(path, &key),
-                                    values,
-                                    on_change,
-                                )}
+                                label { class: "field",
+                                    {control(
+                                        value_kind,
+                                        &key,
+                                        &entry_path(path, &key),
+                                        values,
+                                        on_change,
+                                    )}
+                                }
                             }
                         }
                     }
@@ -360,7 +379,9 @@ fn row_control(
             {fields_view(nested, &row_path, values, on_change)}
         },
         other => rsx! {
-            {control(other, name, &row_path, values, on_change)}
+            label { class: "field",
+                {control(other, name, &row_path, values, on_change)}
+            }
         },
     }
 }
@@ -382,12 +403,19 @@ fn fields_view(
                     format!("{base}.{}", field.name)
                 };
                 rsx! {
-                    div { class: "set-row", key: "{path}",
-                        {label(field, &path)}
-                        {control(&field.kind, &field.name, &path, values, on_change)}
-                        if let Some(description) = &field.description {
-                            span { class: "muted", "{description}" }
+                    label {
+                        class: if matches!(field.kind, FieldKind::Boolean) { "set-row" } else { "field" },
+                        key: "{path}",
+                        span { class: "mono muted",
+                            "{field.name}"
+                            if field.required {
+                                " (required)"
+                            }
                         }
+                        {control(&field.kind, &field.name, &path, values, on_change)}
+                    }
+                    if let Some(description) = &field.description {
+                        span { class: "muted", "{description}" }
                     }
                 }
             }
@@ -401,19 +429,17 @@ fn identity_view(form: &FormState, on_change: EventHandler<Change>) -> Element {
     let namespace = form.namespace.clone().unwrap_or_default();
     rsx! {
         div { class: "set-group", "data-field": "identity",
-            div { class: "set-row",
-                label { class: "mono muted", r#for: "meta-name", "Name (required)" }
+            label { class: "field",
+                span { class: "mono muted", "Name (required)" }
                 input {
-                    class: "input mono",
                     id: "meta-name",
                     value: "{form.name}",
                     oninput: move |event| on_change.call(Change::Name(event.value())),
                 }
             }
-            div { class: "set-row",
-                label { class: "mono muted", r#for: "meta-namespace", "Namespace" }
+            label { class: "field",
+                span { class: "mono muted", "Namespace" }
                 input {
-                    class: "input mono",
                     id: "meta-namespace",
                     value: "{namespace}",
                     placeholder: "default",
@@ -432,9 +458,9 @@ pub fn SchemaForm(props: SchemaFormProps) -> Element {
     let ready = form.can_submit();
 
     rsx! {
-        section { class: "yaml-editor", "data-surface": "schema-form",
+        section { class: "panel", "data-surface": "schema-form",
             header { class: "inspector-header",
-                h2 { class: "insp-title", "New resource" }
+                h2 { "New resource" }
                 span { class: "mono muted", "{props.title}" }
                 button {
                     r#type: "button",
