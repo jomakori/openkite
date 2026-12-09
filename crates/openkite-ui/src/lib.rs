@@ -37,6 +37,8 @@ pub mod palette;
 pub mod palette_view;
 pub mod portforward;
 pub mod portforward_view;
+pub mod schema_form;
+pub mod schema_form_view;
 pub mod search_sheet;
 pub mod search_sheet_view;
 pub mod settings;
