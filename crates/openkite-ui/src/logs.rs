@@ -8,6 +8,8 @@
 use std::collections::VecDeque;
 
 use crate::term::{TermAction, TermPane};
+use crate::terminal::TerminalSession;
+use crate::terminal_view::TerminalAction;
 
 /// Severity parsed out of the line's own text; drives the colour of the level column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -289,6 +291,15 @@ pub enum DockTab {
     Terminal,
 }
 
+/// One request the shell pane produced and the caller still has to put on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellCall {
+    /// Raw keystrokes for `POST /api/shell/{id}/input`.
+    Input { id: String, data: String },
+    /// A settled pty size for `POST /api/shell/{id}/resize`.
+    Resize { id: String, cols: u16, rows: u16 },
+}
+
 /// What a dock control asks the caller to change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DockAction {
@@ -311,6 +322,8 @@ pub enum DockAction {
     ShowTerminal,
     /// A terminal control intent.
     Term(TermAction),
+    /// A shell-session control intent from the real terminal pane.
+    Shell(TerminalAction),
 }
 
 /// The dock: one or two panes plus the state that decides which of them is being edited.
@@ -326,6 +339,14 @@ pub struct LogDock {
     pub tab: DockTab,
     /// The terminal pane, independent of the log panes' focus.
     pub term: TermPane,
+    /// The live shell session behind the terminal tab, once the caller has created one.
+    pub shell: Option<TerminalSession>,
+    /// Server id of that session; the caller streams, feeds and deletes it by this.
+    pub shell_id: Option<String>,
+    /// Ids whose session is over and that the caller still has to delete.
+    pub shell_done: Vec<String>,
+    /// Input and resize calls the pane produced and the caller has not sent yet.
+    pub shell_calls: Vec<ShellCall>,
 }
 
 impl LogDock {
@@ -342,6 +363,67 @@ impl LogDock {
     /// Re-derives the terminal prompt after the console switches context or namespace.
     pub fn set_context(&mut self, context: &str, namespace: &str) {
         self.term.set_prompt(format!("{context}:{namespace}$"));
+    }
+
+    /// Adopts a session the caller just created, ending any previous one.
+    pub fn start_shell(&mut self, id: impl Into<String>, session: TerminalSession) {
+        self.end_shell();
+        self.shell_id = Some(id.into());
+        self.shell = Some(session);
+    }
+
+    /// Ends the shell session and queues its id for deletion.
+    ///
+    /// Closing the tab, closing the dock and switching target all funnel through here so a
+    /// server-side session is never left running with no pane behind it.
+    pub fn end_shell(&mut self) {
+        if let Some(id) = self.shell_id.take() {
+            self.shell_done.push(id);
+        }
+        self.shell = None;
+        self.shell_calls.clear();
+    }
+
+    /// Drains the requests the pane produced since the last call.
+    pub fn take_shell_calls(&mut self) -> Vec<ShellCall> {
+        std::mem::take(&mut self.shell_calls)
+    }
+
+    /// Drains the session ids the caller still has to delete.
+    pub fn take_shell_done(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.shell_done)
+    }
+
+    /// Applies one shell-pane intent, queueing whatever it produced for the caller.
+    fn apply_shell(&mut self, action: TerminalAction) -> bool {
+        if action == TerminalAction::Detach {
+            let had = self.shell.is_some();
+            self.end_shell();
+            return had;
+        }
+        let Some(id) = self.shell_id.clone() else {
+            return false;
+        };
+        let Some(session) = self.shell.as_mut() else {
+            return false;
+        };
+        match action {
+            TerminalAction::Submit(typed) => match session.input(&typed, true) {
+                Some(data) => {
+                    self.shell_calls.push(ShellCall::Input { id, data });
+                    true
+                }
+                None => false,
+            },
+            TerminalAction::Resize(cols, rows) => match session.request_size(cols, rows) {
+                Some((cols, rows)) => {
+                    self.shell_calls.push(ShellCall::Resize { id, cols, rows });
+                    true
+                }
+                None => false,
+            },
+            TerminalAction::Detach => false,
+        }
     }
 
     /// Switches the dock body, returning whether the visible surface changed.
@@ -459,6 +541,7 @@ impl LogDock {
                 return self.show_tab(DockTab::Terminal) || !was_open;
             }
             DockAction::Term(term) => return self.term.apply(term),
+            DockAction::Shell(shell) => return self.apply_shell(shell),
             _ => {}
         }
         let Some(pane) = self.focused_pane_mut() else {
@@ -481,6 +564,7 @@ impl LogDock {
             | DockAction::ShowLogs
             | DockAction::ShowTerminal
             | DockAction::Term(_)
+            | DockAction::Shell(_)
             | DockAction::PickPod(_) => unreachable!("handled above"),
         }
         true

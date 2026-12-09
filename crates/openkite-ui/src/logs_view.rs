@@ -6,7 +6,7 @@
 use dioxus::prelude::*;
 
 use crate::logs::{DockAction, DockTab, Level, LogDock, LogPane};
-use crate::term_view::TerminalPane;
+use crate::terminal_view::Terminal;
 use crate::{HostCapabilities, HostCapability, HostFeature};
 
 /// Props for [`Dock`].
@@ -50,6 +50,7 @@ pub fn Dock(props: DockProps) -> Element {
     let terminal = props.host.capability(HostFeature::Terminal);
     let can_terminal = terminal.is_available();
     let problems: usize = dock.panes.iter().map(|pane| pane.problems()).sum();
+    let shell = dock.shell.clone();
 
     rsx! {
         section {
@@ -139,13 +140,21 @@ pub fn Dock(props: DockProps) -> Element {
             // so the terminal is still part of the served page before anyone taps the Console tab.
             div { class: if split && dock.tab == DockTab::Logs { "dock-body split" } else { "dock-body" },
                 if dock.tab == DockTab::Terminal {
-                    if can_terminal {
-                        TerminalPane {
-                            pane: dock.term.clone(),
-                            on_action: move |term| action.call(DockAction::Term(term)),
+                    if !can_terminal {
+                        {terminal_unavailable(terminal)}
+                    } else if let Some(session) = shell.clone() {
+                        Terminal {
+                            session,
+                            on_action: move |term| action.call(DockAction::Shell(term)),
                         }
                     } else {
-                        {terminal_unavailable(terminal)}
+                        div {
+                            class: "log-empty",
+                            role: "status",
+                            "aria-live": "polite",
+                            "data-testid": "term-idle",
+                            "opening a shell session…"
+                        }
                     }
                 } else {
                     for (at, pane) in dock.panes.iter().enumerate() {

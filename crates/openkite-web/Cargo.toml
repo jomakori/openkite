@@ -45,6 +45,9 @@ serde_json.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum.workspace = true
 dioxus-ssr = "=0.7.10"
+# The shell stream is a chunked HTTP body fed by an exec pump; `Body::from_stream` takes any
+# `Stream`, and `stream::unfold` over the output channel is the whole adapter.
+futures-util.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
 openkite-engine = { path = "../openkite-engine", version = "0.1.0" }

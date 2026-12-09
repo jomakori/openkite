@@ -209,7 +209,7 @@ impl PodExecSession {
     /// # Errors
     /// [`DriverError::ResizeNotSupported`] on a non-tty session and
     /// [`DriverError::ResizeChannelClosed`] once the session has ended.
-    pub async fn resize(&self, width: u16, height: u16) -> Result<(), DriverError> {
+    pub async fn resize(&mut self, width: u16, height: u16) -> Result<(), DriverError> {
         let Some(sender) = self.resize.as_ref() else {
             return Err(DriverError::ResizeNotSupported);
         };

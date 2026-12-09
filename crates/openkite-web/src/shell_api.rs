@@ -1,0 +1,1471 @@
+//! Throwaway shell pods: create one, stream a terminal over chunked HTTP, reap it after a TTL.
+//!
+//! The console cannot exec a shell out of thin air, so this module makes the pod it needs: a
+//! single container running `alpine/k8s`, a service account bound to `cluster-admin` unless the
+//! deployment is restricted, and a TTL after which the janitor deletes it even if nobody came
+//! back. The terminal itself rides [`PodExecSession`], the same exec transport the dock terminal
+//! uses, and reaches the browser as a chunked HTTP body — the shell has no websocket feature, so
+//! input arrives as separate POSTs into the live session instead.
+//!
+//! Every failure the caller can act on (bad image, image pull failure, unschedulable pod, expired
+//! or unknown session) is an error line or a JSON refusal, never a stream that hangs.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use k8s_openapi::api::core::v1::{ConfigMap, Container, Pod, PodSpec, ServiceAccount};
+use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleRef, Subject};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::jiff::Timestamp;
+use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::Client;
+use openkite_engine::driver::{PodExecRequest, PodExecSession};
+use openkite_engine::exec::ExecState;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, Mutex};
+
+use crate::Live;
+
+/// Label every shell pod carries; the janitor and the delete-on-close path only ever touch pods
+/// that have it, so a name that happens to start with the prefix is not enough.
+pub const SHELL_LABEL: (&str, &str) = ("app", "openkite-shell");
+
+/// Name prefix of a shell pod; the eight hex characters after it are the session id.
+pub const POD_PREFIX: &str = "openkite-shell-";
+
+/// Service account a shell pod runs as.
+pub const SERVICE_ACCOUNT: &str = "openkite-shell";
+
+/// Cluster-scoped binding that gives that account its kubectl reach.
+pub const CLUSTER_ADMIN_BINDING: &str = "openkite-shell-cluster-admin";
+
+/// ConfigMap the console reads and writes settings through.
+pub const SETTINGS_CONFIGMAP: &str = "openkite-shell-settings";
+
+/// Pinned default: `latest` and untagged references are refused, so the default has to be pinned
+/// too or the console would reject its own manifest.
+pub const DEFAULT_IMAGE: &str = "alpine/k8s:1.31.13";
+
+/// Default lifetime of one shell pod.
+pub const DEFAULT_TTL_SECONDS: u64 = 3600;
+
+/// Bounds a settings write may move the TTL between.
+pub const MIN_TTL_SECONDS: u64 = 60;
+pub const MAX_TTL_SECONDS: u64 = 86_400;
+
+/// How long `POST /api/shell` waits for the pod to report Ready before it gives up and deletes it.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Poll interval while waiting for Ready, and while draining exec output.
+const POLL: Duration = Duration::from_millis(20);
+
+/// How often the janitor lists shell pods.
+const JANITOR_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Output chunks buffered toward one HTTP stream before the pump waits for the client.
+const STREAM_QUEUE: usize = 64;
+
+// ---------------------------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------------------------
+
+/// What a shell pod is made of, and whether it gets cluster-admin.
+///
+/// Seeded from `OPENKITE_SHELL_IMAGE` / `_NAMESPACE` / `_ADMIN` / `_TTL`, then overlaid by the
+/// `openkite-shell-settings` ConfigMap, so a running console can be retuned without a redeploy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellSettings {
+    pub image: String,
+    pub namespace: String,
+    /// `false` is the restricted mode: the shell pod gets its service account but no
+    /// ClusterRoleBinding, so it can only do what that account's namespaced RBAC allows.
+    pub admin: bool,
+    pub ttl_seconds: u64,
+}
+
+impl Default for ShellSettings {
+    fn default() -> Self {
+        Self {
+            image: DEFAULT_IMAGE.to_owned(),
+            namespace: "default".to_owned(),
+            admin: true,
+            ttl_seconds: DEFAULT_TTL_SECONDS,
+        }
+    }
+}
+
+impl ShellSettings {
+    /// Settings as the environment seeds them, before any ConfigMap overlay.
+    ///
+    /// A bad image in the environment is not fatal to boot: the console keeps its pinned default
+    /// and logs why, because refusing to start over one env var helps nobody.
+    pub fn from_env() -> Self {
+        let mut settings = Self::default();
+        if let Some(image) = env_value("OPENKITE_SHELL_IMAGE") {
+            match validate_image(&image) {
+                Ok(()) => settings.image = image,
+                Err(reason) => {
+                    tracing::warn!(%image, %reason, "OPENKITE_SHELL_IMAGE ignored");
+                }
+            }
+        }
+        if let Some(namespace) = env_value("OPENKITE_SHELL_NAMESPACE") {
+            settings.namespace = namespace;
+        }
+        if let Some(admin) = env_value("OPENKITE_SHELL_ADMIN") {
+            settings.admin = matches!(
+                admin.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Some(ttl) = env_value("OPENKITE_SHELL_TTL").and_then(|ttl| ttl.parse::<u64>().ok()) {
+            settings.ttl_seconds = ttl.clamp(MIN_TTL_SECONDS, MAX_TTL_SECONDS);
+        }
+        settings
+    }
+
+    /// Applies a ConfigMap's data over these settings; unknown keys and unparsable values are
+    /// ignored so one bad field does not lose the rest.
+    #[must_use]
+    pub fn with_overlay(mut self, data: &BTreeMap<String, String>) -> Self {
+        if let Some(image) = data.get("image").map(String::as_str) {
+            match validate_image(image) {
+                Ok(()) => self.image = image.to_owned(),
+                Err(reason) => tracing::warn!(%image, %reason, "settings ConfigMap image ignored"),
+            }
+        }
+        if let Some(namespace) = data
+            .get("namespace")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|namespace| !namespace.is_empty())
+        {
+            self.namespace = namespace.to_owned();
+        }
+        if let Some(admin) = data.get("admin") {
+            self.admin = matches!(
+                admin.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Some(ttl) = data
+            .get("ttl_seconds")
+            .and_then(|ttl| ttl.trim().parse::<u64>().ok())
+        {
+            self.ttl_seconds = ttl.clamp(MIN_TTL_SECONDS, MAX_TTL_SECONDS);
+        }
+        self
+    }
+
+    /// The ConfigMap `data` these settings are stored as.
+    #[must_use]
+    pub fn to_map(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("admin".to_owned(), self.admin.to_string()),
+            ("image".to_owned(), self.image.clone()),
+            ("namespace".to_owned(), self.namespace.clone()),
+            ("ttl_seconds".to_owned(), self.ttl_seconds.to_string()),
+        ])
+    }
+
+    /// The pod lifetime as a duration.
+    #[must_use]
+    pub fn ttl(&self) -> Duration {
+        Duration::from_secs(self.ttl_seconds)
+    }
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Rejects an image reference that would resolve differently tomorrow.
+///
+/// Untagged references mean `latest`, and an explicit `latest` is the same thing said out loud;
+/// both make a shell pod that silently changes under the console's feet. A digest is accepted as
+/// the most specific pin there is.
+pub fn validate_image(image: &str) -> Result<(), String> {
+    let image = image.trim();
+    if image.is_empty() {
+        return Err("an image reference is required".to_owned());
+    }
+    if image.contains("@sha256:") {
+        return Ok(());
+    }
+    // A colon before the last slash is a registry port, not a tag.
+    let last = image.rsplit('/').next().unwrap_or(image);
+    match last.rsplit_once(':') {
+        Some((repository, tag)) if !repository.is_empty() && !tag.is_empty() => {
+            if tag.eq_ignore_ascii_case("latest") {
+                Err(format!(
+                    "image {image} is pinned to `latest`; pin a tag or digest"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(format!(
+            "image {image} has no tag; an untagged image resolves to `latest`"
+        )),
+    }
+}
+
+/// The namespace the settings ConfigMap lives in: the console's own namespace.
+fn console_namespace(settings: &ShellSettings) -> String {
+    env_value("OPENKITE_CONSOLE_NAMESPACE").unwrap_or_else(|| settings.namespace.clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Manifest
+// ---------------------------------------------------------------------------------------------
+
+/// A fresh session id: the pod name is the id, so a client only ever hands back one string.
+#[must_use]
+pub fn new_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut x = Timestamp::now().as_nanosecond() as u64 ^ NEXT.fetch_add(1, Ordering::Relaxed);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 29;
+    format!("{POD_PREFIX}{:08x}", x as u32)
+}
+
+/// Whether `id` is one this module minted: the prefix, then exactly eight hex characters.
+///
+/// Checked before any cluster call so a path segment cannot address an unrelated pod.
+#[must_use]
+pub fn is_shell_id(id: &str) -> bool {
+    id.strip_prefix(POD_PREFIX)
+        .is_some_and(|suffix| suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The pod that backs one shell session.
+///
+/// `command` keeps the container alive so it can be exec'd into; the browser's terminal opens a
+/// separate `sh` session over exec rather than owning this process.
+#[must_use]
+pub fn pod_manifest(settings: &ShellSettings, id: &str) -> Pod {
+    Pod {
+        metadata: ObjectMeta {
+            name: Some(id.to_owned()),
+            namespace: Some(settings.namespace.clone()),
+            labels: Some(BTreeMap::from([(
+                SHELL_LABEL.0.to_owned(),
+                SHELL_LABEL.1.to_owned(),
+            )])),
+            ..Default::default()
+        },
+        spec: Some(PodSpec {
+            containers: vec![Container {
+                name: "shell".to_owned(),
+                image: Some(settings.image.clone()),
+                command: Some(vec![
+                    "sh".to_owned(),
+                    "-lc".to_owned(),
+                    "while :; do sleep 3600; done".to_owned(),
+                ]),
+                stdin: Some(true),
+                tty: Some(true),
+                ..Default::default()
+            }],
+            service_account_name: Some(SERVICE_ACCOUNT.to_owned()),
+            // The shell exists to run `kubectl`, so the token has to be mounted; the pod is
+            // short-lived and deleted on close, which is what keeps that acceptable.
+            automount_service_account_token: Some(true),
+            restart_policy: Some("Never".to_owned()),
+            termination_grace_period_seconds: Some(0),
+            enable_service_links: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The service account, plus the cluster-admin binding unless this deployment is restricted.
+///
+/// A restricted console still creates the account (the pod names it) but no binding: it inherits
+/// nothing beyond what the cluster's default RBAC already grants a service account.
+pub struct ShellRbac {
+    pub service_account: ServiceAccount,
+    pub binding: Option<ClusterRoleBinding>,
+}
+
+#[must_use]
+pub fn rbac(settings: &ShellSettings) -> ShellRbac {
+    let service_account = ServiceAccount {
+        metadata: ObjectMeta {
+            name: Some(SERVICE_ACCOUNT.to_owned()),
+            namespace: Some(settings.namespace.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let binding = settings.admin.then(|| ClusterRoleBinding {
+        metadata: ObjectMeta {
+            name: Some(CLUSTER_ADMIN_BINDING.to_owned()),
+            ..Default::default()
+        },
+        role_ref: RoleRef {
+            api_group: Some("rbac.authorization.k8s.io".to_owned()),
+            kind: "ClusterRole".to_owned(),
+            name: "cluster-admin".to_owned(),
+        },
+        subjects: Some(vec![Subject {
+            kind: "ServiceAccount".to_owned(),
+            name: SERVICE_ACCOUNT.to_owned(),
+            namespace: Some(settings.namespace.clone()),
+            ..Default::default()
+        }]),
+    });
+    ShellRbac {
+        service_account,
+        binding,
+    }
+}
+
+/// Whether this pod is one of ours, by label rather than by name.
+#[must_use]
+pub fn is_shell_pod(pod: &Pod) -> bool {
+    let labelled = pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(SHELL_LABEL.0))
+        .is_some_and(|value| value == SHELL_LABEL.1);
+    let named = pod
+        .metadata
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(POD_PREFIX));
+    labelled && named
+}
+
+/// The shell pods that have outlived `ttl`, newest-first order irrelevant: the janitor's input.
+///
+/// Only labelled pods are considered and an unlabelled one never expires, so a foreign pod with a
+/// similar name can never be reaped by this predicate.
+#[must_use]
+pub fn expired_pods(pods: &[Pod], ttl: Duration, now: Timestamp) -> Vec<String> {
+    let ttl_nanos = ttl.as_nanos() as i128;
+    pods.iter()
+        .filter(|pod| is_shell_pod(pod))
+        .filter(|pod| {
+            let Some(created) = pod.metadata.creation_timestamp.as_ref() else {
+                // A pod with no creation time has no age to judge; deleting it would be a guess.
+                return false;
+            };
+            now.as_nanosecond() - created.0.as_nanosecond() > ttl_nanos
+        })
+        .filter_map(|pod| pod.metadata.name.clone())
+        .collect()
+}
+
+/// Deletes expired shell pods forever, once a minute, until the process exits.
+///
+/// Spawned once at boot by `main`/`serve`; a failed list is logged and retried on the next tick
+/// rather than ending the loop.
+pub fn spawn_janitor(
+    client: Client,
+    namespace: String,
+    ttl: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let api: Api<Pod> = Api::namespaced(client, &namespace);
+        let selector = format!("{}={}", SHELL_LABEL.0, SHELL_LABEL.1);
+        loop {
+            match api.list(&ListParams::default().labels(&selector)).await {
+                Ok(pods) => {
+                    for name in expired_pods(&pods.items, ttl, Timestamp::now()) {
+                        tracing::info!(%namespace, %name, "deleting an expired shell pod");
+                        if let Err(error) = api.delete(&name, &DeleteParams::default()).await {
+                            tracing::warn!(%name, %error, "expired shell pod not deleted");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%namespace, %error, "shell janitor could not list pods")
+                }
+            }
+            tokio::time::sleep(JANITOR_INTERVAL).await;
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------------------------
+
+/// One command the browser sends an open stream.
+#[derive(Debug)]
+enum ShellCommand {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+    Close,
+}
+
+/// A live exec session, addressable by pod id from the input/resize/delete routes.
+struct ShellSession {
+    commands: mpsc::Sender<ShellCommand>,
+}
+
+/// Process-wide session table. Keyed by pod id, which is also the name the client holds.
+fn sessions() -> &'static Mutex<HashMap<String, ShellSession>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, ShellSession>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------------------------
+
+/// A refusal: HTTP status plus the `{ok:false,error}` body every route in this module shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellFailure {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ShellFailure {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
+
+    fn refused(self) -> Response<Body> {
+        (
+            self.status,
+            Json(ShellRefusal {
+                ok: false,
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ShellRefusal {
+    ok: bool,
+    error: String,
+}
+
+/// What `POST /api/shell` answers with.
+#[derive(Debug, Serialize)]
+pub struct ShellCreated {
+    pub ok: bool,
+    pub id: String,
+    pub namespace: String,
+    pub image: String,
+    pub ttl_seconds: u64,
+    pub admin: bool,
+}
+
+/// `GET`/`POST /api/settings` body: the settings plus where they came from.
+#[derive(Debug, Serialize)]
+pub struct SettingsReply {
+    pub ok: bool,
+    pub settings: ShellSettings,
+    /// `configmap` when the stored ConfigMap supplied them, `env` when nothing was stored.
+    pub source: &'static str,
+}
+
+/// Fields a settings write may change; absent fields keep their stored value.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SettingsPatch {
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub admin: Option<bool>,
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+}
+
+impl SettingsPatch {
+    /// Applies this patch over `base`, refusing what the cluster would refuse anyway.
+    fn apply(self, base: &ShellSettings) -> Result<ShellSettings, ShellFailure> {
+        let mut settings = base.clone();
+        if let Some(image) = self.image {
+            validate_image(&image).map_err(ShellFailure::bad_request)?;
+            settings.image = image.trim().to_owned();
+        }
+        if let Some(namespace) = self.namespace {
+            let namespace = namespace.trim().to_owned();
+            if namespace.is_empty() {
+                return Err(ShellFailure::bad_request("a shell namespace is required"));
+            }
+            settings.namespace = namespace;
+        }
+        if let Some(admin) = self.admin {
+            settings.admin = admin;
+        }
+        if let Some(ttl) = self.ttl_seconds {
+            if !(MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&ttl) {
+                return Err(ShellFailure::bad_request(format!(
+                    "ttl_seconds must be between {MIN_TTL_SECONDS} and {MAX_TTL_SECONDS}"
+                )));
+            }
+            settings.ttl_seconds = ttl;
+        }
+        Ok(settings)
+    }
+}
+
+fn client_or_refuse(live: &Live) -> Result<Client, ShellFailure> {
+    live.client()
+        .ok_or_else(|| ShellFailure::unavailable("no cluster connection"))
+}
+
+/// Settings from the environment, overlaid by the stored ConfigMap when one exists.
+async fn load_settings(client: &Client, settings: &ShellSettings) -> (ShellSettings, &'static str) {
+    let api: Api<ConfigMap> = Api::namespaced(client.clone(), &console_namespace(settings));
+    match api.get_opt(SETTINGS_CONFIGMAP).await {
+        Ok(Some(config_map)) => {
+            let data = config_map.data.unwrap_or_default();
+            (settings.clone().with_overlay(&data), "configmap")
+        }
+        Ok(None) => (settings.clone(), "env"),
+        Err(error) => {
+            // Unreadable settings are not a reason to refuse a shell; the env seed is the fallback.
+            tracing::warn!(%error, "shell settings ConfigMap unreadable; using environment");
+            (settings.clone(), "env")
+        }
+    }
+}
+
+/// `POST /api/shell`: create the RBAC, create the pod, wait for Ready, hand back its id.
+pub async fn create(State(live): State<Arc<Live>>) -> Response<Body> {
+    match create_inner(&live).await {
+        Ok(created) => Json(created).into_response(),
+        Err(failure) => failure.refused(),
+    }
+}
+
+async fn create_inner(live: &Live) -> Result<ShellCreated, ShellFailure> {
+    let client = client_or_refuse(live)?;
+    let (settings, _) = load_settings(&client, &ShellSettings::from_env()).await;
+
+    ensure_rbac(&client, &settings).await?;
+
+    let id = new_id();
+    let pod = pod_manifest(&settings, &id);
+    let api: Api<Pod> = Api::namespaced(client.clone(), &settings.namespace);
+    if let Err(error) = api.create(&PostParams::default(), &pod).await {
+        return Err(ShellFailure::unavailable(format!(
+            "could not create shell pod in {}: {error}",
+            settings.namespace
+        )));
+    }
+
+    if let Err(failure) = wait_ready(&api, &id).await {
+        // A pod that never became Ready is garbage; do not leave it behind for the janitor.
+        let _ = api.delete(&id, &DeleteParams::default()).await;
+        return Err(failure);
+    }
+
+    Ok(ShellCreated {
+        ok: true,
+        id,
+        namespace: settings.namespace,
+        image: settings.image,
+        ttl_seconds: settings.ttl_seconds,
+        admin: settings.admin,
+    })
+}
+
+/// Creates the service account and (unless restricted) the cluster-admin binding, tolerating
+/// both already existing: a second shell must not fail on the first one's RBAC.
+async fn ensure_rbac(client: &Client, settings: &ShellSettings) -> Result<(), ShellFailure> {
+    let rbac = rbac(settings);
+    let accounts: Api<ServiceAccount> = Api::namespaced(client.clone(), &settings.namespace);
+    match accounts
+        .create(&PostParams::default(), &rbac.service_account)
+        .await
+    {
+        Ok(_) => {}
+        Err(kube::Error::Api(error)) if error.code == 409 => {}
+        Err(error) => {
+            return Err(ShellFailure::unavailable(format!(
+                "could not create the {SERVICE_ACCOUNT} service account: {error}"
+            )))
+        }
+    }
+    if let Some(binding) = rbac.binding {
+        let bindings: Api<ClusterRoleBinding> = Api::all(client.clone());
+        match bindings.create(&PostParams::default(), &binding).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(error)) if error.code == 409 => {}
+            Err(error) => {
+                return Err(ShellFailure::unavailable(format!(
+                    "could not bind {SERVICE_ACCOUNT} to cluster-admin: {error}; \
+                     set OPENKITE_SHELL_ADMIN=false for restricted mode"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Polls the pod until it reports Ready, or reports why it never will.
+///
+/// The reasons worth surfacing early — a rejected image name, a pull failure, an unschedulable
+/// pod — are checked on every poll so the caller gets a sentence instead of a ninety-second wait.
+async fn wait_ready(api: &Api<Pod>, id: &str) -> Result<(), ShellFailure> {
+    let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+    loop {
+        let pod = match api.get_opt(id).await {
+            Ok(Some(pod)) => pod,
+            Ok(None) => {
+                return Err(ShellFailure::conflict(format!(
+                    "shell pod {id} disappeared while it was starting"
+                )))
+            }
+            Err(error) => {
+                return Err(ShellFailure::unavailable(format!(
+                    "could not read shell pod {id}: {error}"
+                )))
+            }
+        };
+        if let Some(reason) = not_ready_reason(&pod) {
+            return Err(ShellFailure::unavailable(format!(
+                "shell pod {id} cannot start: {reason}"
+            )));
+        }
+        if is_ready(&pod) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ShellFailure::unavailable(format!(
+                "shell pod {id} was not ready after {}s",
+                READY_TIMEOUT.as_secs()
+            )));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Whether the pod's Ready condition is true.
+#[must_use]
+pub fn is_ready(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        })
+}
+
+/// The terminal reason a pod will never become Ready, if the status already carries one.
+#[must_use]
+pub fn not_ready_reason(pod: &Pod) -> Option<String> {
+    let status = pod.status.as_ref()?;
+    if status.phase.as_deref() == Some("Failed") {
+        return Some(
+            status
+                .reason
+                .clone()
+                .or_else(|| status.message.clone())
+                .unwrap_or_else(|| "the pod failed".to_owned()),
+        );
+    }
+    if let Some(conditions) = status.conditions.as_ref() {
+        for condition in conditions {
+            let blocked = condition.status == "False"
+                && matches!(condition.type_.as_str(), "PodScheduled" | "Initialized");
+            if blocked {
+                let reason = condition
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| condition.type_.clone());
+                let message = condition
+                    .message
+                    .clone()
+                    .map(|message| format!(": {message}"))
+                    .unwrap_or_default();
+                return Some(format!("{reason}{message}"));
+            }
+        }
+    }
+    if let Some(statuses) = status.container_statuses.as_ref() {
+        for container in statuses {
+            let waiting = container
+                .state
+                .as_ref()
+                .and_then(|state| state.waiting.as_ref());
+            if let Some(waiting) = waiting {
+                let reason = waiting.reason.as_deref().unwrap_or_default();
+                if matches!(
+                    reason,
+                    "ErrImagePull"
+                        | "ImagePullBackOff"
+                        | "InvalidImageName"
+                        | "CreateContainerError"
+                ) {
+                    let message = waiting
+                        .message
+                        .clone()
+                        .map(|message| format!(": {message}"))
+                        .unwrap_or_default();
+                    return Some(format!("{reason}{message}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `GET /api/shell/{id}/stream`: the exec session as a chunked body.
+///
+/// The body ends when the remote shell exits, the client disconnects, or `DELETE` closes the
+/// session; every ending deletes the pod.
+pub async fn stream(State(live): State<Arc<Live>>, Path(id): Path<String>) -> Response<Body> {
+    match stream_inner(&live, &id).await {
+        Ok(body) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+                // Proxies that buffer would turn a live terminal into one late dump.
+                (header::HeaderName::from_static("x-accel-buffering"), "no"),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(failure) => failure.refused(),
+    }
+}
+
+async fn stream_inner(live: &Live, id: &str) -> Result<Body, ShellFailure> {
+    if !is_shell_id(id) {
+        return Err(ShellFailure::bad_request(format!("{id} is not a shell id")));
+    }
+    let client = client_or_refuse(live)?;
+    let (settings, _) = load_settings(&client, &ShellSettings::from_env()).await;
+
+    let api: Api<Pod> = Api::namespaced(client.clone(), &settings.namespace);
+    let pod = match api.get_opt(id).await {
+        Ok(Some(pod)) if is_shell_pod(&pod) => pod,
+        Ok(Some(_)) => {
+            return Err(ShellFailure::not_found(format!(
+                "no shell pod {id} in {}",
+                settings.namespace
+            )))
+        }
+        Ok(None) => {
+            return Err(ShellFailure::not_found(format!(
+                "no shell pod {id} in {}",
+                settings.namespace
+            )))
+        }
+        Err(error) => {
+            return Err(ShellFailure::unavailable(format!(
+                "could not read shell pod {id}: {error}"
+            )))
+        }
+    };
+    if !is_ready(&pod) {
+        return Err(ShellFailure::conflict(format!(
+            "shell pod {id} is not ready yet"
+        )));
+    }
+
+    {
+        let table = sessions().lock().await;
+        if table.contains_key(id) {
+            return Err(ShellFailure::conflict(format!(
+                "shell {id} already has an open stream"
+            )));
+        }
+    }
+
+    // A tty session multiplexes both streams onto stdout, which is what a terminal wants, and
+    // hands back a resize channel.
+    let request = PodExecRequest::new(
+        settings.namespace.clone(),
+        id.to_owned(),
+        ["sh", "-lc", "exec sh"],
+    )
+    .tty(true);
+    let session = PodExecSession::open(client.clone(), request)
+        .await
+        .map_err(|error| ShellFailure::unavailable(format!("exec into {id} failed: {error}")))?;
+
+    let (out_tx, out_rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
+    let (command_tx, command_rx) = mpsc::channel::<ShellCommand>(STREAM_QUEUE);
+    sessions().lock().await.insert(
+        id.to_owned(),
+        ShellSession {
+            commands: command_tx,
+        },
+    );
+    tokio::spawn(drive(
+        session,
+        command_rx,
+        out_tx,
+        client,
+        settings.namespace.clone(),
+        id.to_owned(),
+    ));
+
+    let stream = futures_util::stream::unfold(out_rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<Bytes, std::io::Error>(chunk), rx))
+    });
+    Ok(Body::from_stream(stream))
+}
+
+/// Owns the exec session: forwards its output to the HTTP stream and its input from the POSTs.
+///
+/// Whatever ends the loop — a closed shell, a dropped client, `DELETE` — the pod is deleted
+/// before the session is dropped, so no pod outlives its terminal.
+async fn drive(
+    mut session: PodExecSession,
+    mut commands: mpsc::Receiver<ShellCommand>,
+    out: mpsc::Sender<Bytes>,
+    client: Client,
+    namespace: String,
+    id: String,
+) {
+    loop {
+        let mut forwarded = true;
+        let sink = session.stdout().sink().clone();
+        while let Some(frame) = sink.pop().await {
+            if out.send(Bytes::from(frame.bytes)).await.is_err() {
+                // The browser went away: there is nobody left to send output to.
+                forwarded = false;
+                break;
+            }
+        }
+        if !forwarded {
+            break;
+        }
+        let output_closed = session.stdout().state() == ExecState::Closed;
+        let error_closed = session
+            .stderr()
+            .is_none_or(|stderr| stderr.state() == ExecState::Closed);
+        if output_closed && error_closed {
+            break;
+        }
+        match tokio::time::timeout(POLL, commands.recv()).await {
+            Ok(Some(ShellCommand::Input(bytes))) => {
+                if session.write_stdin(&bytes).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Some(ShellCommand::Resize(width, height))) => {
+                if session.resize(width, height).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Some(ShellCommand::Close) | None) => break,
+            Err(_) => {}
+        }
+    }
+
+    session.close();
+    delete_pod(&client, &namespace, &id).await;
+    sessions().lock().await.remove(&id);
+}
+
+/// The bytes one input call carries.
+#[derive(Debug, Deserialize)]
+pub struct ShellInput {
+    #[serde(default)]
+    pub data: String,
+}
+
+/// `POST /api/shell/{id}/input`: types into the open session.
+pub async fn input(
+    State(_live): State<Arc<Live>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response<Body> {
+    let call: ShellInput = match serde_json::from_slice(&body) {
+        Ok(call) => call,
+        Err(error) => {
+            return ShellFailure::bad_request(format!("invalid shell input: {error}")).refused()
+        }
+    };
+    if call.data.is_empty() {
+        return ShellFailure::bad_request("shell input is empty").refused();
+    }
+    let commands = match session_commands(&id).await {
+        Ok(commands) => commands,
+        Err(failure) => return failure.refused(),
+    };
+    match commands
+        .send(ShellCommand::Input(call.data.into_bytes()))
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(_) => ShellFailure::conflict(format!("shell {id} is closed")).refused(),
+    }
+}
+
+/// Terminal size for one resize call.
+#[derive(Debug, Deserialize)]
+pub struct ShellResize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// `POST /api/shell/{id}/resize`: tells the remote pty how big the pane is.
+pub async fn resize(
+    State(_live): State<Arc<Live>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response<Body> {
+    let call: ShellResize = match serde_json::from_slice(&body) {
+        Ok(call) => call,
+        Err(error) => {
+            return ShellFailure::bad_request(format!("invalid shell resize: {error}")).refused()
+        }
+    };
+    if call.cols == 0 || call.rows == 0 || call.cols > 1000 || call.rows > 1000 {
+        return ShellFailure::bad_request("a resize needs a sane cols/rows pair").refused();
+    }
+    let commands = match session_commands(&id).await {
+        Ok(commands) => commands,
+        Err(failure) => return failure.refused(),
+    };
+    match commands
+        .send(ShellCommand::Resize(call.cols, call.rows))
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(_) => ShellFailure::conflict(format!("shell {id} is closed")).refused(),
+    }
+}
+
+/// `DELETE /api/shell/{id}`: ends the session and deletes the pod now, not at the TTL.
+pub async fn delete(State(live): State<Arc<Live>>, Path(id): Path<String>) -> Response<Body> {
+    if !is_shell_id(&id) {
+        return ShellFailure::bad_request(format!("{id} is not a shell id")).refused();
+    }
+    let client = match client_or_refuse(&live) {
+        Ok(client) => client,
+        Err(failure) => return failure.refused(),
+    };
+    let (settings, _) = load_settings(&client, &ShellSettings::from_env()).await;
+
+    // Closing the session lets the driver delete the pod; the direct delete covers a session that
+    // is already gone (a stream that ended but whose janitor pass has not run yet).
+    let closed = sessions()
+        .lock()
+        .await
+        .remove(&id)
+        .is_some_and(|session| session.commands.try_send(ShellCommand::Close).is_ok());
+    delete_pod(&client, &settings.namespace, &id).await;
+    Json(serde_json::json!({ "ok": true, "closed_stream": closed })).into_response()
+}
+
+async fn session_commands(id: &str) -> Result<mpsc::Sender<ShellCommand>, ShellFailure> {
+    if !is_shell_id(id) {
+        return Err(ShellFailure::bad_request(format!("{id} is not a shell id")));
+    }
+    let table = sessions().lock().await;
+    table
+        .get(id)
+        .map(|session| session.commands.clone())
+        .ok_or_else(|| {
+            ShellFailure::not_found(format!(
+                "shell {id} has no open stream; open /api/shell/{id}/stream first"
+            ))
+        })
+}
+
+async fn delete_pod(client: &Client, namespace: &str, id: &str) {
+    let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    match api.delete(id, &DeleteParams::default()).await {
+        Ok(_) => {}
+        Err(kube::Error::Api(error)) if error.code == 404 => {}
+        Err(error) => tracing::warn!(%id, %error, "shell pod not deleted"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings routes
+// ---------------------------------------------------------------------------------------------
+
+/// `GET /api/settings`: what a new shell would be made of, and where that came from.
+pub async fn settings(State(live): State<Arc<Live>>) -> Response<Body> {
+    let seed = ShellSettings::from_env();
+    let (settings, source) = match live.client() {
+        Some(client) => load_settings(&client, &seed).await,
+        None => (seed, "env"),
+    };
+    Json(SettingsReply {
+        ok: true,
+        settings,
+        source,
+    })
+    .into_response()
+}
+
+/// `POST /api/settings`: validates, stores the merged settings in the ConfigMap, returns them.
+pub async fn save_settings(State(live): State<Arc<Live>>, body: Bytes) -> Response<Body> {
+    let patch: SettingsPatch = match serde_json::from_slice(&body) {
+        Ok(patch) => patch,
+        Err(error) => {
+            return ShellFailure::bad_request(format!("invalid settings: {error}")).refused()
+        }
+    };
+    let client = match client_or_refuse(&live) {
+        Ok(client) => client,
+        Err(failure) => return failure.refused(),
+    };
+    let seed = ShellSettings::from_env();
+    let (current, _) = load_settings(&client, &seed).await;
+    let settings = match patch.apply(&current) {
+        Ok(settings) => settings,
+        Err(failure) => return failure.refused(),
+    };
+    if let Err(failure) = store_settings(&client, &settings).await {
+        return failure.refused();
+    }
+    Json(SettingsReply {
+        ok: true,
+        settings,
+        source: "configmap",
+    })
+    .into_response()
+}
+
+/// Writes the settings ConfigMap, creating it the first time.
+async fn store_settings(client: &Client, settings: &ShellSettings) -> Result<(), ShellFailure> {
+    let config_map = ConfigMap {
+        metadata: ObjectMeta {
+            name: Some(SETTINGS_CONFIGMAP.to_owned()),
+            namespace: Some(console_namespace(settings)),
+            ..Default::default()
+        },
+        data: Some(settings.to_map()),
+        ..Default::default()
+    };
+    let api: Api<ConfigMap> = Api::namespaced(client.clone(), &console_namespace(settings));
+    match api.create(&PostParams::default(), &config_map).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(error)) if error.code == 409 => api
+            .patch(
+                SETTINGS_CONFIGMAP,
+                &PatchParams::default(),
+                &Patch::Merge(&config_map),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                ShellFailure::unavailable(format!("settings ConfigMap not updated: {error}"))
+            }),
+        Err(error) => Err(ShellFailure::unavailable(format!(
+            "settings ConfigMap not created: {error}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+
+    fn make_settings() -> ShellSettings {
+        ShellSettings {
+            image: DEFAULT_IMAGE.to_owned(),
+            namespace: "openkite-shells".to_owned(),
+            admin: true,
+            ttl_seconds: DEFAULT_TTL_SECONDS,
+        }
+    }
+
+    fn pod(name: &str, label: Option<&str>, age_seconds: i64, now: Timestamp) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                creation_timestamp: Some(Time(
+                    Timestamp::from_second(now.as_second() - age_seconds).expect("timestamp"),
+                )),
+                labels: label.map(|value| BTreeMap::from([("app".to_owned(), value.to_owned())])),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_pod_spec_is_a_pinned_throwaway_kubectl_box() {
+        let pod = pod_manifest(&make_settings(), "openkite-shell-0a1b2c3d");
+        assert_eq!(
+            pod.metadata.name.as_deref(),
+            Some("openkite-shell-0a1b2c3d")
+        );
+        assert_eq!(pod.metadata.namespace.as_deref(), Some("openkite-shells"));
+        assert_eq!(
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("app"))
+                .map(String::as_str),
+            Some("openkite-shell")
+        );
+
+        let spec = pod.spec.expect("a pod without a spec is not a pod");
+        assert_eq!(spec.service_account_name.as_deref(), Some(SERVICE_ACCOUNT));
+        assert_eq!(spec.automount_service_account_token, Some(true));
+        assert_eq!(spec.restart_policy.as_deref(), Some("Never"));
+        assert_eq!(spec.termination_grace_period_seconds, Some(0));
+        assert_eq!(spec.enable_service_links, Some(false));
+
+        let container = spec.containers.first().expect("one container");
+        assert_eq!(container.image.as_deref(), Some(DEFAULT_IMAGE));
+        assert_eq!(container.stdin, Some(true));
+        assert_eq!(container.tty, Some(true));
+        assert_eq!(
+            container.command.as_deref(),
+            Some(
+                ["sh", "-lc", "while :; do sleep 3600; done"]
+                    .map(str::to_owned)
+                    .as_slice()
+            )
+        );
+    }
+
+    #[test]
+    fn admin_settings_bind_the_service_account_to_cluster_admin() {
+        let rbac = rbac(&make_settings());
+        assert_eq!(
+            rbac.service_account.metadata.name.as_deref(),
+            Some(SERVICE_ACCOUNT)
+        );
+        let binding = rbac.binding.expect("admin mode binds cluster-admin");
+        assert_eq!(binding.role_ref.name, "cluster-admin");
+        assert_eq!(binding.role_ref.kind, "ClusterRole");
+        let subject = binding
+            .subjects
+            .as_ref()
+            .and_then(|subjects| subjects.first())
+            .expect("one subject");
+        assert_eq!(subject.kind, "ServiceAccount");
+        assert_eq!(subject.name, SERVICE_ACCOUNT);
+        assert_eq!(subject.namespace.as_deref(), Some("openkite-shells"));
+    }
+
+    #[test]
+    fn restricted_mode_creates_the_account_and_omits_the_binding() {
+        let restricted = ShellSettings {
+            admin: false,
+            ..make_settings()
+        };
+        let rbac = rbac(&restricted);
+        assert!(
+            rbac.binding.is_none(),
+            "restricted mode must not create a ClusterRoleBinding"
+        );
+        assert_eq!(
+            rbac.service_account.metadata.name.as_deref(),
+            Some(SERVICE_ACCOUNT),
+            "the pod still names the account, so it still has to exist"
+        );
+    }
+
+    #[test]
+    fn the_janitor_reaps_only_owned_pods_that_outlived_the_ttl() {
+        let now = Timestamp::now();
+        let ttl = Duration::from_secs(600);
+        let pods = vec![
+            pod("openkite-shell-aaaaaaaa", Some("openkite-shell"), 900, now),
+            pod("openkite-shell-bbbbbbbb", Some("openkite-shell"), 60, now),
+            pod("openkite-shell-cccccccc", Some("other-app"), 900, now),
+            pod("openkite-shell-dddddddd", None, 900, now),
+            pod("payments-api-0", Some("openkite-shell"), 900, now),
+        ];
+        assert_eq!(
+            expired_pods(&pods, ttl, now),
+            vec!["openkite-shell-aaaaaaaa".to_owned()]
+        );
+    }
+
+    #[test]
+    fn settings_round_trip_through_the_configmap_map() {
+        let settings = make_settings();
+        assert_eq!(
+            ShellSettings::default().with_overlay(&settings.to_map()),
+            settings
+        );
+        let seeded = ShellSettings::default();
+        assert_eq!(seeded.clone().with_overlay(&BTreeMap::new()), seeded);
+    }
+
+    #[test]
+    fn settings_env_seed_survives_a_bad_overlay_field() {
+        let data = BTreeMap::from([
+            ("image".to_owned(), "nginx:latest".to_owned()),
+            ("ttl_seconds".to_owned(), "not-a-number".to_owned()),
+            ("namespace".to_owned(), "  shells  ".to_owned()),
+        ]);
+        let merged = ShellSettings::default().with_overlay(&data);
+        assert_eq!(merged.image, DEFAULT_IMAGE, "latest is refused");
+        assert_eq!(merged.ttl_seconds, DEFAULT_TTL_SECONDS);
+        assert_eq!(merged.namespace, "shells");
+    }
+
+    #[test]
+    fn an_unpinned_image_is_refused_and_a_pinned_one_accepted() {
+        assert!(validate_image(DEFAULT_IMAGE).is_ok());
+        assert!(validate_image("registry.example:5000/tools/kubectl:1.31").is_ok());
+        assert!(validate_image("alpine@sha256:0123abcd").is_ok());
+        assert!(validate_image("nginx").is_err(), "untagged means latest");
+        assert!(validate_image("registry.example:5000/nginx").is_err());
+        assert!(validate_image("nginx:latest").is_err());
+        assert!(validate_image("").is_err());
+    }
+
+    #[test]
+    fn a_settings_patch_refuses_what_the_cluster_would() {
+        let base = make_settings();
+        let latest = SettingsPatch {
+            image: Some("nginx:latest".to_owned()),
+            ..Default::default()
+        };
+        assert!(latest.apply(&base).is_err());
+
+        let short_ttl = SettingsPatch {
+            ttl_seconds: Some(5),
+            ..Default::default()
+        };
+        assert!(short_ttl.apply(&base).is_err());
+
+        let empty_namespace = SettingsPatch {
+            namespace: Some("   ".to_owned()),
+            ..Default::default()
+        };
+        assert!(empty_namespace.apply(&base).is_err());
+
+        let accepted = SettingsPatch {
+            image: Some(DEFAULT_IMAGE.to_owned()),
+            admin: Some(false),
+            ttl_seconds: Some(900),
+            namespace: Some("shells".to_owned()),
+        }
+        .apply(&base)
+        .expect("a pinned image, a sane ttl and a namespace are fine");
+        assert!(!accepted.admin);
+        assert_eq!(accepted.ttl_seconds, 900);
+        assert_eq!(accepted.namespace, "shells");
+    }
+
+    #[test]
+    fn shell_ids_are_prefixed_and_bounded() {
+        let id = new_id();
+        assert!(is_shell_id(&id), "{id} should be a shell id");
+        assert_eq!(id.len(), POD_PREFIX.len() + 8);
+        assert!(!is_shell_id("openkite-shell-0a1b2c3"));
+        assert!(!is_shell_id("openkite-shell-0a1b2c3dz"));
+        assert!(!is_shell_id("kube-system"));
+        assert!(!is_shell_id("../../etc/passwd"));
+        assert_ne!(new_id(), new_id());
+    }
+
+    #[test]
+    fn a_pod_that_cannot_start_reports_why() {
+        use k8s_openapi::api::core::v1::{
+            ContainerState, ContainerStateWaiting, ContainerStatus, PodCondition, PodStatus,
+        };
+
+        let pulling = Pod {
+            metadata: ObjectMeta {
+                name: Some("openkite-shell-aaaaaaaa".to_owned()),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                phase: Some("Pending".to_owned()),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "shell".to_owned(),
+                    image: "registry.example/missing:1".to_owned(),
+                    image_id: String::new(),
+                    ready: false,
+                    restart_count: 0,
+                    allocated_resources: None,
+                    allocated_resources_status: None,
+                    container_id: None,
+                    last_state: None,
+                    resources: None,
+                    started: None,
+                    stop_signal: None,
+                    user: None,
+                    volume_mounts: None,
+                    state: Some(ContainerState {
+                        waiting: Some(ContainerStateWaiting {
+                            reason: Some("ImagePullBackOff".to_owned()),
+                            message: Some("no such image".to_owned()),
+                        }),
+                        ..Default::default()
+                    }),
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reason = not_ready_reason(&pulling).expect("a pull failure is a reason");
+        assert!(reason.contains("ImagePullBackOff"), "{reason}");
+
+        let unschedulable = Pod {
+            metadata: ObjectMeta {
+                name: Some("openkite-shell-bbbbbbbb".to_owned()),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                phase: Some("Pending".to_owned()),
+                conditions: Some(vec![PodCondition {
+                    type_: "PodScheduled".to_owned(),
+                    status: "False".to_owned(),
+                    reason: Some("Unschedulable".to_owned()),
+                    message: Some("0/3 nodes are available".to_owned()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reason = not_ready_reason(&unschedulable).expect("an unschedulable pod is a reason");
+        assert!(reason.contains("Unschedulable"), "{reason}");
+
+        let starting = Pod {
+            metadata: ObjectMeta {
+                name: Some("openkite-shell-cccccccc".to_owned()),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                phase: Some("Pending".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(not_ready_reason(&starting).is_none());
+        assert!(!is_ready(&starting));
+    }
+
+    #[tokio::test]
+    async fn the_input_and_resize_routes_refuse_what_they_cannot_address() {
+        let live = Arc::new(Live::Unavailable);
+
+        let malformed = input(
+            State(Arc::clone(&live)),
+            Path("kube-system".to_owned()),
+            Bytes::from_static(b"{\"data\":\"ls\\n\"}"),
+        )
+        .await;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+        let unknown = input(
+            State(Arc::clone(&live)),
+            Path("openkite-shell-0a1b2c3d".to_owned()),
+            Bytes::from_static(b"{\"data\":\"ls\\n\"}"),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let empty = input(
+            State(Arc::clone(&live)),
+            Path("openkite-shell-0a1b2c3d".to_owned()),
+            Bytes::from_static(b"{\"data\":\"\"}"),
+        )
+        .await;
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+        let bad_body = resize(
+            State(Arc::clone(&live)),
+            Path("openkite-shell-0a1b2c3d".to_owned()),
+            Bytes::from_static(b"nonsense"),
+        )
+        .await;
+        assert_eq!(bad_body.status(), StatusCode::BAD_REQUEST);
+
+        let zero = resize(
+            State(Arc::clone(&live)),
+            Path("openkite-shell-0a1b2c3d".to_owned()),
+            Bytes::from_static(b"{\"cols\":0,\"rows\":40}"),
+        )
+        .await;
+        assert_eq!(zero.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn without_a_cluster_every_route_refuses_instead_of_hanging() {
+        let live = Arc::new(Live::Unavailable);
+
+        let created = create(State(Arc::clone(&live))).await;
+        assert_eq!(created.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .expect("a refusal body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json refusal");
+        assert_eq!(json["ok"], serde_json::Value::Bool(false));
+        assert_eq!(json["error"], "no cluster connection");
+
+        let streamed = stream(
+            State(Arc::clone(&live)),
+            Path("openkite-shell-0a1b2c3d".to_owned()),
+        )
+        .await;
+        assert_eq!(streamed.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let settings_reply = settings(State(Arc::clone(&live))).await;
+        assert_eq!(
+            settings_reply.status(),
+            StatusCode::OK,
+            "settings need no cluster"
+        );
+
+        let saved = save_settings(
+            State(Arc::clone(&live)),
+            Bytes::from_static(b"{\"ttl_seconds\":900}"),
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn delete_only_accepts_a_shell_id() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let live = Arc::new(Live::Unavailable);
+        let refused = runtime.block_on(delete(
+            State(Arc::clone(&live)),
+            Path("payments-api-0".to_owned()),
+        ));
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    }
+}
