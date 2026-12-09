@@ -185,6 +185,24 @@ fn bounds(prop: &Value) -> (Option<f64>, Option<f64>) {
     )
 }
 
+/// Parses typed text into a JSON number the way a schema-typed numeric control should:
+/// an integer token (`"3"`, `"8080"`) always becomes an `i64` so it round-trips as `3`,
+/// never `3.0`. A fractional token only parses when `allow_decimal` is set, which is
+/// true for a `number`-typed field and false for `integer` and the int-or-string
+/// toggle — `x-kubernetes-int-or-string` allows only a JSON string or a JSON integer,
+/// never a float.
+pub fn parse_number(text: &str, allow_decimal: bool) -> Option<serde_json::Number> {
+    if let Ok(integer) = text.parse::<i64>() {
+        return Some(integer.into());
+    }
+    if allow_decimal {
+        if let Ok(decimal) = text.parse::<f64>() {
+            return serde_json::Number::from_f64(decimal);
+        }
+    }
+    None
+}
+
 fn object_kind(prop: &Value, path: &str) -> FieldKind {
     if prop.get("properties").is_some() {
         return FieldKind::Object(fields_from_schema(prop, path));
@@ -325,12 +343,23 @@ impl FormState {
     }
 
     /// Appends one row to the array at the path, so the control has something to edit.
-    /// The row starts absent: only the keys the user actually types appear.
+    /// A row of objects starts as an empty object, so a field the user never touches
+    /// never serialises the row as `null`; any other item kind starts absent, since
+    /// only the keys/positions the user actually types should appear.
     pub fn push_row(&mut self, path: &str) {
         let rows = value_at(&self.values, path)
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        set_path(&mut self.values, &format!("{path}[{rows}]"), Value::Null);
+        let item_is_object = matches!(
+            find_field_kind(&self.fields, &schema_path(path)),
+            Some(FieldKind::Array(item)) if matches!(item.as_ref(), FieldKind::Object(_))
+        );
+        let row = if item_is_object {
+            Value::Object(Map::new())
+        } else {
+            Value::Null
+        };
+        set_path(&mut self.values, &format!("{path}[{rows}]"), row);
         self.touch();
     }
 
@@ -386,6 +415,11 @@ impl FormState {
     pub fn rename_entry(&mut self, path: &str, from: &str, to: &str) -> bool {
         if from == to {
             return true;
+        }
+        if to.trim().is_empty()
+            || object_at(&self.values, path).is_some_and(|object| object.contains_key(to))
+        {
+            return false;
         }
         let Some(object) = object_at_mut(&mut self.values, path) else {
             return false;
@@ -509,6 +543,64 @@ pub fn entry_path(path: &str, key: &str) -> String {
     format!("{path}[\"{key}\"]")
 }
 
+/// The schema path behind a value path. A row index or a map key addresses a value, not
+/// a place in the field tree, so those segments are dropped.
+fn schema_path(path: &str) -> Vec<Segment<'_>> {
+    parse_path(path)
+        .into_iter()
+        .filter(|segment| matches!(segment, Segment::Key(_)))
+        .collect()
+}
+
+/// The kind the schema declares at a path. Fields carry absolute paths while the tree may
+/// be rooted below the schema root (the form is built from `spec` down), so the match is by
+/// normalised path with row indices removed, not by walking names from the root.
+fn find_field_kind<'a>(fields: &'a [Field], segments: &[Segment<'_>]) -> Option<&'a FieldKind> {
+    let wanted: Vec<&str> = segments
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Key(key) => Some(*key),
+            Segment::Index(_) => None,
+        })
+        .collect();
+    fn normalised(path: &str) -> String {
+        let mut out = String::with_capacity(path.len());
+        let mut depth = 0usize;
+        for character in path.chars() {
+            match character {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(character),
+                _ => {}
+            }
+        }
+        out
+    }
+    fn walk<'a>(fields: &'a [Field], wanted: &str) -> Option<&'a FieldKind> {
+        for field in fields {
+            let path = normalised(&field.path);
+            if path == wanted || path.ends_with(&format!(".{wanted}")) {
+                return Some(&field.kind);
+            }
+            let nested = match &field.kind {
+                FieldKind::Object(children) => Some(children.as_slice()),
+                FieldKind::Array(item) => match item.as_ref() {
+                    FieldKind::Object(children) => Some(children.as_slice()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(children) = nested {
+                if let Some(kind) = walk(children, wanted) {
+                    return Some(kind);
+                }
+            }
+        }
+        None
+    }
+    walk(fields, &wanted.join("."))
+}
+
 /// Splits a field path into keys and array positions, so `spec.rules[0].ports[1]`
 /// addresses the second port of the first rule instead of a key named `rules[0]`.
 /// Dots inside a quoted key (`spec.labels["app.kubernetes.io/name"]`) do not split:
@@ -585,6 +677,12 @@ fn value_at_mut<'a>(values: &'a mut Value, segments: &[Segment<'_>]) -> Option<&
 }
 
 /// The object at a path, created when the user has not touched the map yet.
+/// The mapping at a path, for reads: used to refuse a rename before the source key is
+/// removed, so a rejected rename cannot leave the object half-edited.
+fn object_at<'a>(values: &'a Value, path: &str) -> Option<&'a Map<String, Value>> {
+    value_at(values, path).and_then(Value::as_object)
+}
+
 fn object_at_mut<'a>(values: &'a mut Value, path: &str) -> Option<&'a mut Map<String, Value>> {
     let cursor = value_at_mut(values, &parse_path(path))?;
     if !cursor.is_object() {
@@ -1172,5 +1270,135 @@ mod tests {
         assert_eq!(retry, Ok(()));
         assert_eq!(form.phase, FormPhase::Applied);
         assert_eq!(form.values, typed);
+    }
+
+    #[test]
+    fn integer_input_stores_as_i64_not_f64() {
+        let mut form = FormState::new(fields_of(&nested_schema()));
+        form.set("spec.rules[0].ports[0]", json!(3));
+        assert_eq!(
+            form.values.pointer("/spec/rules/0/ports/0"),
+            Some(&json!(3)),
+            "integer 3 stores as JSON 3, not 3.0"
+        );
+    }
+
+    #[test]
+    fn int_or_string_toggle_stores_integers_not_floats() {
+        let mut form = FormState::new(fields_of(&nested_schema()));
+        form.set("spec.port", json!("8080"));
+        form.apply(Change::ToggleType("spec.port".into()));
+        assert_eq!(
+            form.values.pointer("/spec/port"),
+            Some(&json!(8080)),
+            "toggle from string stores 8080 as integer, not 8080.0"
+        );
+        form.apply(Change::ToggleType("spec.port".into()));
+        assert_eq!(
+            form.values.pointer("/spec/port"),
+            Some(&json!("8080")),
+            "toggle back to string stores \"8080\", not \"8080.0\""
+        );
+    }
+
+    #[test]
+    fn object_array_row_starts_as_empty_object_not_null() {
+        let mut form = FormState::new(fields_of(&nested_schema()));
+        form.apply(Change::AddRow("spec.rules".into()));
+        let row = form.values.pointer("/spec/rules/0");
+        assert_eq!(
+            row,
+            Some(&json!({})),
+            "new row is an empty object so spec: [null] is never sent"
+        );
+    }
+
+    #[test]
+    fn deleting_one_array_element_does_not_delete_siblings() {
+        let mut form = FormState::new(fields_of(&nested_schema()));
+        form.apply(Change::AddRow("spec.rules".into()));
+        form.apply(Change::Set {
+            path: "spec.rules[0].host".into(),
+            value: json!("rule0.example.com"),
+        });
+        form.apply(Change::AddRow("spec.rules[0].ports".into()));
+        form.apply(Change::Set {
+            path: "spec.rules[0].ports[0]".into(),
+            value: json!(8080),
+        });
+        form.apply(Change::RemoveRow {
+            path: "spec.rules[0].ports".into(),
+            index: 0,
+        });
+        assert_eq!(
+            form.values.pointer("/spec/rules/0/host"),
+            Some(&json!("rule0.example.com")),
+            "removing the port does not remove the rule or its host"
+        );
+        assert!(
+            form.values.pointer("/spec/rules/0/ports").is_none(),
+            "emptied array is pruned"
+        );
+    }
+
+    #[test]
+    fn rename_entry_refuses_empty_key() {
+        let mut form = FormState::new(fields_of(&nested_schema()));
+        form.apply(Change::AddEntry("spec.labels".into()));
+        form.apply(Change::Set {
+            path: entry_path("spec.labels", "key"),
+            value: json!("value"),
+        });
+        let before = form.values.clone();
+        let result = form.rename_entry("spec.labels", "key", "");
+        assert!(!result, "rename to empty key is refused");
+        assert_eq!(
+            form.values, before,
+            "object untouched when rename is rejected"
+        );
+    }
+
+    #[test]
+    fn rename_entry_refuses_to_overwrite_existing_key() {
+        let mut form = FormState::new(fields_of(&nested_schema()));
+        form.apply(Change::AddEntry("spec.labels".into()));
+        form.apply(Change::Set {
+            path: entry_path("spec.labels", "key"),
+            value: json!("value1"),
+        });
+        form.apply(Change::AddEntry("spec.labels".into()));
+        form.apply(Change::Set {
+            path: entry_path("spec.labels", "key2"),
+            value: json!("value2"),
+        });
+        let before = form.values.clone();
+        let result = form.rename_entry("spec.labels", "key", "key2");
+        assert!(!result, "rename to existing key is refused");
+        assert_eq!(
+            form.values, before,
+            "object untouched when rename would overwrite"
+        );
+    }
+
+    #[test]
+    fn to_resource_does_not_overwrite_name_or_namespace() {
+        let mut form = FormState::new(fields_of(&scalar_schema()));
+        form.apply(Change::Name("user-name".into()));
+        form.apply(Change::Namespace("user-ns".into()));
+        form.set("spec.size", json!("medium"));
+
+        let resource = form.to_resource("demo.io/v1", "Widget", "user-name", Some("user-ns"));
+        assert_eq!(
+            resource.pointer("/metadata/name").and_then(Value::as_str),
+            Some("user-name"),
+            "name is preserved, not silently changed"
+        );
+        assert_eq!(
+            resource
+                .pointer("/metadata/namespace")
+                .and_then(Value::as_str),
+            Some("user-ns"),
+            "namespace is preserved, not silently changed"
+        );
     }
 }

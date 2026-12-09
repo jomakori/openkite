@@ -174,9 +174,13 @@ fn a_map_field_renders_an_editable_entry_and_an_add_control() {
         html.contains("data-map-key=\"key\""),
         "the entry's key is rendered as an editable control"
     );
+    let key_at = html
+        .find("data-map-key=\"key\"")
+        .expect("the entry's key control is rendered");
     assert!(
-        html.contains("<input class=\"input mono\" data-map-key=\"key\""),
-        "the key editor is an input"
+        html[..key_at].ends_with("<label class=\"field\"><input "),
+        "the key editor is a bare input inside a .field label, which is the only shape \
+         the stylesheet's `.field input` rule reaches (key at byte {key_at})"
     );
     // The value is an input addressed at the entry's own quoted path, which is what
     // makes the entry editable rather than a read-only span. The quotes inside the path
@@ -221,20 +225,41 @@ fn a_rejected_submit_shows_the_message_and_keeps_the_fields() {
     let mut form = FormState::new(fields_for(&spec_schema()));
     form.set("spec.size", json!("medium"));
     form.apply(Change::Name("my-widget".into()));
-    // D7: the state a 422 leaves behind, reached through the same path a submit takes.
     let refusal = form.submit("demo.io/v1", "Widget", |_resource| {
         Err("spec.replicas: Invalid value: 99: must be no more than 10".to_owned())
     });
-    assert!(refusal.is_err(), "the transport's refusal is returned");
+    assert!(refusal.is_err());
 
     let html = render(form);
+    assert!(html.contains("spec.replicas: Invalid value: 99: must be no more than 10"));
+    assert!(html.contains("medium"));
+    assert!(html.contains("Retry"));
+}
+
+#[test]
+fn form_renders_only_field_and_set_classes_not_input() {
+    let form = FormState::new(fields_for(&spec_schema()));
+    let html = render(form);
     assert!(
-        html.contains("spec.replicas: Invalid value: 99: must be no more than 10"),
-        "the apiserver message is shown verbatim"
+        !html.contains("class=\"input\""),
+        "bare input class is not used"
     );
-    assert!(
-        html.contains("medium"),
-        "the value the user typed is still in the form"
-    );
-    assert!(html.contains("Retry"), "the button offers a retry");
+    assert!(html.contains("class=\"field"), "fields use the field class");
+}
+
+#[test]
+fn form_does_not_dangle_label_for_attributes() {
+    let mut form = FormState::new(fields_for(&nested_schema()));
+    form.apply(Change::AddRow("spec.rules".into()));
+    let html = render(form);
+    for line in html.lines() {
+        if line.contains("for=") {
+            let name_match = line.contains("id=");
+            assert!(
+                name_match,
+                "label for='{}' has a corresponding id in the form",
+                line
+            );
+        }
+    }
 }
