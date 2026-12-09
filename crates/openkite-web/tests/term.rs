@@ -107,6 +107,12 @@ async fn the_terminal_route_refuses_other_methods() {
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 
+/// The dock is served on the pods page with the terminal it can actually answer.
+///
+/// The console has one terminal component and two hosts; this one runs the line server-side
+/// through the same pod exec path, so the served page carries the prompt and the target the
+/// submit needs. A host that could not answer it renders the explanation instead — see
+/// `openkite-ui`'s `render_capabilities` test.
 #[tokio::test]
 async fn the_pods_page_serves_the_dock_and_its_terminal_pane() {
     let live = served_live().await;
@@ -130,6 +136,10 @@ async fn the_pods_page_serves_the_dock_and_its_terminal_pane() {
             "the served pods page cannot reach the terminal: no {needle}"
         );
     }
+    assert!(
+        !html.contains("data-term-hatch=\"true\""),
+        "the browser host explains a terminal it has and can answer"
+    );
     assert!(
         html.contains("data-term-ns=\""),
         "the dock has no target for the terminal, so a submit has nowhere to go"

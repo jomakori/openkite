@@ -56,11 +56,14 @@ pub use inspector::{
 pub use inspector_view::{Inspector, InspectorProps};
 pub use logs::{DockAction, DockTab, Level, LogDock, LogLine, LogPane, PodChoice};
 pub use logs_view::{Dock, DockProps};
+// The host descriptor is wire data, but every view that asks "can I offer this?" needs the type,
+// so the UI hands it on rather than making each shell import `openkite_api` too.
 pub use manifest_edit::{
     diff, highlight, lint, Conflict, Diagnostic, FieldChange, Lint, ManifestEdit, Phase, Severity,
     FIELD_MANAGER,
 };
 pub use manifest_edit_view::{ManifestEditor, ManifestEditorProps};
+pub use openkite_api::host::{HostCapabilities, HostCapability, HostFeature};
 pub use overview::{
     BoardAction, CapacityGauge, Interest, Lane, NodeRow, OverviewData, OverviewLayout, ProblemRow,
     Size, WidgetId,

@@ -5,6 +5,7 @@ use openkite_ui::logs::{
     DockAction, Level, LogDock, LogPane, PodChoice, FRAME_BUDGET_BYTES, PANE_CAPACITY,
 };
 use openkite_ui::logs_view::Dock;
+use openkite_ui::HostCapabilities;
 
 fn pod(name: &str) -> PodChoice {
     PodChoice::new(&format!("pod/prod/{name}"), name, "prod")
@@ -287,7 +288,9 @@ struct HarnessProps {
 #[allow(non_snake_case)]
 fn Harness(props: HarnessProps) -> Element {
     let on_action = use_callback(|_: DockAction| {});
-    rsx! { Dock { dock: props.dock.clone(), on_action } }
+    // Log panes only: the host still has to be named, and these tests render where the
+    // terminal is real so nothing here silently exercises the escape hatch.
+    rsx! { Dock { dock: props.dock.clone(), host: HostCapabilities::desktop(), on_action } }
 }
 
 fn render(dock: LogDock) -> String {
