@@ -35,18 +35,9 @@ async fn fetch(live: Arc<Live>, path: &str) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
-/// The Argo CD applications grid leaves the shared table page behind: one table per
-/// project, rows that link into each application's drilldown instead of opening the
-/// inspector. It is still a table surface, so the gate reads its own two markers — the
-/// grid's columns and the grid's empty state — rather than excusing the path.
-const GRID_SURFACE: &str = "/argocd";
-
 /// The table region: rows, or the empty state, never neither.
 fn table_region(body: &str) -> bool {
-    body.contains("data-open=\"inspector\"")
-        || body.contains("id=\"wlEmpty\"")
-        || body.contains("data-col-table=\"applications\"")
-        || body.contains("data-empty=\"applications\"")
+    body.contains("data-open=\"inspector\"") || body.contains("id=\"wlEmpty\"")
 }
 
 #[tokio::test]
@@ -83,8 +74,7 @@ async fn every_nav_surface_serves_its_table() {
         }
         let tables = body.matches("class=\"resource-table").count();
         let inspectors = body.matches("id=\"inspector\"").count();
-        // The grid's rows open a drilldown route, not the inspector panel.
-        if tables > 0 && inspectors != 1 && path != GRID_SURFACE {
+        if tables > 0 && inspectors != 1 {
             failures.push(format!("{path}: {inspectors} inspector panels for a table"));
         }
     }
@@ -100,11 +90,12 @@ async fn every_nav_surface_serves_its_table() {
 }
 
 #[tokio::test]
-async fn argo_projects_and_repositories_serve_seeded_rows() {
+async fn argo_kinds_render_through_the_custom_resource_pages() {
     let live = Arc::new(fixtures::connect().await);
     let expected = [
-        ("/argocd/projects", "AppProject"),
-        ("/argocd/repositories", "Repository"),
+        ("/custom-resources/applications", "Application"),
+        ("/custom-resources/applicationsets", "ApplicationSet"),
+        ("/custom-resources/appprojects", "AppProject"),
     ];
 
     let mut failures: Vec<String> = Vec::new();
@@ -141,12 +132,6 @@ async fn an_empty_cluster_still_explains_itself() {
         let (status, body) = fetch(live.clone(), path).await;
         if status != StatusCode::OK {
             failures.push(format!("{path}: {status}"));
-        } else if path == GRID_SURFACE {
-            // The grid has to explain an empty cluster with its own empty state; a blank
-            // grid and a blank table page fail the same way.
-            if !body.contains("data-empty=\"applications\"") {
-                failures.push(format!("{path}: the grid has no empty state"));
-            }
         } else if path != "/overview" && !body.contains("id=\"wlEmpty\"") {
             failures.push(format!("{path}: blank page, no empty state"));
         }

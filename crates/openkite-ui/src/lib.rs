@@ -7,11 +7,6 @@ pub mod nav;
 pub mod shell;
 
 pub use access::{DeniedPanel, Permissions, Verb as AccessVerb};
-pub use argo::{
-    application, applications, attention_count, group_by_project, ArgoApplication, ArgoResource,
-    ProjectGroup,
-};
-pub use argo_view::{ArgoApplications, ArgoApplicationsProps, ArgoDrilldown, ArgoDrilldownProps};
 pub use board::{apply, Outcome};
 pub use nav::{
     build_nav, coverage_gaps, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS,
@@ -21,8 +16,6 @@ pub use shell::{AppShell, AppShellProps, Connection, Counts, SearchOrb, SearchOr
 pub mod age;
 pub use age::format_age;
 
-pub mod argo;
-pub mod argo_view;
 pub mod chart;
 pub mod detail;
 pub mod dock_target;

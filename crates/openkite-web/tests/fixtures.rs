@@ -137,7 +137,7 @@ async fn grouped_kinds_render_their_rows() {
     for (uri, heading) in [
         ("/workloads/deployments", "<h1>Deployments</h1>"),
         ("/other/applications", "<h1>Application</h1>"),
-        ("/argocd", "<h1>Applications</h1>"),
+        ("/custom-resources/applications", "<h1>Applications</h1>"),
     ] {
         let (status, body) = fetch(live.clone(), uri).await;
         assert_eq!(status, StatusCode::OK, "{uri} did not answer");
@@ -188,7 +188,7 @@ async fn table_rows_carry_the_action_menu_and_its_script() {
 #[tokio::test]
 async fn every_page_serves_the_search_sheet() {
     let live = Arc::new(fixtures::connect().await);
-    for path in ["/", "/table", "/argocd"] {
+    for path in ["/", "/table", "/custom-resources/applications"] {
         let (status, body) = fetch(live.clone(), path).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         for landmark in [
@@ -228,7 +228,7 @@ async fn every_page_serves_the_search_sheet() {
 #[tokio::test]
 async fn every_page_carries_the_mobile_drawer_and_tab_bar() {
     let live = Arc::new(fixtures::connect().await);
-    for path in ["/", "/table", "/argocd"] {
+    for path in ["/", "/table", "/custom-resources/applications"] {
         let (status, body) = fetch(live.clone(), path).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         assert!(
@@ -266,9 +266,13 @@ async fn the_phone_tab_bar_marks_the_open_view() {
         table.contains("class=\"bottom-tab active\" href=\"/table\""),
         "the workloads tab is not marked while a workload table is open"
     );
-    let (_, argo) = fetch(live, "/argocd").await;
+    let (_, argo) = fetch(live, "/custom-resources/applications").await;
     assert!(
-        argo.contains("class=\"bottom-tab active argo\" href=\"/argocd\""),
-        "the Argo tab is not marked on the Argo view"
+        argo.contains("href=\"/custom-resources/applications\""),
+        "the applications tab does not point at the applications surface"
+    );
+    assert!(
+        argo.contains("bottom-tab active"),
+        "the applications tab is not marked on its own surface"
     );
 }

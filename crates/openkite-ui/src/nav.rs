@@ -29,7 +29,8 @@ const fn curated(
     }
 }
 
-/// Groups in their curated order; the reference prototype's nine.
+/// Groups in their curated order; the reference prototype's, minus the Argo CD category —
+/// those kinds are ordinary custom resources now.
 pub const GROUP_ORDER: &[&str] = &[
     "Cluster",
     "Workloads",
@@ -39,7 +40,6 @@ pub const GROUP_ORDER: &[&str] = &[
     "Access Control",
     "Helm",
     "Custom Resources",
-    "Argo CD",
 ];
 
 /// Landing place for any kind the catalogue adds without a curated group.
@@ -87,6 +87,14 @@ pub const CATALOGUE: &[CatalogueKind] = &[
         "Custom Resources",
         "network",
     ),
+    curated("applications", "Applications", "Custom Resources", "argo"),
+    curated(
+        "applicationsets",
+        "ApplicationSets",
+        "Custom Resources",
+        "argo",
+    ),
+    curated("appprojects", "Projects", "Custom Resources", "projects"),
 ];
 
 /// The GVKs curation knows by name: served group, served kind, and the row key it maps to.
@@ -119,6 +127,9 @@ const CURATED_GVKS: &[(&str, &str, &str)] = &[
     ("apiextensions.k8s.io", "CustomResourceDefinition", "crds"),
     ("cert-manager.io", "Certificate", "certificates"),
     ("monitoring.coreos.com", "ServiceMonitor", "servicemonitors"),
+    ("argoproj.io", "Application", "applications"),
+    ("argoproj.io", "ApplicationSet", "applicationsets"),
+    ("argoproj.io", "AppProject", "appprojects"),
 ];
 
 impl CatalogueKind {
@@ -157,36 +168,13 @@ pub struct CatalogueView {
 }
 
 /// Views the reference shows beside the kinds; disabled ones are product placeholders.
-pub const VIEWS: &[CatalogueView] = &[
-    CatalogueView {
-        label: "Overview",
-        icon: "cluster",
-        path: "/overview",
-        group: "Cluster",
-        enabled: true,
-    },
-    CatalogueView {
-        label: "Applications",
-        icon: "argo",
-        path: "/argocd",
-        group: "Argo CD",
-        enabled: true,
-    },
-    CatalogueView {
-        label: "Projects",
-        icon: "projects",
-        path: "/argocd/projects",
-        group: "Argo CD",
-        enabled: false,
-    },
-    CatalogueView {
-        label: "Repositories",
-        icon: "repo",
-        path: "/argocd/repositories",
-        group: "Argo CD",
-        enabled: false,
-    },
-];
+pub const VIEWS: &[CatalogueView] = &[CatalogueView {
+    label: "Overview",
+    icon: "cluster",
+    path: "/overview",
+    group: "Cluster",
+    enabled: true,
+}];
 
 /// One row of the navigation tree.
 #[derive(Clone, PartialEq, Debug)]
@@ -453,24 +441,50 @@ mod tests {
                 .and_then(|e| e.badge_kind.as_deref()),
             None
         );
-        let argo = groups
+    }
+
+    #[test]
+    fn argo_kinds_are_plain_custom_resources() {
+        // The Argo CD kinds are registered exactly like Certificates and ServiceMonitors:
+        // curated rows in the Custom Resources group, routed by their plural like every
+        // other kind, and no category of their own left in the tree.
+        let served = [
+            ("argoproj.io", "Application", "applications"),
+            ("argoproj.io", "ApplicationSet", "applicationsets"),
+            ("argoproj.io", "AppProject", "appprojects"),
+        ];
+        let kinds: Vec<CatalogueKind> = served
             .iter()
-            .find(|g| g.title == "Argo CD")
-            .expect("argo group");
-        assert_eq!(
-            argo.entries.first().map(|e| e.label.as_str()),
-            Some("Applications")
-        );
+            .map(|(group, kind, plural)| CatalogueKind::from_served(group, kind, plural))
+            .collect();
+        let groups = build_nav(&kinds, VIEWS);
+
         assert!(
-            argo.entries.iter().any(|e| !e.enabled),
-            "placeholder rows keep enabled=false"
+            groups.iter().all(|g| g.title != "Argo CD"),
+            "argo kinds built a category of their own"
         );
+        let custom = groups
+            .iter()
+            .find(|g| g.title == "Custom Resources")
+            .expect("argo kinds are missing from Custom Resources");
+        let labels: Vec<&str> = custom.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["Applications", "ApplicationSets", "Projects"]);
+        let paths: Vec<&str> = custom.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/custom-resources/applications",
+                "/custom-resources/applicationsets",
+                "/custom-resources/appprojects",
+            ]
+        );
+        assert!(custom.entries.iter().all(|e| e.enabled));
     }
 
     #[test]
     fn group_slug_is_path_safe() {
         assert_eq!(group_slug("Access Control"), "access-control");
-        assert_eq!(group_slug("Argo CD"), "argo-cd");
+        assert_eq!(group_slug("Custom Resources"), "custom-resources");
     }
 
     #[test]

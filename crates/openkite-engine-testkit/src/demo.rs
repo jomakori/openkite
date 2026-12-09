@@ -25,7 +25,7 @@ struct Kinds {
     deployments: ResourceDef,
     applications: ResourceDef,
     projects: ResourceDef,
-    repositories: ResourceDef,
+    applicationsets: ResourceDef,
     gadgets: ResourceDef,
 }
 
@@ -46,12 +46,18 @@ impl Kinds {
             ),
             // Namespaced like Application: real AppProjects and repo connections live
             // in the Argo CD install namespace, same as the fixture's "argocd" namespace.
-            projects: ResourceDef::new("argoproj.io", "v1alpha1", "AppProject", "projects", true),
-            repositories: ResourceDef::new(
+            projects: ResourceDef::new(
                 "argoproj.io",
                 "v1alpha1",
-                "Repository",
-                "repositories",
+                "AppProject",
+                "appprojects",
+                true,
+            ),
+            applicationsets: ResourceDef::new(
+                "argoproj.io",
+                "v1alpha1",
+                "ApplicationSet",
+                "applicationsets",
                 true,
             ),
             gadgets: {
@@ -86,7 +92,7 @@ pub fn scenario() -> Scenario {
         .with_resource(kinds.deployments.clone())
         .with_resource(kinds.applications.clone())
         .with_resource(kinds.projects.clone())
-        .with_resource(kinds.repositories.clone())
+        .with_resource(kinds.applicationsets.clone())
         .with_resource(kinds.gadgets.clone());
 
     for name in ["demo", "kube-system", "argocd"] {
@@ -323,7 +329,7 @@ pub fn scenario() -> Scenario {
             "git",
         ),
     ] {
-        scenario = scenario.add(&kinds.repositories, repository(name, url, repo_type));
+        scenario = scenario.add(&kinds.applicationsets, applicationset(name, url, repo_type));
     }
 
     for (name, phase, capacity) in [("rack-a", "Ready", "3"), ("rack-b", "Draining", "8")] {
@@ -375,17 +381,21 @@ fn project(name: &str, repos: Vec<&str>) -> Value {
     })
 }
 
-/// One ArgoCD repository connection.
-fn repository(name: &str, url: &str, repo_type: &str) -> Value {
+/// One ArgoCD ApplicationSet: the repo it reads and the cluster generator it fans out
+/// from, so the generic custom-resource columns have something to show.
+fn applicationset(name: &str, url: &str, repo_type: &str) -> Value {
     json!({
         "apiVersion": "argoproj.io/v1alpha1",
-        "kind": "Repository",
+        "kind": "ApplicationSet",
         "metadata": {
             "name": format!("demo-{name}"),
             "namespace": "argocd",
             "creationTimestamp": "2026-01-04T09:16:00Z",
         },
-        "spec": {"type": repo_type, "url": url},
+        "spec": {
+            "generators": [{"git": {"repoURL": url, "revision": "main"}}],
+            "template": {"spec": {"source": {"repoURL": url, "type": repo_type}}},
+        },
     })
 }
 
