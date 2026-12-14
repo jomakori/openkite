@@ -153,7 +153,13 @@ pub fn Dock(props: DockProps) -> Element {
                             role: "status",
                             "aria-live": "polite",
                             "data-testid": "term-idle",
-                            "opening a shell session…"
+                            button {
+                                class: "dock-act",
+                                r#type: "button",
+                                "data-act": "new-shell",
+                                onclick: move |_| action.call(DockAction::ShowTerminal),
+                                "New shell"
+                            }
                         }
                     }
                 } else {

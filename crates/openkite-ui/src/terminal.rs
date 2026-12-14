@@ -57,7 +57,14 @@ pub struct TerminalSession {
     /// Set by the caller when it knows whether the remote side echoes input.
     pub echo: Echo,
     pub dropped: u64,
+    /// Lifetime of the backing shell pod, from `POST /api/shell`; `None` when unknown.
+    pub ttl_seconds: Option<u64>,
+    /// Whether the shell runs with cluster-admin reach; `None` when unknown.
+    pub admin: Option<bool>,
 }
+
+/// Newest bytes of output a pane keeps; older bytes are dropped and counted.
+pub const MAX_OUTPUT_BYTES: usize = 200_000;
 
 impl TerminalSession {
     /// A pane about to open a command in `pod`, sized to `cols`x`rows`.
@@ -72,6 +79,31 @@ impl TerminalSession {
             chunks: Vec::new(),
             echo: Echo::Remote,
             dropped: 0,
+            ttl_seconds: None,
+            admin: None,
+        }
+    }
+
+    /// Records the lifecycle limits the server created this shell under.
+    #[must_use]
+    pub fn with_limits(mut self, ttl_seconds: Option<u64>, admin: Option<bool>) -> Self {
+        self.ttl_seconds = ttl_seconds;
+        self.admin = admin;
+        self
+    }
+
+    /// Header chip text for the shell's lifecycle, or `None` when neither limit is known.
+    #[must_use]
+    pub fn limits_label(&self) -> Option<String> {
+        let ttl = self.ttl_seconds.map(|ttl| format!("ttl {ttl}s"));
+        let role = self
+            .admin
+            .map(|admin| if admin { "admin" } else { "restricted" }.to_owned());
+        match (ttl, role) {
+            (Some(ttl), Some(role)) => Some(format!("{ttl} · {role}")),
+            (Some(ttl), None) => Some(ttl),
+            (None, Some(role)) => Some(role),
+            (None, None) => None,
         }
     }
 
@@ -90,14 +122,49 @@ impl TerminalSession {
             return false;
         }
         self.status = TerminalStatus::Open;
+        self.append_output(ShellChannel::Stdout, text);
+        true
+    }
+
+    /// Appends text on `channel` and trims the buffer to the newest [`MAX_OUTPUT_BYTES`].
+    fn append_output(&mut self, channel: ShellChannel, text: &str) {
         match self.chunks.last_mut() {
-            Some(chunk) if chunk.channel == ShellChannel::Stdout => chunk.text.push_str(text),
+            Some(chunk) if chunk.channel == channel => chunk.text.push_str(text),
             _ => self.chunks.push(TerminalChunk {
-                channel: ShellChannel::Stdout,
+                channel,
                 text: text.to_owned(),
             }),
         }
-        true
+        self.trim_output();
+    }
+
+    /// Drops the oldest bytes past the cap at a UTF-8 boundary and counts them as dropped.
+    fn trim_output(&mut self) {
+        let total: usize = self.chunks.iter().map(|chunk| chunk.text.len()).sum();
+        let mut excess = total.saturating_sub(MAX_OUTPUT_BYTES);
+        if excess == 0 {
+            return;
+        }
+        let mut dropped = 0usize;
+        while excess > 0 {
+            let Some(front) = self.chunks.first_mut() else {
+                break;
+            };
+            if front.text.len() <= excess {
+                excess -= front.text.len();
+                dropped += front.text.len();
+                self.chunks.remove(0);
+            } else {
+                let mut cut = excess;
+                while cut < front.text.len() && !front.text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                front.text.drain(..cut);
+                dropped += cut;
+                excess = 0;
+            }
+        }
+        self.dropped += dropped as u64;
     }
 
     /// Records a transport or server failure verbatim.
@@ -177,10 +244,7 @@ impl TerminalSession {
             ExecEvent::Output { channel, bytes, .. } => {
                 self.status = TerminalStatus::Open;
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                match self.chunks.last_mut() {
-                    Some(chunk) if chunk.channel == channel => chunk.text.push_str(&text),
-                    _ => self.chunks.push(TerminalChunk { channel, text }),
-                }
+                self.append_output(channel, &text);
                 true
             }
             ExecEvent::Dropped { count, .. } => {
@@ -337,6 +401,44 @@ mod tests {
         let mut session = TerminalSession::new("ns", "pod", 80, 24);
         session.apply_event(ExecEvent::Closed);
         assert!(session.send_line("ls").is_none());
+    }
+
+    #[test]
+    fn output_past_the_cap_keeps_the_newest_bytes_and_counts_the_dropped() {
+        let mut session = TerminalSession::new("ns", "pod", 80, 24);
+        let huge = "a".repeat(MAX_OUTPUT_BYTES + 50_000);
+        assert!(session.apply_output(&huge));
+        assert_eq!(session.text().len(), MAX_OUTPUT_BYTES);
+        assert_eq!(session.dropped, 50_000);
+
+        session.apply_output("tail");
+        assert_eq!(session.text().len(), MAX_OUTPUT_BYTES);
+        assert!(session.text().ends_with("tail"));
+        assert_eq!(session.dropped, 50_004);
+    }
+
+    #[test]
+    fn trimming_output_lands_on_a_utf8_boundary() {
+        let mut session = TerminalSession::new("ns", "pod", 80, 24);
+        session.apply_output(&"a".repeat(MAX_OUTPUT_BYTES - 1));
+        session.apply_output("éé");
+        let text = session.text();
+        assert!(text.len() <= MAX_OUTPUT_BYTES);
+        assert!(text.chars().all(|c| c == 'a' || c == 'é'));
+        assert!(session.dropped >= 2);
+    }
+
+    #[test]
+    fn limits_label_names_the_ttl_and_the_role() {
+        let session = TerminalSession::new("ns", "pod", 80, 24);
+        assert_eq!(session.limits_label(), None);
+        let admin = session.clone().with_limits(Some(3600), Some(true));
+        assert_eq!(admin.limits_label().as_deref(), Some("ttl 3600s · admin"));
+        let restricted = session.with_limits(Some(900), Some(false));
+        assert_eq!(
+            restricted.limits_label().as_deref(),
+            Some("ttl 900s · restricted")
+        );
     }
 
     #[test]

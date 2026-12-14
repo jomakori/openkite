@@ -82,22 +82,33 @@ pub fn DockLive(props: DockLiveProps) -> Element {
     });
 
     let shell_namespace = target.namespace.clone();
+    // A shell starts only after an explicit request (the terminal tab or the "New shell" button),
+    // so detaching leaves the pane idle instead of churning a fresh cluster-admin pod.
+    let mut shell_request = use_signal(|| false);
 
-    // A terminal tab with no session asks the server for one. The pane is installed before the
+    // A requested terminal session asks the server for one. The pane is installed before the
     // call goes out because `POST /api/shell` blocks until the shell pod is Ready: the user sees
     // the connecting state from the first frame instead of an empty panel.
     use_effect(move || {
-        let state = dock.read().clone();
-        if !state.open || state.tab != DockTab::Terminal || state.shell.is_some() {
+        let requested = shell_request();
+        if !requested {
             return;
         }
+        let state = dock.read().clone();
+        if !wants_new_shell(state.open, state.tab, state.shell.is_some(), requested) {
+            shell_request.set(false);
+            return;
+        }
+        shell_request.set(false);
         let mut dock = dock;
         let namespace = shell_namespace.clone();
         spawn(async move {
             dock.write().shell = Some(TerminalSession::new(&namespace, "", 80, 24));
             match create_shell().await {
-                Ok((id, namespace, pod)) => {
-                    let session = TerminalSession::new(&namespace, &pod, 80, 24);
+                Ok(start) => {
+                    let session = TerminalSession::new(&start.namespace, &start.id, 80, 24)
+                        .with_limits(start.ttl_seconds, start.admin);
+                    let id = start.id.clone();
                     let mut state = dock.write();
                     state.start_shell(id.clone(), session);
                     drop(state);
@@ -175,7 +186,12 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             }
             let DockAction::Term(TermAction::Submit) = &action else {
                 let cancelled = matches!(action, DockAction::Term(TermAction::Cancel));
+                let wants_shell =
+                    matches!(action, DockAction::ShowTerminal) && dock.read().shell.is_none();
                 dock.write().apply(action);
+                if wants_shell {
+                    shell_request.set(true);
+                }
                 if cancelled {
                     keep_focus();
                 }
@@ -309,8 +325,18 @@ async fn post(_target: &DockTarget, _command: &str) -> Result<Vec<TermLine>, Str
     Err("this build has no browser to run the command from".to_owned())
 }
 
-/// The shell route's create answer, mirrored so the client and the server agree on the wire
-/// without the server module (axum, tokio) reaching the wasm build.
+/// Whether the dock should ask the server for a new shell session.
+///
+/// Only an explicit request while the terminal tab is open and no session exists starts one:
+/// detaching clears the shell without setting this, so the pane stays idle until the user asks
+/// again with the "New shell" button (or re-picks the terminal tab).
+#[must_use]
+pub fn wants_new_shell(open: bool, tab: DockTab, has_shell: bool, requested: bool) -> bool {
+    open && tab == DockTab::Terminal && !has_shell && requested
+}
+
+/// What `/api/shell` answers with, mirrored so the client and the server agree on the wire without
+/// the server module (axum, tokio) reaching the wasm build.
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug, serde::Deserialize)]
 struct ShellCreated {
@@ -318,6 +344,18 @@ struct ShellCreated {
     id: String,
     #[serde(default)]
     namespace: String,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
+    admin: Option<bool>,
+}
+
+/// What a create answer hands the dock: the session id plus the lifecycle limits to show.
+struct ShellStart {
+    id: String,
+    namespace: String,
+    ttl_seconds: Option<u64>,
+    admin: Option<bool>,
 }
 
 /// One frame the stream script sends back over the eval channel.
@@ -335,18 +373,23 @@ enum ShellFrame {
 
 /// Creates a shell session and reads back what it is attached to.
 #[cfg(target_arch = "wasm32")]
-async fn create_shell() -> Result<(String, String, String), String> {
+async fn create_shell() -> Result<ShellStart, String> {
     let body = send_json("POST", "/api/shell", None).await?;
     let created: ShellCreated =
         serde_json::from_str(&body).map_err(|error| format!("unreadable shell answer: {error}"))?;
     if created.id.is_empty() {
         return Err("the shell route answered without a session id".to_owned());
     }
-    Ok((created.id.clone(), created.namespace, created.id))
+    Ok(ShellStart {
+        id: created.id,
+        namespace: created.namespace,
+        ttl_seconds: created.ttl_seconds,
+        admin: created.admin,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn create_shell() -> Result<(String, String, String), String> {
+async fn create_shell() -> Result<ShellStart, String> {
     Err("this build has no browser to open a shell from".to_owned())
 }
 
@@ -521,5 +564,23 @@ fn kind(kind: &str) -> TermKind {
         "cmd" => TermKind::Command,
         "err" => TermKind::Error,
         _ => TermKind::Output,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detach_leaves_the_terminal_idle_until_a_new_shell_is_requested() {
+        // After a detach the pane has no shell and nobody asked: it must stay empty.
+        assert!(!wants_new_shell(true, DockTab::Terminal, false, false));
+        // Clicking the "New shell" affordance sets the request: now a shell starts.
+        assert!(wants_new_shell(true, DockTab::Terminal, false, true));
+        // An existing session is never replaced by a request.
+        assert!(!wants_new_shell(true, DockTab::Terminal, true, true));
+        // A closed dock or the logs tab never starts a shell.
+        assert!(!wants_new_shell(false, DockTab::Terminal, false, true));
+        assert!(!wants_new_shell(true, DockTab::Logs, false, true));
     }
 }
