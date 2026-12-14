@@ -9,14 +9,17 @@
 //!
 //! Every failure the caller can act on (bad image, image pull failure, unschedulable pod, expired
 //! or unknown session) is an error line or a JSON refusal, never a stream that hangs.
+//!
+//! Trust boundary: every route here is wrapped by [`crate::shell_auth::gate`]. Each [`Caller`]
+//! owns the shells it creates; stream, input, resize and delete refuse a caller that does not own
+//! the session with 403, and at most [`MAX_SESSIONS`] live sessions may exist at once.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use k8s_openapi::api::core::v1::{ConfigMap, Container, Pod, PodSpec, ServiceAccount};
@@ -27,17 +30,25 @@ use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::Client;
 use openkite_engine::driver::{PodExecRequest, PodExecSession};
 use openkite_engine::exec::ExecState;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Mutex};
 
+use crate::shell_auth::Caller;
 use crate::Live;
 
 /// Label every shell pod carries; the janitor and the delete-on-close path only ever touch pods
 /// that have it, so a name that happens to start with the prefix is not enough.
 pub const SHELL_LABEL: (&str, &str) = ("app", "openkite-shell");
 
-/// Name prefix of a shell pod; the eight hex characters after it are the session id.
+/// Name prefix of a shell pod; the 32 lowercase hex characters after it are the session id.
 pub const POD_PREFIX: &str = "openkite-shell-";
+
+/// Annotation carrying the identity that created a shell pod.
+pub const OWNER_ANNOTATION: &str = "openkite.dev/shell-owner";
+
+/// How many shell sessions may be open at once.
+pub const MAX_SESSIONS: usize = 4;
 
 /// Service account a shell pod runs as.
 pub const SERVICE_ACCOUNT: &str = "openkite-shell";
@@ -229,23 +240,32 @@ fn console_namespace(settings: &ShellSettings) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// A fresh session id: the pod name is the id, so a client only ever hands back one string.
+///
+/// The suffix is 128 bits from the OS CSPRNG, rendered as lowercase hex.
 #[must_use]
 pub fn new_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut x = Timestamp::now().as_nanosecond() as u64 ^ NEXT.fetch_add(1, Ordering::Relaxed);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 29;
-    format!("{POD_PREFIX}{:08x}", x as u32)
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .expect("the OS CSPRNG must yield 16 bytes");
+    let mut id = String::with_capacity(POD_PREFIX.len() + 32);
+    id.push_str(POD_PREFIX);
+    for byte in bytes {
+        id.push(HEX[usize::from(byte >> 4)] as char);
+        id.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    id
 }
 
-/// Whether `id` is one this module minted: the prefix, then exactly eight hex characters.
+/// Whether `id` is one this module minted: the prefix, then exactly 32 lowercase hex characters.
 ///
 /// Checked before any cluster call so a path segment cannot address an unrelated pod.
 #[must_use]
 pub fn is_shell_id(id: &str) -> bool {
-    id.strip_prefix(POD_PREFIX)
-        .is_some_and(|suffix| suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit()))
+    id.strip_prefix(POD_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+    })
 }
 
 /// The pod that backs one shell session.
@@ -332,6 +352,33 @@ pub fn rbac(settings: &ShellSettings) -> ShellRbac {
     }
 }
 
+/// One RBAC step `ensure_rbac` has to perform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RbacAction {
+    /// Make sure the shell service account exists.
+    CreateServiceAccount,
+    /// Admin mode: bind the account to cluster-admin.
+    CreateClusterAdminBinding,
+    /// Restricted mode: remove any cluster-admin binding left over from admin mode.
+    DeleteClusterAdminBinding,
+}
+
+/// The RBAC steps for `settings`: admin mode grants cluster-admin, restricted mode revokes it.
+#[must_use]
+pub fn rbac_actions(settings: &ShellSettings) -> Vec<RbacAction> {
+    if settings.admin {
+        vec![
+            RbacAction::CreateServiceAccount,
+            RbacAction::CreateClusterAdminBinding,
+        ]
+    } else {
+        vec![
+            RbacAction::CreateServiceAccount,
+            RbacAction::DeleteClusterAdminBinding,
+        ]
+    }
+}
+
 /// Whether this pod is one of ours, by label rather than by name.
 #[must_use]
 pub fn is_shell_pod(pod: &Pod) -> bool {
@@ -414,6 +461,8 @@ enum ShellCommand {
 
 /// A live exec session, addressable by pod id from the input/resize/delete routes.
 struct ShellSession {
+    /// Identity of the caller that opened the stream.
+    owner: String,
     commands: mpsc::Sender<ShellCommand>,
 }
 
@@ -452,6 +501,20 @@ impl ShellFailure {
     fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
+    fn too_many(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
             message: message.into(),
         }
     }
@@ -567,21 +630,37 @@ async fn load_settings(client: &Client, settings: &ShellSettings) -> (ShellSetti
 }
 
 /// `POST /api/shell`: create the RBAC, create the pod, wait for Ready, hand back its id.
-pub async fn create(State(live): State<Arc<Live>>) -> Response<Body> {
-    match create_inner(&live).await {
+pub async fn create(
+    State(live): State<Arc<Live>>,
+    Extension(caller): Extension<Caller>,
+) -> Response<Body> {
+    match create_inner(&live, &caller, sessions()).await {
         Ok(created) => Json(created).into_response(),
         Err(failure) => failure.refused(),
     }
 }
 
-async fn create_inner(live: &Live) -> Result<ShellCreated, ShellFailure> {
+async fn create_inner(
+    live: &Live,
+    caller: &Caller,
+    table: &Mutex<HashMap<String, ShellSession>>,
+) -> Result<ShellCreated, ShellFailure> {
+    if table.lock().await.len() >= MAX_SESSIONS {
+        return Err(ShellFailure::too_many(format!(
+            "at most {MAX_SESSIONS} shell sessions may be open at once"
+        )));
+    }
     let client = client_or_refuse(live)?;
     let (settings, _) = load_settings(&client, &ShellSettings::from_env()).await;
 
     ensure_rbac(&client, &settings).await?;
 
     let id = new_id();
-    let pod = pod_manifest(&settings, &id);
+    let mut pod = pod_manifest(&settings, &id);
+    pod.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(OWNER_ANNOTATION.to_owned(), caller.identity().to_owned());
     let api: Api<Pod> = Api::namespaced(client.clone(), &settings.namespace);
     if let Err(error) = api.create(&PostParams::default(), &pod).await {
         return Err(ShellFailure::unavailable(format!(
@@ -606,33 +685,60 @@ async fn create_inner(live: &Live) -> Result<ShellCreated, ShellFailure> {
     })
 }
 
-/// Creates the service account and (unless restricted) the cluster-admin binding, tolerating
-/// both already existing: a second shell must not fail on the first one's RBAC.
+/// Applies [`rbac_actions`] to the cluster: the service account is created (tolerating 409),
+/// admin mode creates the cluster-admin binding (tolerating 409), restricted mode deletes the
+/// binding (tolerating 404), so switching admin off actually revokes cluster-admin.
 async fn ensure_rbac(client: &Client, settings: &ShellSettings) -> Result<(), ShellFailure> {
     let rbac = rbac(settings);
-    let accounts: Api<ServiceAccount> = Api::namespaced(client.clone(), &settings.namespace);
-    match accounts
-        .create(&PostParams::default(), &rbac.service_account)
-        .await
-    {
-        Ok(_) => {}
-        Err(kube::Error::Api(error)) if error.code == 409 => {}
-        Err(error) => {
-            return Err(ShellFailure::unavailable(format!(
-                "could not create the {SERVICE_ACCOUNT} service account: {error}"
-            )))
-        }
-    }
-    if let Some(binding) = rbac.binding {
-        let bindings: Api<ClusterRoleBinding> = Api::all(client.clone());
-        match bindings.create(&PostParams::default(), &binding).await {
-            Ok(_) => {}
-            Err(kube::Error::Api(error)) if error.code == 409 => {}
-            Err(error) => {
-                return Err(ShellFailure::unavailable(format!(
-                    "could not bind {SERVICE_ACCOUNT} to cluster-admin: {error}; \
-                     set OPENKITE_SHELL_ADMIN=false for restricted mode"
-                )))
+    for action in rbac_actions(settings) {
+        match action {
+            RbacAction::CreateServiceAccount => {
+                let accounts: Api<ServiceAccount> =
+                    Api::namespaced(client.clone(), &settings.namespace);
+                match accounts
+                    .create(&PostParams::default(), &rbac.service_account)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(kube::Error::Api(error)) if error.code == 409 => {}
+                    Err(error) => {
+                        return Err(ShellFailure::unavailable(format!(
+                            "could not create the {SERVICE_ACCOUNT} service account: {error}"
+                        )))
+                    }
+                }
+            }
+            RbacAction::CreateClusterAdminBinding => {
+                let Some(binding) = rbac.binding.as_ref() else {
+                    continue;
+                };
+                let bindings: Api<ClusterRoleBinding> = Api::all(client.clone());
+                match bindings.create(&PostParams::default(), binding).await {
+                    Ok(_) => {}
+                    Err(kube::Error::Api(error)) if error.code == 409 => {}
+                    Err(error) => {
+                        return Err(ShellFailure::unavailable(format!(
+                            "could not bind {SERVICE_ACCOUNT} to cluster-admin: {error}; \
+                             set OPENKITE_SHELL_ADMIN=false for restricted mode"
+                        )))
+                    }
+                }
+            }
+            RbacAction::DeleteClusterAdminBinding => {
+                let bindings: Api<ClusterRoleBinding> = Api::all(client.clone());
+                match bindings
+                    .delete(CLUSTER_ADMIN_BINDING, &DeleteParams::default())
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(kube::Error::Api(error)) if error.code == 404 => {}
+                    Err(error) => {
+                        return Err(ShellFailure::unavailable(format!(
+                            "could not remove the {CLUSTER_ADMIN_BINDING} cluster-admin binding: \
+                             {error}"
+                        )))
+                    }
+                }
             }
         }
     }
@@ -753,8 +859,12 @@ pub fn not_ready_reason(pod: &Pod) -> Option<String> {
 ///
 /// The body ends when the remote shell exits, the client disconnects, or `DELETE` closes the
 /// session; every ending deletes the pod.
-pub async fn stream(State(live): State<Arc<Live>>, Path(id): Path<String>) -> Response<Body> {
-    match stream_inner(&live, &id).await {
+pub async fn stream(
+    State(live): State<Arc<Live>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    match stream_inner(&live, &caller, &id).await {
         Ok(body) => (
             [
                 (header::CONTENT_TYPE, "application/octet-stream"),
@@ -769,7 +879,7 @@ pub async fn stream(State(live): State<Arc<Live>>, Path(id): Path<String>) -> Re
     }
 }
 
-async fn stream_inner(live: &Live, id: &str) -> Result<Body, ShellFailure> {
+async fn stream_inner(live: &Live, caller: &Caller, id: &str) -> Result<Body, ShellFailure> {
     if !is_shell_id(id) {
         return Err(ShellFailure::bad_request(format!("{id} is not a shell id")));
     }
@@ -797,6 +907,17 @@ async fn stream_inner(live: &Live, id: &str) -> Result<Body, ShellFailure> {
             )))
         }
     };
+    let owner = pod
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(OWNER_ANNOTATION))
+        .map(String::as_str);
+    if owner != Some(caller.identity()) {
+        return Err(ShellFailure::forbidden(format!(
+            "shell {id} belongs to another caller"
+        )));
+    }
     if !is_ready(&pod) {
         return Err(ShellFailure::conflict(format!(
             "shell pod {id} is not ready yet"
@@ -805,7 +926,12 @@ async fn stream_inner(live: &Live, id: &str) -> Result<Body, ShellFailure> {
 
     {
         let table = sessions().lock().await;
-        if table.contains_key(id) {
+        if let Some(session) = table.get(id) {
+            if session.owner != caller.identity() {
+                return Err(ShellFailure::forbidden(format!(
+                    "shell {id} belongs to another caller"
+                )));
+            }
             return Err(ShellFailure::conflict(format!(
                 "shell {id} already has an open stream"
             )));
@@ -829,6 +955,7 @@ async fn stream_inner(live: &Live, id: &str) -> Result<Body, ShellFailure> {
     sessions().lock().await.insert(
         id.to_owned(),
         ShellSession {
+            owner: caller.identity().to_owned(),
             commands: command_tx,
         },
     );
@@ -912,6 +1039,7 @@ pub struct ShellInput {
 /// `POST /api/shell/{id}/input`: types into the open session.
 pub async fn input(
     State(_live): State<Arc<Live>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response<Body> {
@@ -924,7 +1052,7 @@ pub async fn input(
     if call.data.is_empty() {
         return ShellFailure::bad_request("shell input is empty").refused();
     }
-    let commands = match session_commands(&id).await {
+    let commands = match session_commands(&id, &caller).await {
         Ok(commands) => commands,
         Err(failure) => return failure.refused(),
     };
@@ -947,6 +1075,7 @@ pub struct ShellResize {
 /// `POST /api/shell/{id}/resize`: tells the remote pty how big the pane is.
 pub async fn resize(
     State(_live): State<Arc<Live>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response<Body> {
@@ -959,7 +1088,7 @@ pub async fn resize(
     if call.cols == 0 || call.rows == 0 || call.cols > 1000 || call.rows > 1000 {
         return ShellFailure::bad_request("a resize needs a sane cols/rows pair").refused();
     }
-    let commands = match session_commands(&id).await {
+    let commands = match session_commands(&id, &caller).await {
         Ok(commands) => commands,
         Err(failure) => return failure.refused(),
     };
@@ -973,15 +1102,50 @@ pub async fn resize(
 }
 
 /// `DELETE /api/shell/{id}`: ends the session and deletes the pod now, not at the TTL.
-pub async fn delete(State(live): State<Arc<Live>>, Path(id): Path<String>) -> Response<Body> {
+pub async fn delete(
+    State(live): State<Arc<Live>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Response<Body> {
     if !is_shell_id(&id) {
         return ShellFailure::bad_request(format!("{id} is not a shell id")).refused();
+    }
+    {
+        let table = sessions().lock().await;
+        if let Some(session) = table.get(&id) {
+            if session.owner != caller.identity() {
+                return ShellFailure::forbidden(format!("shell {id} belongs to another caller"))
+                    .refused();
+            }
+        }
     }
     let client = match client_or_refuse(&live) {
         Ok(client) => client,
         Err(failure) => return failure.refused(),
     };
     let (settings, _) = load_settings(&client, &ShellSettings::from_env()).await;
+    // A pod whose stream was never opened (or already ended) is not in the table, so the pod's
+    // own annotation is the ownership record that decides whether this caller may delete it.
+    let api: Api<Pod> = Api::namespaced(client.clone(), &settings.namespace);
+    match api.get_opt(&id).await {
+        Ok(Some(pod)) if is_shell_pod(&pod) => {
+            let owner = pod
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(OWNER_ANNOTATION))
+                .map(String::as_str);
+            if owner != Some(caller.identity()) {
+                return ShellFailure::forbidden(format!("shell {id} belongs to another caller"))
+                    .refused();
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return ShellFailure::unavailable(format!("could not read shell pod {id}: {error}"))
+                .refused();
+        }
+    }
 
     // Closing the session lets the driver delete the pod; the direct delete covers a session that
     // is already gone (a stream that ended but whose janitor pass has not run yet).
@@ -994,19 +1158,25 @@ pub async fn delete(State(live): State<Arc<Live>>, Path(id): Path<String>) -> Re
     Json(serde_json::json!({ "ok": true, "closed_stream": closed })).into_response()
 }
 
-async fn session_commands(id: &str) -> Result<mpsc::Sender<ShellCommand>, ShellFailure> {
+async fn session_commands(
+    id: &str,
+    caller: &Caller,
+) -> Result<mpsc::Sender<ShellCommand>, ShellFailure> {
     if !is_shell_id(id) {
         return Err(ShellFailure::bad_request(format!("{id} is not a shell id")));
     }
     let table = sessions().lock().await;
-    table
-        .get(id)
-        .map(|session| session.commands.clone())
-        .ok_or_else(|| {
-            ShellFailure::not_found(format!(
-                "shell {id} has no open stream; open /api/shell/{id}/stream first"
-            ))
-        })
+    let session = table.get(id).ok_or_else(|| {
+        ShellFailure::not_found(format!(
+            "shell {id} has no open stream; open /api/shell/{id}/stream first"
+        ))
+    })?;
+    if session.owner != caller.identity() {
+        return Err(ShellFailure::forbidden(format!(
+            "shell {id} belongs to another caller"
+        )));
+    }
+    Ok(session.commands.clone())
 }
 
 async fn delete_pod(client: &Client, namespace: &str, id: &str) {
@@ -1023,7 +1193,10 @@ async fn delete_pod(client: &Client, namespace: &str, id: &str) {
 // ---------------------------------------------------------------------------------------------
 
 /// `GET /api/settings`: what a new shell would be made of, and where that came from.
-pub async fn settings(State(live): State<Arc<Live>>) -> Response<Body> {
+pub async fn settings(
+    State(live): State<Arc<Live>>,
+    Extension(_caller): Extension<Caller>,
+) -> Response<Body> {
     let seed = ShellSettings::from_env();
     let (settings, source) = match live.client() {
         Some(client) => load_settings(&client, &seed).await,
@@ -1038,7 +1211,11 @@ pub async fn settings(State(live): State<Arc<Live>>) -> Response<Body> {
 }
 
 /// `POST /api/settings`: validates, stores the merged settings in the ConfigMap, returns them.
-pub async fn save_settings(State(live): State<Arc<Live>>, body: Bytes) -> Response<Body> {
+pub async fn save_settings(
+    State(live): State<Arc<Live>>,
+    Extension(_caller): Extension<Caller>,
+    body: Bytes,
+) -> Response<Body> {
     let patch: SettingsPatch = match serde_json::from_slice(&body) {
         Ok(patch) => patch,
         Err(error) => {
@@ -1291,12 +1468,118 @@ mod tests {
     fn shell_ids_are_prefixed_and_bounded() {
         let id = new_id();
         assert!(is_shell_id(&id), "{id} should be a shell id");
-        assert_eq!(id.len(), POD_PREFIX.len() + 8);
+        assert_eq!(id.len(), POD_PREFIX.len() + 32);
         assert!(!is_shell_id("openkite-shell-0a1b2c3"));
-        assert!(!is_shell_id("openkite-shell-0a1b2c3dz"));
+        assert!(!is_shell_id("openkite-shell-0a1b2c3d"));
+        assert!(!is_shell_id(&format!("{id}0")), "33 hex digits is too long");
+        assert!(
+            !is_shell_id(&id.to_uppercase()),
+            "uppercase hex is not ours"
+        );
+        assert!(!is_shell_id(
+            "openkite-shell-0a1b2c3d4e5f60718293a4b5c6d7e8g"
+        ));
         assert!(!is_shell_id("kube-system"));
         assert!(!is_shell_id("../../etc/passwd"));
         assert_ne!(new_id(), new_id());
+    }
+
+    #[test]
+    fn restricted_mode_revokes_a_cluster_admin_binding_left_by_admin_mode() {
+        let admin = make_settings();
+        assert_eq!(
+            rbac_actions(&admin),
+            vec![
+                RbacAction::CreateServiceAccount,
+                RbacAction::CreateClusterAdminBinding
+            ]
+        );
+        let restricted = ShellSettings {
+            admin: false,
+            ..make_settings()
+        };
+        assert_eq!(
+            rbac_actions(&restricted),
+            vec![
+                RbacAction::CreateServiceAccount,
+                RbacAction::DeleteClusterAdminBinding
+            ]
+        );
+    }
+
+    const SESSION_ID: &str = "openkite-shell-0a1b2c3d4e5f60718293a4b5c6d7e8f0";
+
+    fn local() -> Extension<Caller> {
+        Extension(Caller::Local)
+    }
+
+    fn as_caller(sub: &str) -> Extension<Caller> {
+        Extension(Caller::Access {
+            sub: sub.to_owned(),
+        })
+    }
+
+    #[tokio::test]
+    async fn another_caller_cannot_drive_or_close_someone_elses_shell() {
+        let live = Arc::new(Live::Unavailable);
+        let id = "openkite-shell-0a1b2c3d4e5f60718293a4b5c6d7e8f1";
+        let (commands, _receiver) = mpsc::channel(4);
+        sessions().lock().await.insert(
+            id.to_owned(),
+            ShellSession {
+                owner: "alice".to_owned(),
+                commands,
+            },
+        );
+        let body = Bytes::from_static(b"{\"data\":\"ls\\n\"}");
+        let refused = input(
+            State(Arc::clone(&live)),
+            as_caller("bob"),
+            Path(id.to_owned()),
+            body,
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let refused = resize(
+            State(Arc::clone(&live)),
+            as_caller("bob"),
+            Path(id.to_owned()),
+            Bytes::from_static(b"{\"cols\":80,\"rows\":24}"),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let refused = delete(
+            State(Arc::clone(&live)),
+            as_caller("bob"),
+            Path(id.to_owned()),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(
+            sessions().lock().await.contains_key(id),
+            "a refused delete must leave the owner's session alone"
+        );
+        sessions().lock().await.remove(id);
+    }
+
+    #[tokio::test]
+    async fn a_full_session_table_refuses_new_shells() {
+        let live = Live::Unavailable;
+        let table = Mutex::new(HashMap::new());
+        for index in 0..MAX_SESSIONS {
+            let (commands, _receiver) = mpsc::channel(1);
+            table.lock().await.insert(
+                format!("openkite-shell-{index:032x}"),
+                ShellSession {
+                    owner: "alice".to_owned(),
+                    commands,
+                },
+            );
+        }
+        let failure = create_inner(&live, &Caller::Local, &table)
+            .await
+            .expect_err("a full table must refuse");
+        assert_eq!(failure.status, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[test]
@@ -1384,6 +1667,7 @@ mod tests {
 
         let malformed = input(
             State(Arc::clone(&live)),
+            local(),
             Path("kube-system".to_owned()),
             Bytes::from_static(b"{\"data\":\"ls\\n\"}"),
         )
@@ -1392,7 +1676,8 @@ mod tests {
 
         let unknown = input(
             State(Arc::clone(&live)),
-            Path("openkite-shell-0a1b2c3d".to_owned()),
+            local(),
+            Path(SESSION_ID.to_owned()),
             Bytes::from_static(b"{\"data\":\"ls\\n\"}"),
         )
         .await;
@@ -1400,7 +1685,8 @@ mod tests {
 
         let empty = input(
             State(Arc::clone(&live)),
-            Path("openkite-shell-0a1b2c3d".to_owned()),
+            local(),
+            Path(SESSION_ID.to_owned()),
             Bytes::from_static(b"{\"data\":\"\"}"),
         )
         .await;
@@ -1408,7 +1694,8 @@ mod tests {
 
         let bad_body = resize(
             State(Arc::clone(&live)),
-            Path("openkite-shell-0a1b2c3d".to_owned()),
+            local(),
+            Path(SESSION_ID.to_owned()),
             Bytes::from_static(b"nonsense"),
         )
         .await;
@@ -1416,7 +1703,8 @@ mod tests {
 
         let zero = resize(
             State(Arc::clone(&live)),
-            Path("openkite-shell-0a1b2c3d".to_owned()),
+            local(),
+            Path(SESSION_ID.to_owned()),
             Bytes::from_static(b"{\"cols\":0,\"rows\":40}"),
         )
         .await;
@@ -1427,7 +1715,7 @@ mod tests {
     async fn without_a_cluster_every_route_refuses_instead_of_hanging() {
         let live = Arc::new(Live::Unavailable);
 
-        let created = create(State(Arc::clone(&live))).await;
+        let created = create(State(Arc::clone(&live)), local()).await;
         assert_eq!(created.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = axum::body::to_bytes(created.into_body(), usize::MAX)
             .await
@@ -1438,12 +1726,13 @@ mod tests {
 
         let streamed = stream(
             State(Arc::clone(&live)),
-            Path("openkite-shell-0a1b2c3d".to_owned()),
+            local(),
+            Path(SESSION_ID.to_owned()),
         )
         .await;
         assert_eq!(streamed.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        let settings_reply = settings(State(Arc::clone(&live))).await;
+        let settings_reply = settings(State(Arc::clone(&live)), local()).await;
         assert_eq!(
             settings_reply.status(),
             StatusCode::OK,
@@ -1452,6 +1741,7 @@ mod tests {
 
         let saved = save_settings(
             State(Arc::clone(&live)),
+            local(),
             Bytes::from_static(b"{\"ttl_seconds\":900}"),
         )
         .await;
@@ -1464,6 +1754,7 @@ mod tests {
         let live = Arc::new(Live::Unavailable);
         let refused = runtime.block_on(delete(
             State(Arc::clone(&live)),
+            local(),
             Path("payments-api-0".to_owned()),
         ));
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
