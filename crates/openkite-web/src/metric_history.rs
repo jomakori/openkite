@@ -13,6 +13,9 @@ use openkite_ui::metrics::SAMPLE_CAP;
 /// How long a sample stays plottable and an unseen object's series is kept.
 pub const RETENTION_SECS: i64 = 24 * 60 * 60;
 
+/// Minimum wall-clock gap between two automatic prunes driven by [`MetricHistory::record`].
+pub const PRUNE_INTERVAL_SECS: i64 = 60;
+
 /// One reading at a wall-clock second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -40,42 +43,75 @@ impl MetricKey {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Entry {
     samples: Vec<Sample>,
     last_seen: i64,
+    /// True while `samples` is in non-decreasing `at` order, which lets `prune` drop an
+    /// expired prefix with `partition_point` + `drain` instead of scanning every sample.
+    ascending: bool,
+}
+
+impl Entry {
+    fn new(at: i64) -> Self {
+        Entry {
+            samples: Vec::new(),
+            last_seen: at,
+            ascending: true,
+        }
+    }
 }
 
 /// Timestamped series keyed by object and metric label.
 #[derive(Debug, Default)]
 pub struct MetricHistory {
     entries: HashMap<MetricKey, Entry>,
+    last_prune: Option<i64>,
 }
 
 impl MetricHistory {
     /// Appends one reading. A second reading in the same tick replaces the first instead of
-    /// doubling that point on the line, and anything older than the retention window or an
-    /// object unseen for a whole day is dropped.
+    /// doubling that point on the line. Anything older than the retention window or an object
+    /// unseen for a whole day is dropped by a prune that runs at most once per
+    /// [`PRUNE_INTERVAL_SECS`], not on every reading.
     pub fn record(&mut self, key: &MetricKey, pct: u8, at: i64) {
-        self.prune(at);
-        let entry = self.entries.entry(key.clone()).or_insert_with(|| Entry {
-            samples: Vec::new(),
-            last_seen: at,
-        });
+        let due = match self.last_prune {
+            Some(last) => at - last >= PRUNE_INTERVAL_SECS,
+            None => true,
+        };
+        if due {
+            self.prune(at);
+        }
+        let entry = self
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| Entry::new(at));
         entry.last_seen = entry.last_seen.max(at);
         match entry.samples.last_mut() {
             Some(last) if last.at == at => last.pct = pct,
-            _ => entry.samples.push(Sample { at, pct }),
+            Some(last) => {
+                if at < last.at {
+                    entry.ascending = false;
+                }
+                entry.samples.push(Sample { at, pct });
+            }
+            None => entry.samples.push(Sample { at, pct }),
         }
     }
 
     /// Drops keys unseen for more than [`RETENTION_SECS`] and samples that fell out of that
     /// window, relative to `now`.
     pub fn prune(&mut self, now: i64) {
+        self.last_prune = Some(now);
         let cutoff = now - RETENTION_SECS;
         self.entries.retain(|_, entry| entry.last_seen >= cutoff);
         for entry in self.entries.values_mut() {
-            entry.samples.retain(|sample| sample.at >= cutoff);
+            if entry.ascending {
+                let cut = entry.samples.partition_point(|sample| sample.at < cutoff);
+                entry.samples.drain(..cut);
+            } else {
+                entry.samples.retain(|sample| sample.at >= cutoff);
+            }
         }
     }
 
@@ -192,11 +228,48 @@ mod tests {
         let mut history = MetricHistory::default();
         let gone = MetricKey::pod("prod", "gone", "CPU");
         let live = key("CPU");
-        history.record(&gone, 10, NOW - RETENTION_SECS - 1);
-        history.record(&live, 20, NOW);
+        history.record(&gone, 10, NOW - RETENTION_SECS - 10);
+        history.record(&live, 20, NOW - RETENTION_SECS + 5);
+        assert_eq!(
+            history.entries.len(),
+            2,
+            "within the cadence, record has not pruned"
+        );
+        history.prune(NOW);
         assert_eq!(history.entries.len(), 1);
         assert!(history.samples(&gone, Range::OneDay, NOW).is_empty());
         assert_eq!(history.samples(&live, Range::OneDay, NOW).len(), 1);
+    }
+
+    #[test]
+    fn record_does_not_prune_within_the_cadence() {
+        let mut history = MetricHistory::default();
+        let stale = MetricKey::pod("prod", "gone", "CPU");
+        let live = key("CPU");
+        history.record(&live, 20, NOW);
+        history.record(&stale, 10, NOW - RETENTION_SECS);
+        history.record(&live, 20, NOW + PRUNE_INTERVAL_SECS - 1);
+        assert_eq!(
+            history.entries.len(),
+            2,
+            "no prune before the cadence elapses"
+        );
+        history.record(&live, 30, NOW + PRUNE_INTERVAL_SECS);
+        assert_eq!(history.entries.len(), 1, "pruned once the cadence elapses");
+        assert!(!history.entries.contains_key(&stale));
+    }
+
+    #[test]
+    fn out_of_order_readings_still_drop_expired_samples_on_prune() {
+        let mut history = MetricHistory::default();
+        let cpu = key("CPU");
+        history.record(&cpu, 1, NOW);
+        history.record(&cpu, 2, NOW - RETENTION_SECS - 10);
+        history.prune(NOW);
+        let samples = history.samples(&cpu, Range::OneDay, NOW);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].at, NOW);
+        assert!(!history.entries[&cpu].ascending);
     }
 
     #[test]
