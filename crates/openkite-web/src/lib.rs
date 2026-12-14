@@ -38,6 +38,8 @@ pub use live::Live;
 #[cfg(target_arch = "wasm32")]
 pub mod hydrate;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod shell_api;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod term_api;
 
 // Everything below needs axum/tokio/dioxus-ssr, none of which build for wasm32
@@ -56,7 +58,7 @@ mod server {
         extract::{Path, Query, State},
         http::{header, StatusCode},
         response::{Html, IntoResponse, Response},
-        routing::{get, post},
+        routing::{delete, get, post},
         Router,
     };
     use dioxus::prelude::*;
@@ -127,6 +129,18 @@ mod server {
             // The dock posts one command line per keystroke-run and reads back the lines the
             // pod printed; it shares the same narrow live state as the other API routes.
             .route("/api/term", post(crate::term_api::term))
+            // Throwaway shell pods: create one, stream its exec session over chunked HTTP, and
+            // feed input/resize back through the same narrow live state.
+            .route("/api/shell", post(crate::shell_api::create))
+            .route("/api/shell/{id}/stream", get(crate::shell_api::stream))
+            .route("/api/shell/{id}/input", post(crate::shell_api::input))
+            .route("/api/shell/{id}/resize", post(crate::shell_api::resize))
+            .route("/api/shell/{id}", delete(crate::shell_api::delete))
+            // Settings live in a ConfigMap, so they survive a restart without a redeploy.
+            .route(
+                "/api/settings",
+                get(crate::shell_api::settings).post(crate::shell_api::save_settings),
+            )
             .with_state(Arc::clone(&live));
         router
             .fallback(not_found)
@@ -144,6 +158,12 @@ mod server {
 
         let listener = tokio::net::TcpListener::bind(address).await?;
         let live = Arc::new(Live::connect().await);
+        // Shell pods outlive their browser tabs when a client vanishes, so the reaper runs for as
+        // long as the process does; without a cluster there is nothing to reap.
+        if let Some(client) = live.client() {
+            let settings = crate::shell_api::ShellSettings::from_env();
+            crate::shell_api::spawn_janitor(client, settings.namespace.clone(), settings.ttl());
+        }
         tracing::info!(%address, version = version(), "openkite-web listening");
 
         axum::serve(listener, router(live))

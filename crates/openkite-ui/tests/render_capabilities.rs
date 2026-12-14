@@ -107,11 +107,12 @@ fn one_dock_renders_the_control_where_exec_exists_and_the_hatch_where_it_does_no
     let desktop = render(terminal_dock(), HostCapabilities::desktop());
     let no_exec = render(terminal_dock(), host_without_exec());
 
-    // Both shipped hosts answer the terminal, from the same component.
+    // Both shipped hosts answer the terminal, from the same component: the tab offers a session
+    // instead of explaining it away.
     for (name, html) in [("web", &web), ("desktop", &desktop)] {
         assert!(
-            html.contains("class=\"term-prompt\""),
-            "the {name} host renders no terminal prompt: {html}"
+            html.contains("data-testid=\"term-idle\""),
+            "the {name} host offers no shell session on the terminal tab: {html}"
         );
         assert!(
             !html.contains("data-term-hatch=\"true\""),
