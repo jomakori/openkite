@@ -20,8 +20,7 @@ use openkite_engine::actions::{
 use openkite_engine::catalogue::{columns_for, CatalogueEntry};
 use openkite_engine::Engine;
 use openkite_ui::detail::{DetailEvent, DetailMetrics, ObjectDetail};
-use openkite_ui::inspector::Container;
-use openkite_ui::inspector::MetricCard;
+use openkite_ui::inspector::{Container, MetricCard, Range};
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
 use openkite_ui::overview::{
     ArgoRow, CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout,
@@ -31,6 +30,7 @@ use openkite_ui::table::{ColumnView, Row};
 use openkite_ui::{CatalogueKind, CATALOGUE};
 
 use crate::actions_api::{ActionFailure, ActionRequest};
+use crate::metric_history::{self, MetricKey};
 
 /// Budget for any single cluster list call; a slower query yields an empty result, not a hang.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,7 +82,13 @@ impl Live {
         }
 
         match Engine::connect(None).await {
-            Ok(engine) => Live::from_engine(engine),
+            Ok(engine) => {
+                let live = Live::from_engine(engine);
+                if let Some(client) = live.client() {
+                    tokio::spawn(sample_pod_metrics(client));
+                }
+                live
+            }
             Err(error) => {
                 tracing::warn!(%error, "engine connect failed; serving an empty console");
                 Live::Unavailable
@@ -636,6 +642,7 @@ impl Live {
                 request.namespace.as_deref(),
                 name,
                 metrics_served,
+                request.range,
             )
             .await
         } else {
@@ -1039,6 +1046,43 @@ fn mounts_of(container: &serde_json::Value) -> String {
     }
 }
 
+/// Feeds the per-object history while the server runs, so a chart has the samples from
+/// before the inspector was opened, not only the ones its own refreshes fetched.
+async fn sample_pod_metrics(client: kube::Client) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        ticker.tick().await;
+        let (pods, usage) = tokio::join!(
+            timed(list_all::<Pod>(client.clone())),
+            timed(fetch_pod_usage(client.clone())),
+        );
+        let (Some(pods), Some(usage)) = (pods, usage) else {
+            continue;
+        };
+        let at = now_secs();
+        for pod in &pods {
+            let name = pod.metadata.name.as_deref().unwrap_or_default();
+            let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
+            if name.is_empty() || namespace.is_empty() {
+                continue;
+            }
+            let key = format!("{namespace}/{name}");
+            let cpu = usage.cpu.get(&key).copied();
+            let mem = usage.mem.get(&key).copied();
+            for (label, used, request) in [
+                ("CPU", cpu, pod_cpu_request(pod)),
+                ("Memory", mem, pod_memory_request(pod)),
+            ] {
+                let Some(used) = used else {
+                    continue;
+                };
+                let pct = percent(used, request);
+                metric_history::record(&MetricKey::pod(namespace, name, label), pct, at);
+            }
+        }
+    }
+}
+
 /// Usage for one pod from `metrics.k8s.io`, against the pod's own requests. A cluster
 /// without a metrics source answers that read with nothing, which is a note on the panel
 /// rather than a failed detail request.
@@ -1048,6 +1092,7 @@ async fn pod_detail_metrics(
     namespace: Option<&str>,
     name: &str,
     metrics_served: bool,
+    range: Range,
 ) -> (Option<DetailMetrics>, Option<String>) {
     const NO_SOURCE: &str = "No metrics-server is reporting usage on this cluster.";
     // The apiserver serves metrics, it just has nothing for this object (a finished pod,
@@ -1098,8 +1143,9 @@ async fn pod_detail_metrics(
     let (cpu_used, mem_used) = (summed("/usage/cpu"), summed("/usage/memory"));
     let (cpu_request, mem_request) = pod_json_requests(raw);
 
-    // One card per resource, each carrying the reading that produced it. History past this
-    // point is the panel's: it appends a sample per refresh it actually sees.
+    // One card per resource, each carrying the server's series for the requested window.
+    // The current reading is recorded first so the point just measured is always in it.
+    let now = now_secs();
     let mut cards = Vec::new();
     for (label, used, request, format) in [
         (
@@ -1111,11 +1157,13 @@ async fn pod_detail_metrics(
         ("Memory", mem_used, mem_request, format_memory),
     ] {
         let pct = percent(used, request);
+        let key = MetricKey::pod(namespace, name, label);
+        metric_history::record(&key, pct, now);
         cards.push(MetricCard {
             label: label.to_owned(),
             value: usage_pair(used, request, format),
             pct,
-            samples: vec![pct],
+            samples: metric_history::series(&key, range, now),
             reported: 1,
             wanted: 1,
         });

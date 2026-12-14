@@ -8,7 +8,7 @@ use dioxus::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::detail::DetailReply;
 use openkite_ui::detail::ObjectDetail;
-use openkite_ui::inspector::{Detail, DetailState, InspectorData, InspectorState, Tab};
+use openkite_ui::inspector::{Detail, DetailState, InspectorData, InspectorState, Range, Tab};
 use openkite_ui::{Inspector, Permissions, ResourceTable, Row, TableState};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
@@ -132,6 +132,7 @@ pub fn TableView(props: TableViewProps) -> Element {
     let detail = use_resource(move || {
         #[cfg(target_arch = "wasm32")]
         let _ = tick();
+        let range = inspector().range;
         let kind = fetch_kind.clone();
         let rows = fetch_rows.clone();
         let targets = fetch_targets.clone();
@@ -150,7 +151,7 @@ pub fn TableView(props: TableViewProps) -> Element {
                 Some(_) => None,
                 None => row.namespace.as_deref(),
             };
-            request_detail(request_kind, namespace, name).await
+            request_detail(request_kind, namespace, name, range).await
         }
     });
 
@@ -224,12 +225,13 @@ pub fn TableView(props: TableViewProps) -> Element {
         next.show_tab(&tab_kind, tab);
         inspector.set(next);
     });
-    // Without this the range strip renders but every chip is inert: `on_range` defaults to a
-    // no-op, so the window never leaves its default and the card keeps plotting one hour.
-    let on_range = use_callback(move |range: openkite_ui::inspector::Range| {
+    // The write is what re-runs the detail resource with the new window; picking the chip
+    // already showing changes nothing, so it must not refetch.
+    let on_range = use_callback(move |range: Range| {
         let mut next = inspector();
-        next.set_range(range);
-        inspector.set(next);
+        if next.set_range(range) {
+            inspector.set(next);
+        }
     });
     let action_kind = inspector_kind.clone();
     let on_action = use_callback(move |action: String| {
@@ -322,11 +324,12 @@ enum Fetch {
 /// Asks the server for one object's detail. The fetch is aborted when this future is dropped,
 /// which is what closing the inspector does, so a late reply can never paint a closed panel.
 #[cfg(target_arch = "wasm32")]
-async fn request_detail(kind: &str, namespace: Option<&str>, name: &str) -> Fetch {
+async fn request_detail(kind: &str, namespace: Option<&str>, name: &str, range: Range) -> Fetch {
     let payload = serde_json::json!({
         "kind": kind,
         "namespace": namespace,
         "name": name,
+        "range": range.id(),
     });
     let Some(window) = web_sys::window() else {
         return Fetch::Failed("This browser has no window to fetch from.".to_owned());
@@ -381,7 +384,12 @@ async fn request_detail(kind: &str, namespace: Option<&str>, name: &str) -> Fetc
 /// Server-side rendering never asks: the panes render their pending state, and the hydrated
 /// client fills them. A test build therefore sees exactly that pending state.
 #[cfg(not(target_arch = "wasm32"))]
-async fn request_detail(_kind: &str, _namespace: Option<&str>, _name: &str) -> Fetch {
+async fn request_detail(
+    _kind: &str,
+    _namespace: Option<&str>,
+    _name: &str,
+    _range: Range,
+) -> Fetch {
     Fetch::Idle
 }
 

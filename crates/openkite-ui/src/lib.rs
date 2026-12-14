@@ -52,7 +52,7 @@ pub use inspector::{
     InspectorData, InspectorState, Manifest, MetricCard, QuickAction, Range, ResourceLink,
     SchemaNode, Tab,
 };
-pub use inspector_view::{Inspector, InspectorProps, MetricHistory};
+pub use inspector_view::{Inspector, InspectorProps};
 pub use logs::{DockAction, DockTab, Level, LogDock, LogLine, LogPane, PodChoice};
 pub use logs_view::{Dock, DockProps};
 // The host descriptor is wire data, but every view that asks "can I offer this?" needs the type,

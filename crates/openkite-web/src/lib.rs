@@ -34,6 +34,8 @@ pub mod kinds;
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
 #[cfg(not(target_arch = "wasm32"))]
+mod metric_history;
+#[cfg(not(target_arch = "wasm32"))]
 pub use live::Live;
 #[cfg(target_arch = "wasm32")]
 pub mod hydrate;

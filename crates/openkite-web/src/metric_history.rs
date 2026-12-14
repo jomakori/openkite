@@ -1,0 +1,212 @@
+//! Per-object usage history for the inspector's metric charts.
+//!
+//! The server owns the series so a chart can show the window the reader picked: a browser
+//! tab only observes the handful of samples it happened to fetch since it opened and loses
+//! even those when the panel closes.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+use openkite_ui::inspector::Range;
+use openkite_ui::metrics::SAMPLE_CAP;
+
+/// How long a sample stays plottable and an unseen object's series is kept.
+pub const RETENTION_SECS: i64 = 24 * 60 * 60;
+
+/// One reading at a wall-clock second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub at: i64,
+    pub pct: u8,
+}
+
+/// Identifies one metric of one object.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MetricKey {
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+    pub label: String,
+}
+
+impl MetricKey {
+    pub fn pod(namespace: &str, name: &str, label: &str) -> Self {
+        MetricKey {
+            kind: "pods".to_owned(),
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            label: label.to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Entry {
+    samples: Vec<Sample>,
+    last_seen: i64,
+}
+
+/// Timestamped series keyed by object and metric label.
+#[derive(Debug, Default)]
+pub struct MetricHistory {
+    entries: HashMap<MetricKey, Entry>,
+}
+
+impl MetricHistory {
+    /// Appends one reading. A second reading in the same tick replaces the first instead of
+    /// doubling that point on the line, and anything older than the retention window or an
+    /// object unseen for a whole day is dropped.
+    pub fn record(&mut self, key: &MetricKey, pct: u8, at: i64) {
+        self.prune(at);
+        let entry = self.entries.entry(key.clone()).or_insert_with(|| Entry {
+            samples: Vec::new(),
+            last_seen: at,
+        });
+        entry.last_seen = entry.last_seen.max(at);
+        match entry.samples.last_mut() {
+            Some(last) if last.at == at => last.pct = pct,
+            _ => entry.samples.push(Sample { at, pct }),
+        }
+    }
+
+    /// Drops keys unseen for more than [`RETENTION_SECS`] and samples that fell out of that
+    /// window, relative to `now`.
+    pub fn prune(&mut self, now: i64) {
+        let cutoff = now - RETENTION_SECS;
+        self.entries.retain(|_, entry| entry.last_seen >= cutoff);
+        for entry in self.entries.values_mut() {
+            entry.samples.retain(|sample| sample.at >= cutoff);
+        }
+    }
+
+    /// The readings of `key` inside `range`, oldest first, downsampled to at most
+    /// [`SAMPLE_CAP`] points by bucket mean.
+    pub fn samples(&self, key: &MetricKey, range: Range, now: i64) -> Vec<Sample> {
+        let since = now - range.window().as_secs() as i64;
+        let mut in_range: Vec<Sample> = self
+            .entries
+            .get(key)
+            .map(|entry| {
+                entry
+                    .samples
+                    .iter()
+                    .filter(|sample| sample.at >= since && sample.at <= now)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        in_range.sort_by_key(|sample| sample.at);
+        downsample(in_range)
+    }
+}
+
+/// Averages contiguous buckets down to [`SAMPLE_CAP`] points. The first and last timestamps
+/// are kept verbatim so the plotted series spans the same window the samples did.
+fn downsample(samples: Vec<Sample>) -> Vec<Sample> {
+    let len = samples.len();
+    if len <= SAMPLE_CAP {
+        return samples;
+    }
+    (0..SAMPLE_CAP)
+        .map(|bucket| {
+            let start = bucket * len / SAMPLE_CAP;
+            let end = ((bucket + 1) * len / SAMPLE_CAP).max(start + 1);
+            let slice = &samples[start..end];
+            let sum: usize = slice.iter().map(|sample| usize::from(sample.pct)).sum();
+            let pct = ((sum + slice.len() / 2) / slice.len()) as u8;
+            let at = if bucket == 0 {
+                slice[0].at
+            } else if bucket + 1 == SAMPLE_CAP {
+                slice[slice.len() - 1].at
+            } else {
+                (slice[0].at + slice[slice.len() - 1].at) / 2
+            };
+            Sample { at, pct }
+        })
+        .collect()
+}
+
+static HISTORY: LazyLock<Mutex<MetricHistory>> =
+    LazyLock::new(|| Mutex::new(MetricHistory::default()));
+
+fn history() -> std::sync::MutexGuard<'static, MetricHistory> {
+    HISTORY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Records a sample in the process-wide history.
+pub fn record(key: &MetricKey, pct: u8, at: i64) {
+    history().record(key, pct, at);
+}
+
+/// The process-wide series for `key` inside `range`, oldest first.
+pub fn series(key: &MetricKey, range: Range, now: i64) -> Vec<u8> {
+    history()
+        .samples(key, range, now)
+        .into_iter()
+        .map(|sample| sample.pct)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn key(label: &str) -> MetricKey {
+        MetricKey::pod("prod", "api", label)
+    }
+
+    /// Seeds 24 hours of 15-second readings, oldest first.
+    fn seeded_day() -> (MetricHistory, MetricKey) {
+        let mut history = MetricHistory::default();
+        let cpu = key("CPU");
+        for step in 0..=5760i64 {
+            let at = NOW - RETENTION_SECS + step * 15;
+            history.record(&cpu, (step % 100) as u8, at);
+        }
+        (history, cpu)
+    }
+
+    #[test]
+    fn a_seeded_day_spans_a_day_and_fifteen_minutes_spans_fifteen_minutes() {
+        let (history, cpu) = seeded_day();
+
+        let day = history.samples(&cpu, Range::OneDay, NOW);
+        assert_eq!(day.len(), SAMPLE_CAP, "downsampled to the cap");
+        assert_eq!(day[0].at, NOW - RETENTION_SECS, "starts 24h back");
+        assert_eq!(day[day.len() - 1].at, NOW, "ends at now");
+        assert_eq!(day[day.len() - 1].at - day[0].at, RETENTION_SECS);
+
+        let short = history.samples(&cpu, Range::FifteenMinutes, NOW);
+        assert!(short.len() <= SAMPLE_CAP);
+        assert_eq!(short[0].at, NOW - 900, "no older than the 15m window");
+        assert_eq!(short[short.len() - 1].at, NOW);
+        assert_eq!(short[short.len() - 1].at - short[0].at, 900);
+    }
+
+    #[test]
+    fn an_object_unseen_for_a_day_is_pruned() {
+        let mut history = MetricHistory::default();
+        let gone = MetricKey::pod("prod", "gone", "CPU");
+        let live = key("CPU");
+        history.record(&gone, 10, NOW - RETENTION_SECS - 1);
+        history.record(&live, 20, NOW);
+        assert_eq!(history.entries.len(), 1);
+        assert!(history.samples(&gone, Range::OneDay, NOW).is_empty());
+        assert_eq!(history.samples(&live, Range::OneDay, NOW).len(), 1);
+    }
+
+    #[test]
+    fn a_second_reading_in_the_same_tick_replaces_the_first() {
+        let mut history = MetricHistory::default();
+        let cpu = key("CPU");
+        history.record(&cpu, 10, NOW);
+        history.record(&cpu, 40, NOW);
+        let samples = history.samples(&cpu, Range::OneHour, NOW);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].pct, 40);
+    }
+}
