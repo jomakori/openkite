@@ -161,8 +161,7 @@ mod server {
         // Shell pods outlive their browser tabs when a client vanishes, so the reaper runs for as
         // long as the process does; without a cluster there is nothing to reap.
         if let Some(client) = live.client() {
-            let settings = crate::shell_api::ShellSettings::from_env();
-            crate::shell_api::spawn_janitor(client, settings.namespace.clone(), settings.ttl());
+            crate::shell_api::spawn_janitor(client);
         }
         tracing::info!(%address, version = version(), "openkite-web listening");
 
