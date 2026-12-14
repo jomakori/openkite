@@ -136,8 +136,8 @@ async fn grouped_kinds_render_their_rows() {
 
     for (uri, heading) in [
         ("/workloads/deployments", "<h1>Deployments</h1>"),
-        ("/other/applications", "<h1>Application</h1>"),
         ("/custom-resources/applications", "<h1>Applications</h1>"),
+        ("/custom-resources/appprojects", "<h1>Projects</h1>"),
     ] {
         let (status, body) = fetch(live.clone(), uri).await;
         assert_eq!(status, StatusCode::OK, "{uri} did not answer");
