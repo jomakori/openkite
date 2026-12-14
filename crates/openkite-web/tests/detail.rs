@@ -116,11 +116,14 @@ async fn detail_for_a_missing_object_is_a_clean_404() {
 
 #[tokio::test]
 async fn detail_for_a_project_returns_its_manifest_and_no_events() {
-    let (_apiserver, live) =
-        live_with_access(&[("get", "argoproj.io", "projects"), ("list", "", "events")]).await;
+    let (_apiserver, live) = live_with_access(&[
+        ("get", "argoproj.io", "appprojects"),
+        ("list", "", "events"),
+    ])
+    .await;
     let (status, body) = post_detail(
         live,
-        json!({ "group": "argoproj.io", "kind": "projects", "namespace": "argocd", "name": "demo-checkout" }),
+        json!({ "group": "argoproj.io", "kind": "appprojects", "namespace": "argocd", "name": "demo-checkout" }),
     )
     .await;
 
