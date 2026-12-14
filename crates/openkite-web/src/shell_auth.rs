@@ -1,9 +1,10 @@
 //! Who may drive the shell and settings routes.
 //!
-//! A request from loopback is the local developer (or a test) and needs no token. Every other
-//! peer has to present a Cloudflare Access JWT in `Cf-Access-Jwt-Assertion`, signed by the team's
-//! JWKS and addressed to a configured audience. When the team domain or audience is unset the
-//! gate fails closed: non-loopback requests are refused rather than trusted.
+//! When Cloudflare Access is not configured (dev and test runs), a request from loopback is the
+//! local developer and needs no token; every other peer is refused. When Access is configured,
+//! every peer — loopback included, since a sidecar proxy can arrive on loopback — has to present
+//! a Cloudflare Access JWT in `Cf-Access-Jwt-Assertion`, signed by the team's JWKS and addressed
+//! to a configured audience.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -34,6 +35,9 @@ const LEEWAY_SECONDS: i64 = 60;
 
 /// How long a fetched JWKS may serve tokens before it is fetched again.
 const JWKS_TTL: Duration = Duration::from_secs(600);
+
+/// Minimum spacing between forced unknown-kid refetches, so a junk `kid` cannot drive HTTP.
+const MIN_REFETCH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The authenticated caller of a shell or settings route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,10 +72,9 @@ impl AccessConfig {
     /// Reads the deployment settings; `None` when either variable is missing or empty.
     #[must_use]
     pub fn from_env() -> Option<Self> {
-        let team = std::env::var(TEAM_DOMAIN_ENV)
+        let team_domain = std::env::var(TEAM_DOMAIN_ENV)
             .ok()
-            .map(|value| value.trim().trim_end_matches('/').to_owned())
-            .filter(|value| !value.is_empty())?;
+            .and_then(|value| normalise_team(&value))?;
         let aud = std::env::var(AUD_ENV).ok()?;
         let auds: Vec<String> = aud
             .split(',')
@@ -82,16 +85,6 @@ impl AccessConfig {
         if auds.is_empty() {
             return None;
         }
-        let team = team
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .to_owned();
-        let team_domain = if team.contains('.') {
-            team
-        } else {
-            format!("{team}.cloudflareaccess.com")
-        };
         Some(Self { team_domain, auds })
     }
 
@@ -105,6 +98,25 @@ impl AccessConfig {
     #[must_use]
     pub fn jwks_url(&self) -> String {
         format!("https://{}/cdn-cgi/access/certs", self.team_domain)
+    }
+}
+
+/// Turns the configured team value into a bare `<team>.cloudflareaccess.com` host.
+///
+/// Accepts a bare team name or a full `https://...` URL; `None` when there is nothing left.
+fn normalise_team(raw: &str) -> Option<String> {
+    let team = raw.trim().trim_end_matches('/');
+    let team = team
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let team = team.trim_end_matches('/');
+    if team.is_empty() {
+        return None;
+    }
+    if team.contains('.') {
+        Some(team.to_owned())
+    } else {
+        Some(format!("{team}.cloudflareaccess.com"))
     }
 }
 
@@ -331,10 +343,17 @@ impl ShellAuth {
     }
 
     async fn jwks(&self, config: &AccessConfig, refresh: bool) -> Result<Jwks, String> {
-        let mut cached = self.jwks.lock().await;
-        if !refresh {
+        // Copy the cached keys out of the lock before any await: an HTTP fetch must never
+        // serialise every other request behind the mutex.
+        {
+            let cached = self.jwks.lock().await;
             if let Some(entry) = cached.as_ref() {
-                if entry.fetched.elapsed() < JWKS_TTL {
+                if !refresh && entry.fetched.elapsed() < JWKS_TTL {
+                    return Ok(entry.keys.clone());
+                }
+                if refresh && entry.fetched.elapsed() < MIN_REFETCH_INTERVAL {
+                    // A junk kid is attacker-controlled; serve the cached keys and let the
+                    // caller fail verification instead of amplifying HTTP requests.
                     return Ok(entry.keys.clone());
                 }
             }
@@ -355,6 +374,7 @@ impl ShellAuth {
             .json()
             .await
             .map_err(|error| format!("invalid Cloudflare Access keys: {error}"))?;
+        let mut cached = self.jwks.lock().await;
         *cached = Some(CachedJwks {
             keys: keys.clone(),
             fetched: Instant::now(),
@@ -362,9 +382,10 @@ impl ShellAuth {
         Ok(keys)
     }
 
-    /// Decides who is calling: loopback is local, anything else needs a verified Access token.
+    /// Decides who is calling: loopback is local only when Access is unconfigured; otherwise
+    /// every peer needs a verified Access token.
     pub async fn authorize(&self, peer: IpAddr, headers: &HeaderMap) -> Result<Caller, String> {
-        if peer.is_loopback() {
+        if peer.is_loopback() && self.config.is_none() {
             return Ok(Caller::Local);
         }
         let config = self.config.as_ref().ok_or_else(|| {
@@ -491,6 +512,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loopback_is_not_local_once_access_is_configured() {
+        let auth = ShellAuth::with_config(Some(AccessConfig {
+            team_domain: "team.cloudflareaccess.com".to_owned(),
+            auds: auds(),
+        }));
+        let peer: IpAddr = "127.0.0.1".parse().expect("an ip");
+        let error = auth
+            .authorize(peer, &HeaderMap::new())
+            .await
+            .expect_err("loopback still needs a token when Access is configured");
+        assert!(error.contains(JWT_HEADER), "{error}");
+        let error = auth
+            .authorize(peer, &header_with("not-a-jwt"))
+            .await
+            .expect_err("invalid token from loopback is refused");
+        assert!(
+            error.contains("segments") || error.contains("base64url"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_missing_header_is_refused() {
         let auth = ShellAuth::with_config(Some(AccessConfig {
             team_domain: "team.cloudflareaccess.com".to_owned(),
@@ -583,14 +626,88 @@ mod tests {
 
     #[test]
     fn a_bare_team_name_becomes_the_cloudflare_domain() {
-        let config = AccessConfig {
-            team_domain: "team.cloudflareaccess.com".to_owned(),
+        let bare = AccessConfig {
+            team_domain: normalise_team("team").expect("a bare team name expands"),
             auds: auds(),
         };
-        assert_eq!(config.issuer(), ISSUER);
+        assert_eq!(bare.issuer(), ISSUER);
+        assert_eq!(bare.team_domain, "team.cloudflareaccess.com");
+
+        let url = AccessConfig {
+            team_domain: normalise_team("https://team.cloudflareaccess.com/")
+                .expect("a full URL normalises"),
+            auds: auds(),
+        };
+        assert_eq!(url.issuer(), ISSUER);
         assert_eq!(
-            config.jwks_url(),
+            url.jwks_url(),
             "https://team.cloudflareaccess.com/cdn-cgi/access/certs"
         );
+
+        assert_eq!(normalise_team("   "), None);
+        assert_eq!(normalise_team(""), None);
+    }
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let saved = pairs
+                .iter()
+                .map(|(name, _)| (*name, std::env::var(name).ok()))
+                .collect();
+            for (name, value) in pairs {
+                std::env::set_var(name, value);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_router_refuses_shell_creates_without_a_valid_token_when_access_is_set() {
+        let _env = EnvGuard::set(&[(TEAM_DOMAIN_ENV, "team"), (AUD_ENV, "aud-1")]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a listener");
+        let address = listener.local_addr().expect("a local address");
+        let app = crate::router(Arc::new(crate::Live::Unavailable));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("a client");
+        let url = format!("http://{address}/api/shell");
+
+        let missing = client.post(&url).send().await.expect("a reply");
+        assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let invalid = client
+            .post(&url)
+            .header(JWT_HEADER, "not-a-jwt")
+            .send()
+            .await
+            .expect("a reply");
+        assert_eq!(invalid.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        server.abort();
     }
 }

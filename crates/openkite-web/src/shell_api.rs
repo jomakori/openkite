@@ -242,20 +242,27 @@ fn console_namespace(settings: &ShellSettings) -> String {
 /// A fresh session id: the pod name is the id, so a client only ever hands back one string.
 ///
 /// The suffix is 128 bits from the OS CSPRNG, rendered as lowercase hex.
-#[must_use]
-pub fn new_id() -> String {
+///
+/// Fails only when the OS CSPRNG refuses to produce bytes; the caller turns that into a 503.
+pub fn new_id() -> Result<String, ShellFailure> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 16];
-    SystemRandom::new()
+    csprng()
         .fill(&mut bytes)
-        .expect("the OS CSPRNG must yield 16 bytes");
+        .map_err(|_| ShellFailure::unavailable("the OS CSPRNG is unavailable"))?;
     let mut id = String::with_capacity(POD_PREFIX.len() + 32);
     id.push_str(POD_PREFIX);
     for byte in bytes {
         id.push(HEX[usize::from(byte >> 4)] as char);
         id.push(HEX[usize::from(byte & 0x0f)] as char);
     }
-    id
+    Ok(id)
+}
+
+/// One shared CSPRNG for id minting.
+fn csprng() -> &'static SystemRandom {
+    static RNG: OnceLock<SystemRandom> = OnceLock::new();
+    RNG.get_or_init(SystemRandom::new)
 }
 
 /// Whether `id` is one this module minted: the prefix, then exactly 32 lowercase hex characters.
@@ -459,11 +466,36 @@ enum ShellCommand {
     Close,
 }
 
-/// A live exec session, addressable by pod id from the input/resize/delete routes.
+/// A session table entry: either a reserved slot waiting for its stream or a live exec session,
+/// addressable by pod id from the input/resize/delete routes.
 struct ShellSession {
-    /// Identity of the caller that opened the stream.
+    /// Identity of the caller that created the shell.
     owner: String,
-    commands: mpsc::Sender<ShellCommand>,
+    /// `None` while the create is still making the pod; `Some` once the stream owns the exec.
+    commands: Option<mpsc::Sender<ShellCommand>>,
+}
+
+/// Reserves a slot for a new shell in one critical section: check the cap and insert a pending
+/// entry without dropping the lock, so concurrent creates cannot overshoot the cap. A pending
+/// entry holds its slot until its stream opens, it is deleted, or a failed create releases it.
+fn reserve_slot(
+    table: &mut HashMap<String, ShellSession>,
+    owner: &str,
+) -> Result<String, ShellFailure> {
+    if table.len() >= MAX_SESSIONS {
+        return Err(ShellFailure::too_many(format!(
+            "at most {MAX_SESSIONS} shell sessions may be open at once"
+        )));
+    }
+    let id = new_id()?;
+    table.insert(
+        id.clone(),
+        ShellSession {
+            owner: owner.to_owned(),
+            commands: None,
+        },
+    );
+    Ok(id)
 }
 
 /// Process-wide session table. Keyed by pod id, which is also the name the client holds.
@@ -645,17 +677,25 @@ async fn create_inner(
     caller: &Caller,
     table: &Mutex<HashMap<String, ShellSession>>,
 ) -> Result<ShellCreated, ShellFailure> {
-    if table.lock().await.len() >= MAX_SESSIONS {
-        return Err(ShellFailure::too_many(format!(
-            "at most {MAX_SESSIONS} shell sessions may be open at once"
-        )));
-    }
-    let client = client_or_refuse(live)?;
+    // The cap check and the reservation share one lock, so N concurrent creates cannot overshoot.
+    let id = {
+        let mut table = table.lock().await;
+        reserve_slot(&mut table, caller.identity())?
+    };
+    let client = match client_or_refuse(live) {
+        Ok(client) => client,
+        Err(failure) => {
+            table.lock().await.remove(&id);
+            return Err(failure);
+        }
+    };
     let (settings, _) = load_settings(&client, &ShellSettings::from_env()).await;
 
-    ensure_rbac(&client, &settings).await?;
+    if let Err(failure) = ensure_rbac(&client, &settings).await {
+        table.lock().await.remove(&id);
+        return Err(failure);
+    }
 
-    let id = new_id();
     let mut pod = pod_manifest(&settings, &id);
     pod.metadata
         .annotations
@@ -663,6 +703,7 @@ async fn create_inner(
         .insert(OWNER_ANNOTATION.to_owned(), caller.identity().to_owned());
     let api: Api<Pod> = Api::namespaced(client.clone(), &settings.namespace);
     if let Err(error) = api.create(&PostParams::default(), &pod).await {
+        table.lock().await.remove(&id);
         return Err(ShellFailure::unavailable(format!(
             "could not create shell pod in {}: {error}",
             settings.namespace
@@ -672,6 +713,7 @@ async fn create_inner(
     if let Err(failure) = wait_ready(&api, &id).await {
         // A pod that never became Ready is garbage; do not leave it behind for the janitor.
         let _ = api.delete(&id, &DeleteParams::default()).await;
+        table.lock().await.remove(&id);
         return Err(failure);
     }
 
@@ -932,9 +974,11 @@ async fn stream_inner(live: &Live, caller: &Caller, id: &str) -> Result<Body, Sh
                     "shell {id} belongs to another caller"
                 )));
             }
-            return Err(ShellFailure::conflict(format!(
-                "shell {id} already has an open stream"
-            )));
+            if session.commands.is_some() {
+                return Err(ShellFailure::conflict(format!(
+                    "shell {id} already has an open stream"
+                )));
+            }
         }
     }
 
@@ -952,13 +996,34 @@ async fn stream_inner(live: &Live, caller: &Caller, id: &str) -> Result<Body, Sh
 
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
     let (command_tx, command_rx) = mpsc::channel::<ShellCommand>(STREAM_QUEUE);
-    sessions().lock().await.insert(
-        id.to_owned(),
-        ShellSession {
-            owner: caller.identity().to_owned(),
-            commands: command_tx,
-        },
-    );
+    let mut table = sessions().lock().await;
+    let refused = match table.get_mut(id) {
+        Some(existing) if existing.owner != caller.identity() => Some(Err(
+            ShellFailure::forbidden(format!("shell {id} belongs to another caller")),
+        )),
+        Some(existing) if existing.commands.is_some() => Some(Err(ShellFailure::conflict(
+            format!("shell {id} already has an open stream"),
+        ))),
+        Some(existing) => {
+            existing.commands = Some(command_tx);
+            None
+        }
+        None => {
+            table.insert(
+                id.to_owned(),
+                ShellSession {
+                    owner: caller.identity().to_owned(),
+                    commands: Some(command_tx),
+                },
+            );
+            None
+        }
+    };
+    drop(table);
+    if let Some(result) = refused {
+        session.close();
+        return result;
+    }
     tokio::spawn(drive(
         session,
         command_rx,
@@ -1153,7 +1218,8 @@ pub async fn delete(
         .lock()
         .await
         .remove(&id)
-        .is_some_and(|session| session.commands.try_send(ShellCommand::Close).is_ok());
+        .and_then(|session| session.commands)
+        .is_some_and(|commands| commands.try_send(ShellCommand::Close).is_ok());
     delete_pod(&client, &settings.namespace, &id).await;
     Json(serde_json::json!({ "ok": true, "closed_stream": closed })).into_response()
 }
@@ -1176,7 +1242,12 @@ async fn session_commands(
             "shell {id} belongs to another caller"
         )));
     }
-    Ok(session.commands.clone())
+    let commands = session.commands.as_ref().ok_or_else(|| {
+        ShellFailure::conflict(format!(
+            "shell {id} has no open stream; open /api/shell/{id}/stream first"
+        ))
+    })?;
+    Ok(commands.clone())
 }
 
 async fn delete_pod(client: &Client, namespace: &str, id: &str) {
@@ -1466,7 +1537,7 @@ mod tests {
 
     #[test]
     fn shell_ids_are_prefixed_and_bounded() {
-        let id = new_id();
+        let id = new_id().expect("an id from the OS CSPRNG");
         assert!(is_shell_id(&id), "{id} should be a shell id");
         assert_eq!(id.len(), POD_PREFIX.len() + 32);
         assert!(!is_shell_id("openkite-shell-0a1b2c3"));
@@ -1481,7 +1552,7 @@ mod tests {
         ));
         assert!(!is_shell_id("kube-system"));
         assert!(!is_shell_id("../../etc/passwd"));
-        assert_ne!(new_id(), new_id());
+        assert_ne!(new_id().expect("an id"), new_id().expect("another id"));
     }
 
     #[test]
@@ -1528,7 +1599,7 @@ mod tests {
             id.to_owned(),
             ShellSession {
                 owner: "alice".to_owned(),
-                commands,
+                commands: Some(commands),
             },
         );
         let body = Bytes::from_static(b"{\"data\":\"ls\\n\"}");
@@ -1572,7 +1643,7 @@ mod tests {
                 format!("openkite-shell-{index:032x}"),
                 ShellSession {
                     owner: "alice".to_owned(),
-                    commands,
+                    commands: Some(commands),
                 },
             );
         }
@@ -1580,6 +1651,31 @@ mod tests {
             .await
             .expect_err("a full table must refuse");
         assert_eq!(failure.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn a_pending_reservation_holds_a_slot_and_a_failed_create_releases_it() {
+        let mut table = HashMap::new();
+        for _ in 0..MAX_SESSIONS - 1 {
+            reserve_slot(&mut table, "alice").expect("a free slot");
+        }
+        let pending = reserve_slot(&mut table, "alice").expect("the last slot");
+        assert!(
+            table[&pending].commands.is_none(),
+            "a reservation has no stream yet but must still count"
+        );
+        let full = reserve_slot(&mut table, "bob").expect_err("the cap is full");
+        assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS);
+
+        let live_table = Mutex::new(HashMap::new());
+        let failure = create_inner(&Live::Unavailable, &Caller::Local, &live_table)
+            .await
+            .expect_err("no cluster means no shell");
+        assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            live_table.lock().await.is_empty(),
+            "a create that failed must release its reservation"
+        );
     }
 
     #[test]
