@@ -15,6 +15,25 @@ use wasm_bindgen::JsCast;
 
 use crate::wire_events::DetailTarget;
 
+/// How often an open metrics tab re-reads usage. The sample cadence is the chart's resolution:
+/// asking faster just draws a busier line over the same snapshot.
+#[cfg(target_arch = "wasm32")]
+const METRICS_POLL_MS: u32 = 15_000;
+
+/// One poll interval. `document::eval` answers as soon as the bridge replies, not when the
+/// timer inside its script fires, so a loop waiting on it spins and pins the renderer; a
+/// `setTimeout` promise only settles when the interval is actually up.
+#[cfg(target_arch = "wasm32")]
+async fn poll_pause(ms: u32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Some(window) = web_sys::window() {
+            let _ =
+                window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub struct TableViewProps {
     /// Catalogue kind, e.g. `pods`.
@@ -91,10 +110,28 @@ pub fn TableView(props: TableViewProps) -> Element {
     // drop guard inside `request_detail` turns that into an aborted fetch. Switching is the
     // only write that reaches the signal with a new object — the table gets the inspected id
     // as a prop so the selected row follows the panel.
+    // Usage is a snapshot: the server answers with the reading it has now, so a chart only
+    // fills if the panel asks again. Poll while the metrics tab is open and the panel is up;
+    // every other tab keeps the one read it already has.
+    #[cfg(target_arch = "wasm32")]
+    let mut tick = use_signal(|| 0u32);
+    #[cfg(target_arch = "wasm32")]
+    let _ticker = use_future(move || async move {
+        loop {
+            poll_pause(METRICS_POLL_MS).await;
+            let state = inspector();
+            if state.open.is_some() && state.tab == Tab::Metrics {
+                tick += 1;
+            }
+        }
+    });
+
     let fetch_kind = props.kind.clone();
     let fetch_rows = props.rows.clone();
     let fetch_targets = props.targets.clone();
     let detail = use_resource(move || {
+        #[cfg(target_arch = "wasm32")]
+        let _ = tick();
         let kind = fetch_kind.clone();
         let rows = fetch_rows.clone();
         let targets = fetch_targets.clone();
@@ -187,6 +224,13 @@ pub fn TableView(props: TableViewProps) -> Element {
         next.show_tab(&tab_kind, tab);
         inspector.set(next);
     });
+    // Without this the range strip renders but every chip is inert: `on_range` defaults to a
+    // no-op, so the window never leaves its default and the card keeps plotting one hour.
+    let on_range = use_callback(move |range: openkite_ui::inspector::Range| {
+        let mut next = inspector();
+        next.set_range(range);
+        inspector.set(next);
+    });
     let action_kind = inspector_kind.clone();
     let on_action = use_callback(move |action: String| {
         let mut next = inspector();
@@ -255,6 +299,7 @@ pub fn TableView(props: TableViewProps) -> Element {
                 on_tab,
                 on_action,
                 on_goto,
+                on_range,
                 permissions: props.permissions.clone(),
             }
         }

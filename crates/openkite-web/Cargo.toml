@@ -80,6 +80,9 @@ wasm-bindgen-futures = "=0.4.80"
 # fetch; "AbortController"/"AbortSignal" let a superseded or closed inspector cancel it
 # instead of letting the reply land.
 web-sys = { version = "=0.3.107", features = ["Document", "Node", "EventTarget", "Event", "Element", "HtmlElement", "Window", "Storage", "Location", "Navigator", "Clipboard", "console", "Request", "Response", "RequestInit", "Headers", "AbortController", "AbortSignal"] }
+# The metrics ticker waits on a `setTimeout` promise, which needs a JS `Promise` to hand the
+# resolver callback to. Pinned to the copy dioxus already pulls in through Cargo.lock.
+js-sys = "=0.3.107"
 
 # Integration tests (tests/routes.rs, tests/fixtures.rs) only ever build for the host
 # target, but both pull tokio transitively (http-body-util/tower runtime glue), so they

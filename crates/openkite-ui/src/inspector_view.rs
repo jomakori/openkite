@@ -1,17 +1,20 @@
 //! Inspector slide-over: header, tab strip and the seven panels.
 //!
 //! Markup follows the console prototype's `inspector` markup and class names (`insp-tabs`,
-//! `kv-list`, `chip-list`, `ctr-card`, `gauge-row`, `inst-list`, `ev-list`, `yaml`,
+//! `kv-list`, `chip-list`, `ctr-card`, `chart-card`, `inst-list`, `ev-list`, `yaml`,
 //! `qa-row`). Rules such as which tabs a kind has live in [`crate::inspector`]; this module
 //! only renders them and wires events.
+
+use std::collections::HashMap;
 
 use dioxus::prelude::*;
 
 use crate::access::{verb_for_action, Permissions};
 use crate::inspector::{
-    action_bar, default_schema, ActionBar, Gauge, InspectorData, InspectorState, QuickAction,
-    SchemaNode, Tab,
+    action_bar, default_schema, ActionBar, DetailState, InspectorData, InspectorState, MetricCard,
+    QuickAction, Range, SchemaNode, Tab,
 };
+use crate::metrics::{Series, SAMPLE_CAP};
 
 #[derive(Props, Clone, PartialEq)]
 pub struct InspectorProps {
@@ -29,6 +32,9 @@ pub struct InspectorProps {
     pub on_action: EventHandler<String>,
     /// Follow a link from the Resources panel.
     pub on_goto: EventHandler<String>,
+    /// Pick the chart window a metrics card plots. Absent when the shell keeps no window.
+    #[props(default)]
+    pub on_range: EventHandler<Range>,
     /// What the identity may do to this kind; an action it cannot perform is absent.
     #[props(default)]
     pub permissions: Permissions,
@@ -70,19 +76,6 @@ fn manifest_or_placeholder(data: &InspectorData) -> Element {
     }
 }
 
-fn gauge_row(gauge: &Gauge) -> Element {
-    let pct = gauge.pct.min(100);
-    rsx! {
-        div { class: "meter",
-            div { class: "meter-head",
-                span { "{gauge.label}" }
-                span { class: "mono", "{gauge.value}" }
-            }
-            div { class: "meter-track", span { class: "meter-fill", style: "width:{pct}%" } }
-        }
-    }
-}
-
 fn overview_panel(data: &InspectorData) -> Element {
     let detail = &data.detail;
     rsx! {
@@ -102,10 +95,6 @@ fn overview_panel(data: &InspectorData) -> Element {
                     }
                 }
             }
-        }
-        if !data.gauges.is_empty() {
-            div { class: "insp-eyebrow", "Usage" }
-            div { class: "gauge-row", for gauge in data.gauges.iter() { {gauge_row(gauge)} } }
         }
         if !detail.labels.is_empty() {
             div { class: "insp-eyebrow", "Labels" }
@@ -174,21 +163,244 @@ fn containers_panel(data: &InspectorData) -> Element {
     }
 }
 
-fn metrics_panel(data: &InspectorData) -> Element {
+/// One card as it arrived (label, value, percent, samples), enough to tell a fresh refresh
+/// from a repeated one.
+type CardSignature = Vec<(String, String, u8, Vec<u8>)>;
+
+/// Sample history the metrics panel accumulates across refreshes, keyed by card label.
+///
+/// Observations carry no timestamps, so a window is bucketed by order: the newest quarter,
+/// half, three quarters or all of the accumulated readings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetricHistory {
+    by_label: HashMap<String, Vec<u8>>,
+    /// The refresh this history last folded in, so a repeated identical one adds nothing.
+    seen: Option<CardSignature>,
+}
+
+impl MetricHistory {
+    /// Folds one refresh of cards in; returns whether it carried anything new.
+    pub fn observe(&mut self, cards: &[MetricCard]) -> bool {
+        let signature: CardSignature = cards
+            .iter()
+            .map(|card| {
+                (
+                    card.label.clone(),
+                    card.value.clone(),
+                    card.pct,
+                    card.samples.clone(),
+                )
+            })
+            .collect();
+        if self.seen.as_ref() == Some(&signature) {
+            return false;
+        }
+        self.seen = Some(signature);
+        for card in cards {
+            let Some(latest) = card.samples.last().copied() else {
+                continue;
+            };
+            let history = self.by_label.entry(card.label.clone()).or_default();
+            // The first refresh seeds the window the server already had; later ones add
+            // the reading that just arrived rather than replaying the whole window.
+            if history.is_empty() {
+                history.extend_from_slice(&card.samples);
+            } else {
+                history.push(latest);
+            }
+            if history.len() > SAMPLE_CAP {
+                let excess = history.len() - SAMPLE_CAP;
+                history.drain(..excess);
+            }
+        }
+        true
+    }
+
+    /// The samples a card draws for `range`: accumulated history when there is any,
+    /// otherwise the window the card itself carried.
+    pub fn window(&self, card: &MetricCard, range: Range) -> Vec<u8> {
+        let samples = match self.by_label.get(&card.label) {
+            Some(history) if !history.is_empty() => history.as_slice(),
+            _ => card.samples.as_slice(),
+        };
+        let quarters = match range {
+            Range::FifteenMinutes => 1,
+            Range::OneHour => 2,
+            Range::SixHours => 3,
+            Range::OneDay => 4,
+        };
+        let keep = samples.len().saturating_mul(quarters).div_ceil(4);
+        samples[samples.len() - keep..].to_vec()
+    }
+
+    /// Readings kept for a label, oldest first.
+    pub fn samples(&self, label: &str) -> &[u8] {
+        self.by_label
+            .get(label)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+/// Whether `label`'s chart is unfolded.
+fn is_open(open: &[String], label: &str) -> bool {
+    open.iter().any(|entry| entry == label)
+}
+
+/// Flips one label's fold and returns whether it is open afterwards.
+fn toggle_open(open: &mut Vec<String>, label: &str) -> bool {
+    if let Some(index) = open.iter().position(|entry| entry == label) {
+        open.remove(index);
+        false
+    } else {
+        open.push(label.to_string());
+        true
+    }
+}
+
+#[derive(Props, Clone, PartialEq)]
+struct MetricsPanelProps {
+    metrics: Vec<MetricCard>,
+    detail_state: DetailState,
+    detail_error: Option<String>,
+    detail_note: Option<String>,
+    range: Range,
+    #[props(default)]
+    on_range: EventHandler<Range>,
+}
+
+#[derive(Props, Clone, PartialEq)]
+struct MetricRowProps {
+    card: MetricCard,
+    /// Readings this row draws for the panel's window, oldest first.
+    samples: Vec<u8>,
+    expanded: bool,
+    range: Range,
+    on_toggle: EventHandler<String>,
+    #[props(default)]
+    on_range: EventHandler<Range>,
+}
+
+/// One usage card: a sparkline and its current value when folded, a range strip and a
+/// full chart when open.
+#[allow(non_snake_case)]
+fn MetricRow(props: MetricRowProps) -> Element {
+    let card = props.card.clone();
+    // Both paths come from `Series`, so the drawn geometry is the model's. A lone sample
+    // still yields geometry (a flat line), which is why the empty state is an explicit
+    // two-sample check rather than "no geometry".
+    let series = Series::with_samples(props.samples.iter().copied());
+    let spark = series.geometry(72.0, 22.0);
+    let chart = series.geometry_over(320.0, 124.0, 100.0);
+    let plotted = series.len() >= 2;
+    let expanded = props.expanded;
+    let range = props.range;
+    let on_range = props.on_range;
+    let on_toggle = props.on_toggle;
+    let label = card.label.clone();
+    let reporting = card.reporting();
+    let class = if expanded {
+        "chart-card open"
+    } else {
+        "chart-card"
+    };
+    rsx! {
+        figure {
+            class: "{class}",
+            "data-metric": "{label}",
+            "data-scope": "object",
+            figcaption {
+                role: "button",
+                tabindex: "0",
+                "aria-expanded": if expanded { "true" } else { "false" },
+                onclick: {
+                    let label = label.clone();
+                    move |_| on_toggle.call(label.clone())
+                },
+                onkeydown: {
+                    let label = label.clone();
+                    move |event: KeyboardEvent| {
+                        let unfolds = match event.key() {
+                            Key::Enter => true,
+                            Key::Character(ref text) => text.as_str() == " ",
+                            _ => false,
+                        };
+                        if unfolds {
+                            on_toggle.call(label.clone());
+                        }
+                    }
+                },
+                span { class: "ct", "{label}" }
+                span { class: "cs", "{card.value}" }
+                if let Some(reporting) = reporting {
+                    span { class: "cs muted", "{reporting}" }
+                }
+                span { class: "cd", "Details ›" }
+                svg { class: "spark", view_box: "0 0 72 22",
+                    if plotted {
+                        if let Some(spark) = spark.as_ref() {
+                            path { class: "area", d: "{spark.area}", fill: "currentColor", stroke: "none" }
+                            path { class: "line", d: "{spark.line}", fill: "none", stroke: "currentColor" }
+                        }
+                    }
+                }
+            }
+            if expanded {
+                div { class: "yaml-bar",
+                    div { class: "range-tabs", role: "group",
+                        for option in Range::ALL.iter().copied() {
+                            button {
+                                r#type: "button",
+                                "data-range": "{option.id()}",
+                                "aria-pressed": if option == range { "true" } else { "false" },
+                                onclick: move |_| on_range.call(option),
+                                "{option.label()}"
+                            }
+                        }
+                    }
+                }
+                div { class: "chart-wrap",
+                    svg { class: "chart-svg", view_box: "0 0 320 124",
+                        if plotted {
+                            if let Some(chart) = chart.as_ref() {
+                                path { class: "area", d: "{chart.area}", fill: "currentColor", stroke: "none" }
+                                path { class: "line", d: "{chart.line}", fill: "none", stroke: "currentColor" }
+                            }
+                        }
+                    }
+                    if !plotted {
+                        p { class: "spark-empty", "no samples yet" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+#[component]
+fn MetricsPanel(props: MetricsPanelProps) -> Element {
+    // Folds are keyed by label, so two cards open and close independently.
+    let open = use_signal(Vec::<String>::new);
+    let mut history = use_signal(MetricHistory::default);
+    // Folding the refresh in during render keeps the buffer and the markup in step; the
+    // signature guard makes a repeated identical refresh a no-op rather than a loop.
+    let _ = history.write().observe(&props.metrics);
+
     // A cluster without a metrics-source reports nothing here; the panel says so in the
     // same empty-state style the Events pane uses rather than rendering a blank box.
-    let settle = if let Some(error) = data.detail_error.clone() {
+    let settle = if let Some(error) = props.detail_error.clone() {
         rsx! {
             p { class: "empty-hint", "data-metrics": "error", "{error}" }
         }
-    } else if data.detail_state.pending() {
+    } else if props.detail_state.pending() {
         rsx! {
             p { class: "empty-hint", aria_busy: "true", "data-metrics": "pending",
                 "Fetching usage…"
             }
         }
-    } else if data.gauges.is_empty() {
-        let note = data
+    } else if props.metrics.is_empty() {
+        let note = props
             .detail_note
             .clone()
             .unwrap_or_else(|| "No metrics reported for this object.".to_string());
@@ -198,13 +410,38 @@ fn metrics_panel(data: &InspectorData) -> Element {
     } else {
         rsx! {}
     };
+
+    let range = props.range;
+    let on_range = props.on_range;
+    let on_toggle = use_callback(move |label: String| {
+        let mut open = open;
+        toggle_open(&mut open.write(), &label);
+    });
+    let opened = open.read().clone();
+    let rows: Vec<Element> = {
+        let accumulated = history.read();
+        props
+            .metrics
+            .iter()
+            .map(|card| {
+                rsx! {
+                    MetricRow {
+                        card: card.clone(),
+                        samples: accumulated.window(card, range),
+                        expanded: is_open(&opened, &card.label),
+                        range,
+                        on_toggle,
+                        on_range,
+                    }
+                }
+            })
+            .collect()
+    };
     rsx! {
         div { "data-panel": "metrics",
             {settle}
-            div { class: "gauge-row",
-                for gauge in data.gauges.iter() {
-                    {gauge_row(gauge)}
-                }
+            div { class: "chart-grid compact",
+                for row in rows { {row} }
             }
         }
     }
@@ -317,11 +554,26 @@ fn events_panel(data: &InspectorData) -> Element {
     }
 }
 
-fn panel(tab: Tab, data: &InspectorData, on_goto: EventHandler<String>) -> Element {
+fn panel(
+    tab: Tab,
+    data: &InspectorData,
+    range: Range,
+    on_goto: EventHandler<String>,
+    on_range: EventHandler<Range>,
+) -> Element {
     let body = match tab {
         Tab::Overview => overview_panel(data),
         Tab::Containers => containers_panel(data),
-        Tab::Metrics => metrics_panel(data),
+        Tab::Metrics => rsx! {
+            MetricsPanel {
+                metrics: data.metrics.clone(),
+                detail_state: data.detail_state,
+                detail_error: data.detail_error.clone(),
+                detail_note: data.detail_note.clone(),
+                range,
+                on_range,
+            }
+        },
         Tab::Resources => resources_panel(data, on_goto),
         Tab::Schema => schema_panel(data),
         Tab::Yaml => {
@@ -505,8 +757,259 @@ pub fn Inspector(props: InspectorProps) -> Element {
                 }
             }
             div { class: "inspector-body",
-                {panel(active, &props.data, on_goto)}
+                {panel(active, &props.data, props.state.range, on_goto, props.on_range)}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Props, Clone, PartialEq)]
+    struct RowHarnessProps {
+        card: MetricCard,
+        samples: Vec<u8>,
+        expanded: bool,
+        range: Range,
+    }
+
+    /// Handlers only exist inside a render runtime, so rows render through a harness
+    /// rather than being constructed in the test body.
+    #[allow(non_snake_case)]
+    fn RowHarness(props: RowHarnessProps) -> Element {
+        let on_toggle = use_callback(|_: String| {});
+        let on_range = use_callback(|_: Range| {});
+        rsx! {
+            MetricRow {
+                card: props.card.clone(),
+                samples: props.samples.clone(),
+                expanded: props.expanded,
+                range: props.range,
+                on_toggle,
+                on_range,
+            }
+        }
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct PanelHarnessProps {
+        metrics: Vec<MetricCard>,
+    }
+
+    #[allow(non_snake_case)]
+    fn PanelHarness(props: PanelHarnessProps) -> Element {
+        let on_range = use_callback(|_: Range| {});
+        rsx! {
+            MetricsPanel {
+                metrics: props.metrics.clone(),
+                detail_state: DetailState::Loaded,
+                detail_error: None,
+                detail_note: None,
+                range: Range::OneHour,
+                on_range,
+            }
+        }
+    }
+
+    fn render_row(card: MetricCard, samples: Vec<u8>, expanded: bool, range: Range) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            RowHarness,
+            RowHarnessProps {
+                card,
+                samples,
+                expanded,
+                range,
+            },
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    fn render_panel(metrics: Vec<MetricCard>) -> String {
+        let mut dom = VirtualDom::new_with_props(PanelHarness, PanelHarnessProps { metrics });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    fn card(label: &str, value: &str, samples: &[u8]) -> MetricCard {
+        MetricCard {
+            label: label.to_string(),
+            value: value.to_string(),
+            pct: samples.last().copied().unwrap_or(0),
+            samples: samples.to_vec(),
+            reported: 1,
+            wanted: 1,
+        }
+    }
+
+    #[test]
+    fn two_cards_fold_independently() {
+        let mut open = Vec::new();
+        assert!(toggle_open(&mut open, "CPU"));
+        assert!(!is_open(&open, "Memory"));
+        assert!(toggle_open(&mut open, "Memory"));
+        assert!(is_open(&open, "CPU") && is_open(&open, "Memory"));
+        // Closing one leaves the other alone.
+        assert!(!toggle_open(&mut open, "CPU"));
+        assert!(!is_open(&open, "CPU"));
+        assert!(is_open(&open, "Memory"));
+    }
+
+    #[test]
+    fn history_grows_with_each_refresh_that_changed() {
+        let mut history = MetricHistory::default();
+        assert!(history.observe(&[card("CPU", "180m", &[10])]));
+        assert_eq!(history.samples("CPU"), &[10]);
+        assert!(history.observe(&[card("CPU", "190m", &[10, 20])]));
+        assert_eq!(history.samples("CPU"), &[10, 20]);
+    }
+
+    #[test]
+    fn a_repeated_identical_refresh_adds_nothing() {
+        let mut history = MetricHistory::default();
+        let refresh = [card("CPU", "180m", &[10, 20])];
+        assert!(history.observe(&refresh));
+        assert!(!history.observe(&refresh), "the same refresh is a no-op");
+        assert_eq!(history.samples("CPU"), &[10, 20]);
+    }
+
+    #[test]
+    fn history_caps_at_the_sample_cap_and_drops_the_oldest() {
+        let mut history = MetricHistory::default();
+        for sample in 0..(SAMPLE_CAP as u8 + 10) {
+            history.observe(&[card("CPU", "180m", &[sample])]);
+        }
+        let kept = history.samples("CPU");
+        assert_eq!(kept.len(), SAMPLE_CAP);
+        assert_eq!(kept.last().copied(), Some(SAMPLE_CAP as u8 + 9));
+        assert_eq!(
+            kept.first().copied(),
+            Some(10),
+            "the oldest readings aged out"
+        );
+    }
+
+    #[test]
+    fn a_refresh_leaves_the_labels_it_did_not_carry_alone() {
+        let mut history = MetricHistory::default();
+        history.observe(&[card("CPU", "180m", &[10]), card("Memory", "420Mi", &[30])]);
+        history.observe(&[card("CPU", "190m", &[10, 20])]);
+        assert_eq!(history.samples("CPU"), &[10, 20]);
+        assert_eq!(history.samples("Memory"), &[30], "Memory was not refreshed");
+    }
+
+    #[test]
+    fn a_window_takes_the_newest_slice_of_the_history() {
+        let mut history = MetricHistory::default();
+        let samples: Vec<u8> = (0..8).collect();
+        let cpu = card("CPU", "180m", &samples);
+        history.observe(std::slice::from_ref(&cpu));
+        assert_eq!(history.window(&cpu, Range::FifteenMinutes), vec![6, 7]);
+        assert_eq!(history.window(&cpu, Range::OneHour), vec![4, 5, 6, 7]);
+        assert_eq!(
+            history.window(&cpu, Range::SixHours),
+            vec![2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(history.window(&cpu, Range::OneDay), samples);
+    }
+
+    #[test]
+    fn a_card_without_history_draws_its_own_samples() {
+        let history = MetricHistory::default();
+        let cpu = card("CPU", "180m", &[5, 6, 7, 8]);
+        assert_eq!(history.window(&cpu, Range::OneHour), vec![7, 8]);
+    }
+
+    #[test]
+    fn a_lone_sample_says_there_are_no_samples_yet() {
+        let html = render_row(card("CPU", "180m", &[40]), vec![40], true, Range::OneHour);
+        assert!(html.contains("class=\"chart-svg\""), "frame stays: {html}");
+        assert!(html.contains("no samples yet"), "{html}");
+        assert!(
+            !html.contains("class=\"line\""),
+            "one reading has no slope to draw: {html}"
+        );
+    }
+
+    #[test]
+    fn two_samples_draw_the_chart_line() {
+        let html = render_row(
+            card("CPU", "180m", &[40, 55]),
+            vec![40, 55],
+            true,
+            Range::OneHour,
+        );
+        assert!(html.contains("class=\"line\""), "{html}");
+        assert!(!html.contains("no samples yet"), "{html}");
+    }
+
+    #[test]
+    fn a_folded_card_keeps_the_chart_collapsed() {
+        let html = render_row(
+            card("CPU", "180m", &[40, 55]),
+            vec![40, 55],
+            false,
+            Range::OneHour,
+        );
+        assert!(html.contains("class=\"spark\""), "{html}");
+        assert!(!html.contains("class=\"chart-svg\""), "{html}");
+        assert!(!html.contains("range-tabs"), "{html}");
+        assert!(html.contains("aria-expanded=\"false\""), "{html}");
+    }
+
+    #[test]
+    fn a_partial_aggregate_says_how_many_pods_reported() {
+        let partial = MetricCard {
+            reported: 2,
+            wanted: 5,
+            ..card("Memory", "420Mi", &[30, 42])
+        };
+        let html = render_row(partial, vec![30, 42], false, Range::OneHour);
+        assert!(html.contains("2/5 pods reporting"), "{html}");
+    }
+
+    #[test]
+    fn a_whole_aggregate_carries_no_reporting_note() {
+        let html = render_row(
+            card("Memory", "420Mi", &[30, 42]),
+            vec![30, 42],
+            false,
+            Range::OneHour,
+        );
+        assert!(!html.contains("pods reporting"), "{html}");
+    }
+
+    #[test]
+    fn exactly_one_range_chip_is_pressed() {
+        let html = render_row(
+            card("CPU", "180m", &[40, 55]),
+            vec![40, 55],
+            true,
+            Range::SixHours,
+        );
+        assert_eq!(html.matches("aria-pressed=\"true\"").count(), 1, "{html}");
+        assert!(html.contains("data-range=\"6h\""), "{html}");
+        for id in ["15m", "1h", "24h"] {
+            assert!(
+                html.contains(&format!("data-range=\"{id}\" aria-pressed=\"false\"")),
+                "chip {id} is not pressed: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_panel_renders_one_chart_card_per_metric() {
+        let html = render_panel(vec![
+            card("CPU", "180m", &[10, 20]),
+            card("Memory", "420Mi", &[30, 40]),
+        ]);
+        assert_eq!(html.matches("class=\"chart-card\"").count(), 2, "{html}");
+        assert!(html.contains("data-scope=\"object\""), "{html}");
+        assert!(
+            !html.contains("gauge-row") && !html.contains("meter"),
+            "the bar gauges are gone: {html}"
+        );
     }
 }

@@ -49,9 +49,10 @@ pub mod terminal_view;
 
 pub use inspector::{
     action_bar, actions_for, default_schema, has_tab, tab_ids, tabs_for, Container, Detail, Event,
-    Gauge, InspectorData, InspectorState, Manifest, QuickAction, ResourceLink, SchemaNode, Tab,
+    InspectorData, InspectorState, Manifest, MetricCard, QuickAction, Range, ResourceLink,
+    SchemaNode, Tab,
 };
-pub use inspector_view::{Inspector, InspectorProps};
+pub use inspector_view::{Inspector, InspectorProps, MetricHistory};
 pub use logs::{DockAction, DockTab, Level, LogDock, LogLine, LogPane, PodChoice};
 pub use logs_view::{Dock, DockProps};
 // The host descriptor is wire data, but every view that asks "can I offer this?" needs the type,

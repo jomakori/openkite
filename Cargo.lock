@@ -4066,6 +4066,7 @@ dependencies = [
  "dioxus-web",
  "http",
  "http-body-util",
+ "js-sys",
  "k8s-openapi",
  "kube",
  "openkite-engine",
