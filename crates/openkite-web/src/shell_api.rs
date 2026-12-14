@@ -19,8 +19,11 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use k8s_openapi::api::core::v1::{ConfigMap, Container, Pod, PodSpec, ServiceAccount};
+use k8s_openapi::api::core::v1::{
+    ConfigMap, Container, Pod, PodSpec, ResourceRequirements, ServiceAccount,
+};
 use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleRef, Subject};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
@@ -275,6 +278,17 @@ pub fn pod_manifest(settings: &ShellSettings, id: &str) -> Pod {
                 ]),
                 stdin: Some(true),
                 tty: Some(true),
+                resources: Some(ResourceRequirements {
+                    requests: Some(BTreeMap::from([
+                        ("cpu".to_owned(), Quantity("50m".to_owned())),
+                        ("memory".to_owned(), Quantity("64Mi".to_owned())),
+                    ])),
+                    limits: Some(BTreeMap::from([
+                        ("cpu".to_owned(), Quantity("200m".to_owned())),
+                        ("memory".to_owned(), Quantity("128Mi".to_owned())),
+                    ])),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }],
             service_account_name: Some(SERVICE_ACCOUNT.to_owned()),
@@ -369,30 +383,63 @@ pub fn expired_pods(pods: &[Pod], ttl: Duration, now: Timestamp) -> Vec<String> 
         .collect()
 }
 
+/// The label selector every shell-pod list and delete goes through: `app=openkite-shell`.
+#[must_use]
+pub fn shell_selector() -> String {
+    format!("{}={}", SHELL_LABEL.0, SHELL_LABEL.1)
+}
+
+/// What one janitor pass reaps, resolved from the settings loaded for that tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JanitorPass {
+    pub namespace: String,
+    pub ttl: Duration,
+    pub selector: String,
+}
+
+/// Maps settings onto one janitor pass, so a namespace or TTL change takes effect next tick.
+#[must_use]
+pub fn janitor_pass(settings: &ShellSettings) -> JanitorPass {
+    JanitorPass {
+        namespace: settings.namespace.clone(),
+        ttl: settings.ttl(),
+        selector: shell_selector(),
+    }
+}
+
 /// Deletes expired shell pods forever, once a minute, until the process exits.
 ///
-/// Spawned once at boot by `main`/`serve`; a failed list is logged and retried on the next tick
-/// rather than ending the loop.
-pub fn spawn_janitor(
-    client: Client,
-    namespace: String,
-    ttl: Duration,
-) -> tokio::task::JoinHandle<()> {
+/// Spawned once at boot by `main`/`serve`; settings are re-read from the ConfigMap every tick so
+/// namespace and TTL changes apply without a restart. A failed list is logged and retried on the
+/// next tick rather than ending the loop.
+pub fn spawn_janitor(client: Client) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let api: Api<Pod> = Api::namespaced(client, &namespace);
-        let selector = format!("{}={}", SHELL_LABEL.0, SHELL_LABEL.1);
         loop {
-            match api.list(&ListParams::default().labels(&selector)).await {
+            let (settings, _) = load_settings(&client, &ShellSettings::from_env()).await;
+            let pass = janitor_pass(&settings);
+            let api: Api<Pod> = Api::namespaced(client.clone(), &pass.namespace);
+            match api
+                .list(&ListParams::default().labels(&pass.selector))
+                .await
+            {
                 Ok(pods) => {
-                    for name in expired_pods(&pods.items, ttl, Timestamp::now()) {
-                        tracing::info!(%namespace, %name, "deleting an expired shell pod");
+                    for name in expired_pods(&pods.items, pass.ttl, Timestamp::now()) {
+                        tracing::info!(
+                            namespace = %pass.namespace,
+                            %name,
+                            "deleting an expired shell pod"
+                        );
                         if let Err(error) = api.delete(&name, &DeleteParams::default()).await {
                             tracing::warn!(%name, %error, "expired shell pod not deleted");
                         }
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(%namespace, %error, "shell janitor could not list pods")
+                    tracing::warn!(
+                        namespace = %pass.namespace,
+                        %error,
+                        "shell janitor could not list pods"
+                    )
                 }
             }
             tokio::time::sleep(JANITOR_INTERVAL).await;
@@ -1011,11 +1058,33 @@ async fn session_commands(id: &str) -> Result<mpsc::Sender<ShellCommand>, ShellF
 
 async fn delete_pod(client: &Client, namespace: &str, id: &str) {
     let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    // Only ever delete a pod the janitor's selector also owns: a name that matches but lacks
+    // the shell label is somebody else's pod and is left alone.
+    let pods = match api
+        .list(&ListParams::default().labels(&shell_selector()))
+        .await
+    {
+        Ok(list) => list.items,
+        Err(error) => {
+            tracing::warn!(%id, %error, "shell pod not deleted");
+            return;
+        }
+    };
+    if !owns_shell_pod(&pods, id) {
+        tracing::warn!(%id, %namespace, "refusing to delete a pod that is not a shell pod");
+        return;
+    }
     match api.delete(id, &DeleteParams::default()).await {
         Ok(_) => {}
         Err(kube::Error::Api(error)) if error.code == 404 => {}
         Err(error) => tracing::warn!(%id, %error, "shell pod not deleted"),
     }
+}
+
+/// Whether the listed pods include `id` as a pod this module owns.
+fn owns_shell_pod(pods: &[Pod], id: &str) -> bool {
+    pods.iter()
+        .any(|pod| pod.metadata.name.as_deref() == Some(id) && is_shell_pod(pod))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1161,6 +1230,51 @@ mod tests {
                     .as_slice()
             )
         );
+    }
+
+    #[test]
+    fn the_pod_asks_for_bounded_resources() {
+        let pod = pod_manifest(&make_settings(), "openkite-shell-0a1b2c3d");
+        let spec = pod.spec.expect("a pod without a spec is not a pod");
+        let container = spec.containers.first().expect("one container");
+        let resources = container.resources.as_ref().expect("resources are set");
+        let requests = resources.requests.as_ref().expect("requests are set");
+        assert_eq!(requests.get("cpu").map(|q| q.0.as_str()), Some("50m"));
+        assert_eq!(requests.get("memory").map(|q| q.0.as_str()), Some("64Mi"));
+        let limits = resources.limits.as_ref().expect("limits are set");
+        assert_eq!(limits.get("cpu").map(|q| q.0.as_str()), Some("200m"));
+        assert_eq!(limits.get("memory").map(|q| q.0.as_str()), Some("128Mi"));
+    }
+
+    #[test]
+    fn the_selector_and_janitor_pass_follow_the_settings() {
+        assert_eq!(shell_selector(), "app=openkite-shell");
+        let changed = SettingsPatch {
+            namespace: Some("elsewhere".to_owned()),
+            ttl_seconds: Some(900),
+            ..Default::default()
+        }
+        .apply(&make_settings())
+        .expect("a valid patch");
+        let pass = janitor_pass(&changed);
+        assert_eq!(pass.namespace, "elsewhere");
+        assert_eq!(pass.ttl, Duration::from_secs(900));
+        assert_eq!(pass.selector, "app=openkite-shell");
+    }
+
+    #[test]
+    fn delete_pod_only_owns_labelled_shell_pods() {
+        let now = Timestamp::now();
+        let pods = vec![
+            pod("openkite-shell-aaaaaaaa", Some("openkite-shell"), 0, now),
+            pod("openkite-shell-bbbbbbbb", Some("other-app"), 0, now),
+            pod("openkite-shell-cccccccc", None, 0, now),
+            pod("payments-api-0", Some("openkite-shell"), 0, now),
+        ];
+        assert!(owns_shell_pod(&pods, "openkite-shell-aaaaaaaa"));
+        assert!(!owns_shell_pod(&pods, "openkite-shell-bbbbbbbb"));
+        assert!(!owns_shell_pod(&pods, "openkite-shell-cccccccc"));
+        assert!(!owns_shell_pod(&pods, "payments-api-0"));
     }
 
     #[test]
