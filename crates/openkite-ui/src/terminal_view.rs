@@ -48,6 +48,9 @@ pub fn Terminal(props: TerminalProps) -> Element {
             div { class: "terminal-bar",
                 span { class: "terminal-title mono", "{title}" }
                 span { class: "terminal-status chip {status_tone}", "{status_text}" }
+                if let Some(limits) = session.limits_label() {
+                    span { class: "chip", "data-shell-limits": "true", "{limits}" }
+                }
                 if session.dropped > 0 {
                     span { class: "chip warn", "data-dropped": "{session.dropped}",
                         "{session.dropped} dropped"
@@ -175,6 +178,23 @@ mod tests {
         let html = render(session);
         assert!(html.contains("Exited"));
         assert!(!html.contains("class=\"terminal-input"));
+    }
+
+    #[test]
+    fn shell_header_chip_surfaces_the_ttl_and_admin_role() {
+        let session =
+            TerminalSession::new("prod", "api-7f", 80, 24).with_limits(Some(900), Some(true));
+        let html = render(session);
+        assert!(html.contains("ttl 900s · admin"), "{html}");
+        assert!(html.contains("data-shell-limits"));
+    }
+
+    #[test]
+    fn shell_header_chip_marks_a_restricted_shell() {
+        let session =
+            TerminalSession::new("prod", "api-7f", 80, 24).with_limits(Some(3600), Some(false));
+        let html = render(session);
+        assert!(html.contains("ttl 3600s · restricted"), "{html}");
     }
 
     #[test]
