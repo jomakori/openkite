@@ -1,10 +1,10 @@
-//! A kind the API server advertises but no static table in this codebase names must still
-//! render: table, inspector and YAML, read-only. Its header is the `additionalPrinterColumns`
-//! the server declares, so adding a kind needs no new `match` arm anywhere.
+//! A kind the API server advertises but curation does not name must stay out of the nav:
+//! no `Other` group, no page route. Its rows, columns and inspector payload are still
+//! reachable through the backend by its served plural, read-only.
 //!
 //! Fixture-gated: the console reads the testkit's fake apiserver, which advertises the
 //! `example.com/v1` `Gadget` CRD-style kind. `gadgets` appears in no `KIND_COLUMNS` entry
-//! and no `CATALOGUE` row — discovery is the only place its surface comes from.
+//! and no `CATALOGUE` row.
 
 #![cfg(feature = "fixtures")]
 
@@ -19,11 +19,10 @@ use openkite_web::{router, Live};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-/// The nav path a discovered kind lands on: the un-curated group slug, then the plural.
+/// The old un-curated path: the `Other` group slug, then the plural.
 const GADGET_PATH: &str = "/other/gadgets";
 
-/// The fixture apiserver granting read verbs only. A kind discovery adds is a read-only
-/// surface, so the grant is deliberately the one the ticket promises.
+/// The fixture apiserver granting read verbs only.
 async fn read_only_live() -> (FakeApiserver, Arc<Live>) {
     let apiserver = FakeApiserver::start(demo::scenario()).await;
     for verb in ["list", "get", "watch"] {
@@ -61,21 +60,6 @@ async fn post_detail(live: Arc<Live>, body: Value) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).expect("json body"))
 }
 
-/// The table header labels, in DOM order. Only `<th>` carries `data-col-label`; body cells
-/// carry `data-label`, so this reads the header and nothing else.
-fn header_labels(body: &str) -> Vec<String> {
-    const NEEDLE: &str = "data-col-label=\"";
-    let mut labels = Vec::new();
-    let mut rest = body;
-    while let Some(start) = rest.find(NEEDLE) {
-        let after = &rest[start + NEEDLE.len()..];
-        let Some(end) = after.find('"') else { break };
-        labels.push(after[..end].to_owned());
-        rest = &after[end..];
-    }
-    labels
-}
-
 /// The `additionalPrinterColumns` the apiserver declares for the gadget kind, read from the
 /// same discovery document the console reads.
 async fn declared_columns(apiserver: &FakeApiserver) -> Vec<String> {
@@ -103,11 +87,26 @@ async fn declared_columns(apiserver: &FakeApiserver) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_kind_in_no_static_table_still_renders_its_rows() {
+async fn an_uncurated_kind_stays_out_of_the_nav_and_has_no_page_route() {
     let (_apiserver, live) = read_only_live().await;
-    let (status, body) = get(live, GADGET_PATH).await;
+    let nav_keys: Vec<String> = live
+        .catalogue_kinds()
+        .await
+        .into_iter()
+        .map(|kind| kind.key.to_string())
+        .collect();
+    assert!(
+        !nav_keys.iter().any(|key| key == demo::GADGET_PLURAL),
+        "uncurated gadget leaked into the nav: {nav_keys:?}"
+    );
+    assert!(nav_keys.iter().all(|key| key != "helm"), "{nav_keys:?}");
 
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(Arc::clone(&live), GADGET_PATH).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Discovery still backs the backend: the kind's own rows resolve by served plural.
+    let found = live.rows_for(demo::GADGET_PLURAL, None, false).await;
+    assert!(found.degraded.is_none(), "{:?}", found.degraded);
     // The kind is not in a static table: `columns()` falls back to the default, so the
     // surface below cannot be coming from `table_columns`.
     let static_labels: Vec<&str> = openkite_ui::table::columns(demo::GADGET_PLURAL)
@@ -119,12 +118,12 @@ async fn a_kind_in_no_static_table_still_renders_its_rows() {
         ["Name", "Status", "Age"],
         "gadgets must fall back to the default table: no static entry names it"
     );
-    assert!(body.contains("class=\"resource-table"), "no table: {body}");
-    assert!(!body.contains("unknown kind"), "{body}");
-    assert!(!body.contains("no rule allows"), "{body}");
-    // The two seeded rows, with the values their printer columns point at.
-    assert!(body.contains("rack-a"), "{body}");
-    assert!(body.contains("rack-b"), "{body}");
+    for name in ["rack-a", "rack-b"] {
+        assert!(
+            found.rows.iter().any(|row| row.name == name),
+            "row {name} missing"
+        );
+    }
 }
 
 #[tokio::test]
@@ -137,20 +136,29 @@ async fn the_header_is_the_servers_own_printer_columns() {
         "fixture declares its columns"
     );
 
-    let (status, body) = get(live, GADGET_PATH).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = live.rows_for(demo::GADGET_PLURAL, None, false).await;
+    assert!(found.degraded.is_none(), "{:?}", found.degraded);
 
     let mut expected = vec!["Name".to_owned()];
     expected.extend(declared);
-
-    let served = header_labels(&body);
+    let served: Vec<String> = found
+        .columns
+        .iter()
+        .map(|column| column.label.clone())
+        .collect();
     assert_eq!(
         served, expected,
         "table header must be the identity column plus additionalPrinterColumns"
     );
     // The cell values come from the same columns, not from the default table.
-    assert!(body.contains(">Ready<"), "status cell missing: {body}");
-    assert!(body.contains(">3<"), "capacity cell missing: {body}");
+    let cells: Vec<&str> = found
+        .rows
+        .iter()
+        .flat_map(|row| row.cells.values())
+        .map(String::as_str)
+        .collect();
+    assert!(cells.contains(&"Ready"), "status cell missing: {cells:?}");
+    assert!(cells.contains(&"3"), "capacity cell missing: {cells:?}");
 }
 
 #[tokio::test]
@@ -178,19 +186,15 @@ async fn the_discovered_kind_opens_read_only_in_the_inspector() {
     assert!(yaml.contains("capacity"), "{yaml}");
     assert!(yaml.contains("phase: Ready"), "{yaml}");
 
-    // Read-only: the fixture grants list/get/watch and nothing writes, so the payload the
-    // page hands the client must deny every mutating verb for this kind. (`data-bulk-delete`
-    // is no use here: the action script names that selector unconditionally.)
-    let (status, page) = get(live, GADGET_PATH).await;
-    assert_eq!(status, StatusCode::OK, "{page}");
+    // Read-only: the fixture grants list/get/watch and nothing writes, so the permission
+    // check resolution must deny every mutating verb for this kind.
+    let permissions = live.permissions_for_kind(demo::GADGET_PLURAL).await;
+    assert!(permissions.can_list(), "list should be granted");
     assert!(
-        page.contains("\"permissions\":{"),
-        "table payload missing: {page}"
+        !permissions.can_write(),
+        "read-only kind must deny every write verb"
     );
-    for verb in ["create", "update", "delete"] {
-        assert!(
-            page.contains(&format!("\"{verb}\":false")),
-            "read-only kind must deny {verb}: {page}"
-        );
-    }
+    assert!(!permissions.can_create());
+    assert!(!permissions.can_update());
+    assert!(!permissions.can_delete());
 }

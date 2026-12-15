@@ -13,7 +13,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use openkite_ui::nav::{GENERIC_ICON, OTHER_GROUP};
 use openkite_ui::{CatalogueKind, Connection, Counts, CATALOGUE};
 
 /// Serializable mirror of [`CatalogueKind`]: owned strings instead of
@@ -50,22 +49,20 @@ pub fn kinds(nav: &[CatalogueKind]) -> Vec<KindNav> {
 }
 
 /// Rebuilds `CatalogueKind`s from the wire list. `group`/`icon` stay
-/// `&'static str` on `CatalogueKind`, so a kind matching the curated
-/// [`CATALOGUE`] by key gets its canonical group/icon back; a kind curation
-/// hasn't caught up with falls back to [`OTHER_GROUP`]/[`GENERIC_ICON`], the
-/// same fallback `nav::icon_for` uses for a discovered-but-uncurated kind.
+/// `&'static str` on `CatalogueKind`, so every row matches the curated
+/// [`CATALOGUE`] by key; anything uncurated is dropped rather than rendered.
 pub fn to_kinds(wire: &[KindNav]) -> Vec<CatalogueKind> {
     wire.iter()
-        .map(|kind| {
+        .filter_map(|kind| {
             let canonical = CATALOGUE
                 .iter()
-                .find(|candidate| candidate.key.as_ref() == kind.key.as_str());
-            CatalogueKind {
-                key: Cow::Owned(kind.key.clone()),
+                .find(|candidate| candidate.key.as_ref() == kind.key.as_str())?;
+            Some(CatalogueKind {
+                key: canonical.key.clone(),
                 label: Cow::Owned(kind.label.clone()),
-                group: canonical.map_or(OTHER_GROUP, |candidate| candidate.group),
-                icon: canonical.map_or(GENERIC_ICON, |candidate| candidate.icon),
-            }
+                group: canonical.group,
+                icon: canonical.icon,
+            })
         })
         .collect()
 }
@@ -170,6 +167,19 @@ mod tests {
     #[test]
     fn kinds_round_trip_through_the_wire_type() {
         let wire_kinds = kinds(CATALOGUE);
+        let restored = to_kinds(&wire_kinds);
+        assert_eq!(restored, CATALOGUE.to_vec());
+    }
+
+    #[test]
+    fn uncurated_wire_kinds_are_dropped() {
+        let mut wire_kinds = kinds(CATALOGUE);
+        wire_kinds.push(KindNav {
+            key: "widgets".to_owned(),
+            label: "Widgets".to_owned(),
+            group: "Other".to_owned(),
+            icon: "apps".to_owned(),
+        });
         let restored = to_kinds(&wire_kinds);
         assert_eq!(restored, CATALOGUE.to_vec());
     }

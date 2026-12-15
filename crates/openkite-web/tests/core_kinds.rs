@@ -1,5 +1,6 @@
-//! The twelve kinds the console gained through discovery alone must each render a table
-//! and an inspector, with no Rust naming them.
+//! The twelve kinds the console gained through discovery alone resolve their own rows,
+//! columns and inspector payload read-only. Because they are uncurated they never join the
+//! nav and have no page route.
 //!
 //! Every kind here is served by the fixture apiserver's discovery document with its own
 //! `additionalPrinterColumns`; none of them has a static table in `table_columns`. The
@@ -23,7 +24,7 @@ use tower::ServiceExt;
 /// `(group, kind, plural, namespaced, seeded name)` for every kind this ticket adds.
 ///
 /// The group is the discovery group (`""` is the core group) and the plural is the
-/// resource name: together they name the route `/other/<plural>` and the detail request.
+/// resource name the backend resolves.
 const KINDS: &[(&str, &str, &str, bool, &str)] = &[
     (
         "discovery.k8s.io",
@@ -140,20 +141,6 @@ async fn post_detail(live: Arc<Live>, body: Value) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).expect("json body"))
 }
 
-/// The table header labels, in DOM order. Only `<th>` carries `data-col-label`.
-fn header_labels(body: &str) -> Vec<String> {
-    const NEEDLE: &str = "data-col-label=\"";
-    let mut labels = Vec::new();
-    let mut rest = body;
-    while let Some(start) = rest.find(NEEDLE) {
-        let after = &rest[start + NEEDLE.len()..];
-        let Some(end) = after.find('"') else { break };
-        labels.push(after[..end].to_owned());
-        rest = &after[end..];
-    }
-    labels
-}
-
 /// The `additionalPrinterColumns` the apiserver declares for one group/version, read from
 /// the same discovery document the console reads — so the test never restates a header.
 /// The core group (`""`) is served at `/api/v1`, every named group at `/apis/<group>/v1`.
@@ -188,11 +175,17 @@ async fn declared_columns(apiserver: &FakeApiserver, group: &str, plural: &str) 
         .unwrap_or_default()
 }
 
-/// Acceptance 1: every kind renders a table whose header is the server's own printer
-/// columns and whose body carries the seeded row — reached through discovery alone.
+/// Acceptance 1: every kind is served and reachable through discovery, but because it is
+/// uncurated it stays out of the nav and has no page route.
 #[tokio::test]
-async fn every_core_kind_renders_a_table_from_discovery_alone() {
+async fn every_core_kind_reads_from_discovery_but_stays_out_of_the_curated_nav() {
     let (apiserver, live) = read_only_live().await;
+    let nav_keys: Vec<String> = live
+        .catalogue_kinds()
+        .await
+        .into_iter()
+        .map(|kind| kind.key.to_string())
+        .collect();
 
     for (group, kind, plural, _namespaced, name) in KINDS {
         let declared = declared_columns(&apiserver, group, plural).await;
@@ -200,32 +193,27 @@ async fn every_core_kind_renders_a_table_from_discovery_alone() {
             !declared.is_empty(),
             "{kind}: the fixture declares printer columns, so the header is not vacuous"
         );
+        assert!(
+            !nav_keys.iter().any(|key| key == *plural),
+            "{kind}: uncurated kind leaked into the nav: {nav_keys:?}"
+        );
 
         let path = format!("/other/{plural}");
         let (status, body) = get(Arc::clone(&live), &path).await;
-        assert_eq!(status, StatusCode::OK, "{kind} at {path}: {body}");
-        assert!(
-            body.contains("class=\"resource-table"),
-            "{kind}: no table: {body}"
-        );
-        assert!(!body.contains("unknown kind"), "{kind}: {body}");
-        assert!(!body.contains("no rule allows"), "{kind}: {body}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{kind} at {path}: {body}");
 
-        let mut expected = vec!["Name".to_owned()];
-        expected.extend(declared);
+        let found = live.rows_for(plural, None, false).await;
+        assert!(found.degraded.is_none(), "{kind}: {:?}", found.degraded);
+        let labels: Vec<&str> = found.columns.iter().map(|col| col.label.as_str()).collect();
+        let mut expected = vec!["Name"];
+        expected.extend(declared.iter().map(String::as_str));
         assert_eq!(
-            header_labels(&body),
-            expected,
-            "{kind}: header must be the identity column plus the server's own columns"
-        );
-
-        assert!(
-            body.contains(name),
-            "{kind}: the seeded row {name} is missing: {body}"
+            labels, expected,
+            "{kind}: columns must be the identity column plus the server's own columns"
         );
         assert!(
-            body.contains(&format!("data-col-table=\"{plural}\"")),
-            "{kind}: the page did not select its own columns: {body}"
+            found.rows.iter().any(|row| row.name == *name),
+            "{kind}: the seeded row {name} is missing"
         );
     }
 }
@@ -236,29 +224,39 @@ async fn every_core_kind_renders_a_table_from_discovery_alone() {
 async fn map_columns_render_as_values_not_raw_json() {
     let (_apiserver, live) = read_only_live().await;
 
+    let cells = |found: &openkite_web::KindRows| -> Vec<String> {
+        found
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.values().cloned())
+            .collect()
+    };
+
     // ResourceQuota: `status.used` is a map, so the declared path alone yields
     // `{"cpu":"2",...}` inside a table cell.
-    let (status, body) = get(Arc::clone(&live), "/other/resourcequotas").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = live.rows_for("resourcequotas", None, false).await;
+    assert!(found.degraded.is_none(), "{:?}", found.degraded);
+    let values = cells(&found);
     assert!(
-        body.contains("cpu=2, memory=4Gi, pods=6"),
-        "quota request cell must be decoded: {body}"
+        values.iter().any(|v| v == "cpu=2, memory=4Gi, pods=6"),
+        "quota request cell must be decoded: {values:?}"
     );
     assert!(
-        !body.contains("&quot;cpu&quot;") && !body.contains("\"cpu\":\"2\""),
-        "quota cell must not be raw JSON: {body}"
+        values.iter().all(|v| !v.contains("\"cpu\":\"2\"")),
+        "quota cell must not be raw JSON: {values:?}"
     );
 
     // LimitRange: `limits[0].type` hides the second entry and `limits[0].max` is a map.
-    let (status, body) = get(Arc::clone(&live), "/other/limitranges").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = live.rows_for("limitranges", None, false).await;
+    assert!(found.degraded.is_none(), "{:?}", found.degraded);
+    let values = cells(&found);
     assert!(
-        body.contains("Container, Pod"),
-        "limit range type cell must name every entry: {body}"
+        values.iter().any(|v| v == "Container, Pod"),
+        "limit range type cell must name every entry: {values:?}"
     );
     assert!(
-        body.contains("cpu=2, memory=4Gi"),
-        "limit range max cell must be decoded: {body}"
+        values.iter().any(|v| v == "cpu=2, memory=4Gi"),
+        "limit range max cell must be decoded: {values:?}"
     );
 }
 

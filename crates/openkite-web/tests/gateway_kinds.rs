@@ -1,6 +1,6 @@
-//! Gateway API kinds are catalogue-driven: `GatewayClass`, `Gateway` and `HTTPRoute` render a
-//! table and an inspector because the apiserver advertises them, not because anything in this
-//! codebase names them.
+//! Gateway API kinds are served by discovery but uncurated: they stay out of the nav and
+//! have no page route, while their rows, columns and inspector payload still resolve by
+//! served plural and read-only access.
 //!
 //! Fixture-gated: the console reads the testkit's fake apiserver, which advertises
 //! `gateway.networking.k8s.io/v1` with each resource's own `additionalPrinterColumns`.
@@ -66,21 +66,6 @@ async fn post_detail(live: Arc<Live>, body: Value) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).expect("json body"))
-}
-
-/// The table header labels, in DOM order. Only `<th>` carries `data-col-label`; body cells
-/// carry `data-label`, so this reads the header and nothing else.
-fn header_labels(body: &str) -> Vec<String> {
-    const NEEDLE: &str = "data-col-label=\"";
-    let mut labels = Vec::new();
-    let mut rest = body;
-    while let Some(start) = rest.find(NEEDLE) {
-        let after = &rest[start + NEEDLE.len()..];
-        let Some(end) = after.find('"') else { break };
-        labels.push(after[..end].to_owned());
-        rest = &after[end..];
-    }
-    labels
 }
 
 /// The `additionalPrinterColumns` the apiserver declares for one kind, read from the same
@@ -173,17 +158,38 @@ async fn each_gateway_kind_renders_a_table_headed_by_its_printer_columns() {
             case.plural
         );
 
+        let nav_keys: Vec<String> = live
+            .catalogue_kinds()
+            .await
+            .into_iter()
+            .map(|kind| kind.key.to_string())
+            .collect();
+        assert!(
+            !nav_keys.iter().any(|key| key == case.plural),
+            "{} leaked into the curated nav: {nav_keys:?}",
+            case.plural
+        );
+
         let (status, body) = get(Arc::clone(&live), &kind_path(case.plural)).await;
-        assert_eq!(status, StatusCode::OK, "{}: {body}", case.plural);
-        assert!(body.contains("class=\"resource-table"), "{body}");
-        assert!(!body.contains("unknown kind"), "{body}");
-        assert!(!body.contains("no rule allows"), "{body}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{}: {body}", case.plural);
+
+        let found = live.rows_for(case.plural, None, false).await;
+        assert!(
+            found.degraded.is_none(),
+            "{}: {:?}",
+            case.plural,
+            found.degraded
+        );
 
         let mut expected = vec!["Name".to_owned()];
         expected.extend(declared);
+        let labels: Vec<String> = found
+            .columns
+            .iter()
+            .map(|column| column.label.clone())
+            .collect();
         assert_eq!(
-            header_labels(&body),
-            expected,
+            labels, expected,
             "{} header must be the identity column plus its additionalPrinterColumns",
             case.plural
         );
@@ -191,26 +197,24 @@ async fn each_gateway_kind_renders_a_table_headed_by_its_printer_columns() {
         // At least one row, carrying the values the advertised paths point at.
         for name in case.names {
             assert!(
-                body.contains(name),
-                "{} row {name} missing: {body}",
+                found.rows.iter().any(|row| row.name == *name),
+                "{} row {name} missing",
                 case.plural
             );
         }
+        let cells: Vec<&str> = found
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.values())
+            .map(String::as_str)
+            .collect();
         for cell in case.cells {
             assert!(
-                body.contains(cell),
-                "{} cell {cell} missing: {body}",
+                cells.iter().any(|value| value == cell),
+                "{} cell {cell} missing: {cells:?}",
                 case.plural
             );
         }
-
-        // And the sidebar lists it at its group surface: discovery put it in the group, so the
-        // nav row must exist without a hand-written entry.
-        assert!(
-            body.contains(&format!("href=\"{}\"", kind_path(case.plural))),
-            "{} missing from the nav: {body}",
-            case.plural
-        );
     }
 }
 
@@ -293,22 +297,59 @@ async fn a_fourth_kind_in_the_same_group_needs_no_code_change() {
         .collect();
     assert_eq!(static_labels, ["Name", "Status", "Age"]);
 
+    let nav_keys: Vec<String> = live
+        .catalogue_kinds()
+        .await
+        .into_iter()
+        .map(|kind| kind.key.to_string())
+        .collect();
+    assert!(!nav_keys.iter().any(|key| key == plural), "{nav_keys:?}");
+
     let (status, body) = get(Arc::clone(&live), &kind_path(plural)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let found = live.rows_for(plural, None, false).await;
+    assert!(found.degraded.is_none(), "{:?}", found.degraded);
+    let labels: Vec<String> = found
+        .columns
+        .iter()
+        .map(|column| column.label.clone())
+        .collect();
     assert_eq!(
-        header_labels(&body),
+        labels,
         ["Name", "Hostnames", "Age"],
-        "the added kind must get its own advertised header: {body}"
+        "the added kind must get its own advertised header"
     );
-    assert!(body.contains("grpc.example.com"), "{body}");
+    let cells: Vec<&str> = found
+        .rows
+        .iter()
+        .flat_map(|row| row.cells.values())
+        .map(String::as_str)
+        .collect();
     assert!(
-        body.contains(&format!("href=\"{}\"", kind_path(plural))),
-        "the added kind must join the nav: {body}"
+        cells.iter().any(|value| value == &"grpc.example.com"),
+        "{cells:?}"
     );
 
-    // And the three shipped kinds still render exactly as before, so the addition is inert.
-    let (status, body) = get(live, &kind_path(gateway_kinds::GATEWAY_PLURAL)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(header_labels(&body), ["Name", "Class", "Address", "Age"]);
-    assert!(body.contains("203.0.113.10"), "{body}");
+    // And the three shipped kinds resolve exactly as before, so the addition is inert.
+    let found = live
+        .rows_for(gateway_kinds::GATEWAY_PLURAL, None, false)
+        .await;
+    assert!(found.degraded.is_none(), "{:?}", found.degraded);
+    let labels: Vec<String> = found
+        .columns
+        .iter()
+        .map(|column| column.label.clone())
+        .collect();
+    assert_eq!(labels, ["Name", "Class", "Address", "Age"]);
+    let cells: Vec<&str> = found
+        .rows
+        .iter()
+        .flat_map(|row| row.cells.values())
+        .map(String::as_str)
+        .collect();
+    assert!(
+        cells.iter().any(|value| value == &"203.0.113.10"),
+        "{cells:?}"
+    );
 }

@@ -258,13 +258,11 @@ impl Live {
             if entry.plural.contains('/') {
                 continue;
             }
-            let kind = openkite_ui::nav::CatalogueKind::from_served(
-                &entry.group,
-                &entry.kind,
-                &entry.plural,
-            );
-            keys.entry(entry.kind.clone())
-                .or_insert((kind.key.to_string(), kind.label.to_string()));
+            let kind = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural);
+            if let Some(kind) = kind {
+                keys.entry(entry.kind.clone())
+                    .or_insert((kind.key.to_string(), kind.label.to_string()));
+            }
         }
         keys
     }
@@ -332,27 +330,23 @@ impl Live {
     ///
     /// A review that fails leaves the console as it was rather than blanking a working
     /// screen; the failure is logged so it can be seen.
-    /// Access decisions for `kind_key` (a [`CatalogueEntry::plural`]), reviewed against
-    /// the kind's own API group. Reviewing with an empty group denies every grouped kind,
-    /// which reads as "you cannot read Deployments" on a cluster that allows it.
+    /// Access decisions for `kind_key` (a curated key or a served plural), reviewed against
+    /// the kind's own API group and resolved plural. Reviewing with an empty group denies
+    /// every grouped kind, which reads as "you cannot read Deployments" on a cluster that
+    /// allows it.
     pub async fn permissions_for_kind(&self, kind_key: &str) -> openkite_ui::access::Permissions {
         let Live::Connected(engine) = self else {
             return openkite_ui::access::Permissions::default();
         };
-        let group = engine
+        let Some(entry) = engine
             .catalogue()
             .await
             .ok()
-            .and_then(|snapshot| {
-                snapshot
-                    .catalogue
-                    .entries
-                    .iter()
-                    .find(|entry| entry.plural == kind_key)
-                    .map(|entry| entry.group.clone())
-            })
-            .unwrap_or_default();
-        self.permissions(&group, kind_key, None).await
+            .and_then(|snapshot| resolve_entry(&snapshot.catalogue.entries, kind_key).cloned())
+        else {
+            return openkite_ui::access::Permissions::default();
+        };
+        self.permissions(&entry.group, &entry.plural, None).await
     }
 
     pub async fn permissions(
@@ -553,11 +547,9 @@ impl Live {
         let snapshot = engine.catalogue().await.map_err(|error| {
             DetailFailure::upstream(format!("catalogue discovery failed: {error}"))
         })?;
-        let Some(entry) = snapshot.catalogue.entries.iter().find(|entry| {
-            let matches_kind = entry.plural.eq_ignore_ascii_case(&request.kind)
-                || entry.kind.eq_ignore_ascii_case(&request.kind);
-            matches_kind && (request.group.is_empty() || entry.group == request.group)
-        }) else {
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, &request.kind)
+            .filter(|entry| request.group.is_empty() || entry.group == request.group)
+        else {
             return Err(DetailFailure::bad_request(format!(
                 "unknown kind: {}",
                 request.kind
@@ -726,12 +718,7 @@ impl Live {
             }
         };
 
-        let Some(entry) = snapshot
-            .catalogue
-            .entries
-            .iter()
-            .find(|entry| entry.plural == kind_key)
-        else {
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, kind_key) else {
             return KindRows {
                 rows: Vec::new(),
                 columns: Vec::new(),
@@ -810,12 +797,7 @@ impl Live {
             }
         };
 
-        let Some(entry) = snapshot
-            .catalogue
-            .entries
-            .iter()
-            .find(|entry| entry.plural == plural)
-        else {
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, plural) else {
             return ObjectsFound {
                 objects: Vec::new(),
                 degraded: Some(format!("unknown kind: {plural}")),
@@ -2050,17 +2032,81 @@ fn namespace_counts(namespaces: &[Namespace], pods: &[Pod]) -> Vec<(String, usiz
         .collect()
 }
 
-/// Sidebar rows for a discovered catalogue: a kind served at several versions is one row.
-fn nav_kinds(entries: &[CatalogueEntry]) -> Vec<CatalogueKind> {
-    let mut seen = std::collections::HashSet::new();
-    let mut kinds = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let kind = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural);
-        if seen.insert(kind.key.clone()) {
-            kinds.push(kind);
-        }
+/// Deterministic preference for a served API version: stable beats beta beats alpha, then
+/// the newer major and higher prerelease ordinal win. Unknown shapes rank lowest.
+fn version_rank(version: &str) -> (u32, u32, u32) {
+    let Some(rest) = version.strip_prefix('v') else {
+        return (0, 0, 0);
+    };
+    let split = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let (major, suffix) = rest.split_at(split);
+    let Ok(major) = major.parse::<u32>() else {
+        return (0, 0, 0);
+    };
+    if suffix.is_empty() {
+        return (3, major, 0);
     }
-    kinds
+    if let Some(minor) = suffix.strip_prefix("beta") {
+        return (2, major, minor.parse().unwrap_or(0));
+    }
+    if let Some(minor) = suffix.strip_prefix("alpha") {
+        return (1, major, minor.parse().unwrap_or(0));
+    }
+    (0, 0, 0)
+}
+
+fn pick_preferred<'a>(
+    entries: impl Iterator<Item = &'a CatalogueEntry>,
+) -> Option<&'a CatalogueEntry> {
+    entries.min_by(|a, b| {
+        version_rank(&b.version)
+            .cmp(&version_rank(&a.version))
+            .then_with(|| a.version.cmp(&b.version))
+    })
+}
+
+/// The one canonical mapping from a curated catalogue key to its served discovery entry.
+///
+/// A key that is itself a served plural wins; when curation also names a GVK for that key,
+/// the curated GVK is preferred among plural matches (core `events` over `events.k8s.io`).
+/// Short curated keys (`hpas`, `pvcs`, `pvs`, `crds`) fall through to the GVK map.
+/// Every remaining match picks the preferred API version deterministically.
+pub fn resolve_entry<'a>(entries: &'a [CatalogueEntry], key: &str) -> Option<&'a CatalogueEntry> {
+    let curated = openkite_ui::nav::curated_gvk(key);
+    let plural_matches = |entries: &'a [CatalogueEntry]| {
+        entries
+            .iter()
+            .filter(|entry| entry.plural.eq_ignore_ascii_case(key))
+    };
+    let has_plural = plural_matches(entries).next().is_some();
+    if has_plural {
+        if let Some((group, kind)) = curated {
+            if let Some(entry) = pick_preferred(
+                plural_matches(entries).filter(|entry| entry.group == group && entry.kind == kind),
+            ) {
+                return Some(entry);
+            }
+        }
+        return pick_preferred(plural_matches(entries));
+    }
+    let (group, kind) = curated?;
+    pick_preferred(
+        entries
+            .iter()
+            .filter(|entry| entry.group == group && entry.kind == kind),
+    )
+}
+
+/// Sidebar rows for a discovered catalogue: curated rows only, in curated order, for the
+/// kinds the cluster actually serves. Uncurated kinds never appear.
+fn nav_kinds(entries: &[CatalogueEntry]) -> Vec<CatalogueKind> {
+    CATALOGUE
+        .iter()
+        .filter(|kind| resolve_entry(entries, &kind.key).is_some())
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -2105,7 +2151,7 @@ mod tests {
     }
 
     #[test]
-    fn discovered_kinds_dedupe_versions_and_keep_curated_rows() {
+    fn discovered_kinds_keep_only_curated_rows() {
         let entries = vec![
             catalogue_entry("apps", "v1", "Deployment", "deployments"),
             catalogue_entry(
@@ -2127,12 +2173,104 @@ mod tests {
         let keys: Vec<&str> = kinds.iter().map(|kind| kind.key.as_ref()).collect();
         assert_eq!(
             keys,
-            ["deployments", "hpas", "widgets"],
-            "one row per kind, in served order"
+            ["deployments", "hpas"],
+            "curated rows only, in catalogue order; the Widget is uncurated"
         );
         assert_eq!(kinds[1].label, "HPA");
-        assert_eq!(kinds[2].group, "Other");
-        assert_eq!(kinds[2].icon, openkite_ui::nav::GENERIC_ICON);
+        assert!(kinds.iter().all(|kind| kind.group != "Other"));
+    }
+
+    #[test]
+    fn short_curated_keys_resolve_to_served_plurals_and_scope() {
+        let mut pv = catalogue_entry("", "v1", "PersistentVolume", "persistentvolumes");
+        pv.namespaced = false;
+        let mut crd = catalogue_entry(
+            "apiextensions.k8s.io",
+            "v1",
+            "CustomResourceDefinition",
+            "customresourcedefinitions",
+        );
+        crd.namespaced = false;
+        let entries = vec![
+            catalogue_entry(
+                "autoscaling",
+                "v1",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry("", "v1", "PersistentVolumeClaim", "persistentvolumeclaims"),
+            pv,
+            crd,
+        ];
+
+        let hpa = resolve_entry(&entries, "hpas").expect("hpas resolves");
+        assert_eq!(hpa.plural, "horizontalpodautoscalers");
+        assert_eq!(hpa.group, "autoscaling");
+        assert_eq!(hpa.version, "v2");
+        assert!(hpa.namespaced);
+
+        let pvc = resolve_entry(&entries, "pvcs").expect("pvcs resolves");
+        assert_eq!(pvc.plural, "persistentvolumeclaims");
+        assert_eq!(pvc.group, "");
+        assert!(pvc.namespaced);
+
+        let pv = resolve_entry(&entries, "pvs").expect("pvs resolves");
+        assert_eq!(pv.plural, "persistentvolumes");
+        assert_eq!(pv.group, "");
+        assert!(!pv.namespaced, "PersistentVolume is cluster-scoped");
+
+        let crd = resolve_entry(&entries, "crds").expect("crds resolves");
+        assert_eq!(crd.plural, "customresourcedefinitions");
+        assert_eq!(crd.group, "apiextensions.k8s.io");
+        assert_eq!(crd.version, "v1");
+        assert!(
+            !crd.namespaced,
+            "CustomResourceDefinition is cluster-scoped"
+        );
+    }
+
+    #[test]
+    fn preferred_api_version_is_deterministic() {
+        let entries = vec![
+            catalogue_entry(
+                "autoscaling",
+                "v1",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2beta2",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2beta1",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+        ];
+        assert_eq!(
+            resolve_entry(&entries, "hpas").map(|entry| entry.version.as_str()),
+            Some("v2")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "horizontalpodautoscalers").map(|entry| entry.version.as_str()),
+            Some("v2")
+        );
     }
 
     #[test]

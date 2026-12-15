@@ -9,7 +9,7 @@
 //! it just keeps the markup the server sent.
 
 use dioxus::prelude::*;
-use openkite_ui::nav::{entry_path, OTHER_GROUP};
+use openkite_ui::nav::kind_path;
 use openkite_ui::search_sheet::Resource;
 use openkite_ui::{apply, AppShell, BoardAction, Outcome, Overview, OverviewData, OverviewLayout};
 
@@ -78,7 +78,11 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
         match outcome {
             Outcome::None => persist_layout(&layout.read()),
             Outcome::Navigate(path) => navigate_to(&path),
-            Outcome::OpenKind(key) => navigate_to(&entry_path(OTHER_GROUP, key)),
+            Outcome::OpenKind(key) => {
+                if let Some(path) = kind_path(key) {
+                    navigate_to(&path);
+                }
+            }
             Outcome::ClearNamespaces => {}
         }
     });
