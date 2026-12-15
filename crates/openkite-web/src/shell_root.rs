@@ -81,7 +81,7 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
             Outcome::None => persist_layout(&layout.read()),
             Outcome::Navigate(path) => navigate_to(&path),
             Outcome::OpenKind(key) => {
-                if let Some(path) = kind_path(&served_kinds, &key) {
+                if let Some(path) = kind_path(&served_kinds, key) {
                     navigate_to(&path);
                 }
             }
