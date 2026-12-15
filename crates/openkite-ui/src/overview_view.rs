@@ -306,6 +306,21 @@ fn attention(data: &OverviewData, action: EventHandler<BoardAction>) -> Element 
     }
 }
 
+/// Maps an attention tile's key to the catalogue kind its rows live under.
+///
+/// Tiles keep their short display keys (`data-act`), but `OpenKind` must name a
+/// real served kind so the shell resolves a route instead of an attention key.
+fn attention_kind(act: &str) -> Option<&'static str> {
+    match act {
+        "failing" | "pending" | "restarts" | "problems-all" => Some("pods"),
+        "degraded" => Some("deployments"),
+        "warnings" => Some("events"),
+        "nodes" => Some("nodes"),
+        "argo" => Some("applications"),
+        _ => None,
+    }
+}
+
 fn tile(
     count: usize,
     label: &'static str,
@@ -323,7 +338,11 @@ fn tile(
             r#type: "button",
             class: "{class}",
             "data-act": "{act}",
-            onclick: move |_| action.call(BoardAction::OpenKind(act)),
+            onclick: move |_| {
+                if let Some(kind) = attention_kind(act) {
+                    action.call(BoardAction::OpenKind(kind))
+                }
+            },
             span { class: "att-n", "{count}" }
             span { class: "att-l", "{label}" }
         }
@@ -563,7 +582,7 @@ fn problems(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                 r#type: "button",
                 class: "link-back",
                 "data-act": "problems-all",
-                onclick: move |_| action.call(BoardAction::OpenKind("problems-all")),
+                onclick: move |_| action.call(BoardAction::OpenKind("pods")),
                 "View all "
                 svg { class: "icon", use { href: "#i-arrow" } }
             }
@@ -860,5 +879,22 @@ fn events(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                 }
             },
         )}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attention_kind;
+
+    #[test]
+    fn attention_tiles_open_real_catalogue_kinds() {
+        for key in ["failing", "pending", "restarts", "problems-all"] {
+            assert_eq!(attention_kind(key), Some("pods"), "{key}");
+        }
+        assert_eq!(attention_kind("degraded"), Some("deployments"));
+        assert_eq!(attention_kind("warnings"), Some("events"));
+        assert_eq!(attention_kind("nodes"), Some("nodes"));
+        assert_eq!(attention_kind("argo"), Some("applications"));
+        assert_eq!(attention_kind("unknown-key"), None);
     }
 }

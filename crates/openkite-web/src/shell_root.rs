@@ -9,8 +9,9 @@
 //! it just keeps the markup the server sent.
 
 use dioxus::prelude::*;
-use openkite_ui::nav::{entry_path, OTHER_GROUP};
+use openkite_ui::nav::entry_path;
 use openkite_ui::search_sheet::Resource;
+use openkite_ui::CatalogueKind;
 use openkite_ui::{apply, AppShell, BoardAction, Outcome, Overview, OverviewData, OverviewLayout};
 
 use crate::dock_live::{DockLive, DockTarget};
@@ -73,12 +74,17 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
         load_persisted_layout().unwrap_or_else(|| OverviewLayout::from(seed_layout))
     });
 
+    let served_kinds = kinds.clone();
     let on_action = use_callback(move |action: BoardAction| {
         let outcome = apply(&mut layout.write(), action);
         match outcome {
             Outcome::None => persist_layout(&layout.read()),
             Outcome::Navigate(path) => navigate_to(&path),
-            Outcome::OpenKind(key) => navigate_to(&entry_path(OTHER_GROUP, key)),
+            Outcome::OpenKind(key) => {
+                if let Some(path) = kind_path(&served_kinds, &key) {
+                    navigate_to(&path);
+                }
+            }
             Outcome::ClearNamespaces => {}
         }
     });
@@ -169,6 +175,15 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
     }
 }
 
+/// Resolves an `OpenKind` key to the curated route for a served kind.
+///
+/// Unknown or unserved kinds return `None`, so the shell treats the click as a no-op
+/// instead of navigating to a route that does not exist.
+fn kind_path(kinds: &[CatalogueKind], key: &str) -> Option<String> {
+    let kind = kinds.iter().find(|kind| kind.key.as_ref() == key)?;
+    Some(entry_path(kind.group, kind.key.as_ref()))
+}
+
 fn default_layout_wire() -> OverviewLayoutWire {
     OverviewLayoutWire::from(&OverviewLayout::default())
 }
@@ -225,6 +240,64 @@ fn navigate_to(_path: &str) {}
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn open_kind_resolves_only_served_curated_kinds() {
+        assert_eq!(
+            kind_path(openkite_ui::CATALOGUE, "pods").as_deref(),
+            Some("/workloads/pods")
+        );
+        assert_eq!(
+            kind_path(openkite_ui::CATALOGUE, "applications").as_deref(),
+            Some("/custom-resources/applications")
+        );
+        for key in [
+            "failing",
+            "pending",
+            "restarts",
+            "problems-all",
+            "degraded",
+            "warnings",
+            "nodes",
+            "argo",
+            "gadgets",
+        ] {
+            assert_eq!(kind_path(openkite_ui::CATALOGUE, key), None, "{key}");
+        }
+        assert_eq!(kind_path(&[], "pods"), None, "unserved kind is a no-op");
+    }
+
+    #[test]
+    fn shell_html_has_no_other_or_attention_key_hrefs() {
+        let data = openkite_ui::OverviewData::default();
+        let layout = openkite_ui::OverviewLayout::default();
+        let wire = crate::wire_overview::overview_page(&data, &layout);
+        let mut dom = VirtualDom::new_with_props(
+            ShellRoot,
+            ShellRootProps {
+                props: props(),
+                body_html: String::new(),
+                overview_json: Some(serde_json::to_string(&wire).unwrap()),
+                table_json: None,
+            },
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(!html.contains("/other/"), "{html}");
+        for key in [
+            "failing",
+            "pending",
+            "restarts",
+            "problems-all",
+            "degraded",
+            "warnings",
+            "nodes",
+            "argo",
+        ] {
+            assert!(!html.contains(&format!("href=\"/{key}\"")), "{key}: {html}");
+        }
+        assert!(html.contains("href=\"/workloads/pods\""), "{html}");
+    }
 
     fn props() -> ShellProps {
         let mut counts = BTreeMap::new();

@@ -40,7 +40,7 @@ class names are the stable part.
 | 15 | Menu popup, row / column / namespace / crumb menus | .menu-pop .menu-scrim .menu-item .row-menu .col-menu .col-list .col-move | surface-solid, border, shadow-terminal, fg, muted | shipped |
 | 16 | Bulk-select bar | .bulk-bar .bulk-bar.active .sel-count .col-check .row-check .selected .checked | surface-solid, border, fg, muted, accent, danger, shadow-rest, r-md, r-pill, r-sm | shipped |
 | 17 | Cluster switcher + account menu | .cluster-menu .user-menu | surface-solid, border, fg, muted, success, shadow-hover | deferred — multi-cluster lands in v1.1, spec §3 row 17 |
-| 18 | Nav category pull-down + tree layout | .nav-section .nav-group .nav-items .nav-items-tab .nav-tabs .nav-grid .nav-tile | surface-solid, border, fg, muted, accent, r-sm | shipped |
+| 18 | Nav category pull-down + tree layout | .nav-section .nav-group .nav-items .nav-items-tab .nav-tabs .nav-item | surface-solid, border, fg, muted, accent, r-sm | shipped |
 | 19 | Terminal pane in the dock | .term .term-out .term-prompt .term-ps | terminal-bg, terminal-fg, log-info, log-method, log-error, r-md | shipped |
 | 20 | Settings pane + appearance picker | .set-scrim .set-pane .pane-head .pane-body .set-group .set-head .seg .seg-ic .seg-icons .theme-list .theme-row .theme-rail .theme-dots .theme-dot .theme-name .theme-slot .theme-mode | surface-solid, border, glass-hair, shadow-terminal, fg, muted, accent | shipped — a right-hand pane, not a centred dialog; `.modal` is for confirmations only. `.segmented` is the unstyled group wrapper the `.seg` buttons sit in |
 
@@ -89,7 +89,7 @@ the shipped selector beside it. Re-introducing one is a regression, not a style 
 | .palette .palette-input .palette-row .palette-scope | .search-sheet .cm-input .cm-item .sheet-scopes |
 | .stat-tile .overview-grid | .stat-card .ov-grid |
 | .metric-rank .metric-row | .rank-list .rank-row (plus .topn-list / .topn-row) |
-| .nav-category .nav-tree .nav-tree-item | .nav-group .nav-items .nav-tile |
+| .nav-category .nav-tree .nav-tree-item .nav-grid .nav-tile | .nav-group .nav-items .nav-item |
 | .table-select .table-select-head .table-row | .col-check, `thead th`, `tr.selected` |
 | .bulk-bar-count .bulk-bar-reason .bulk-bar-actions | .sel-count; the other two are not shipped |
 | .column-picker .column-picker-panel | .col-menu .col-list |

@@ -1,4 +1,4 @@
-//! Catalogue-driven navigation: the sidebar tree derives from the resource catalogue.
+//! Catalogue-driven navigation: the sidebar tree derives from the curated resource catalogue.
 
 use std::borrow::Cow;
 
@@ -42,10 +42,7 @@ pub const GROUP_ORDER: &[&str] = &[
     "Custom Resources",
 ];
 
-/// Landing place for any kind the catalogue adds without a curated group.
-pub const OTHER_GROUP: &str = "Other";
-
-/// Sprite symbol a discovered kind falls back to when curation names no icon for it.
+/// Sprite symbol the fallback icon lookup uses when no curated kind matches.
 pub const GENERIC_ICON: &str = "apps";
 
 /// The resource catalogue, in curated order.
@@ -133,27 +130,20 @@ const CURATED_GVKS: &[(&str, &str, &str)] = &[
 ];
 
 impl CatalogueKind {
-    /// One served GVK as the nav sees it.
+    /// One served GVK as the nav sees it, when curation names it.
     ///
-    /// A GVK [`CURATED_GVKS`] names keeps its curated row, so the routes, counts and labels
-    /// the console already ships survive discovery. Any other GVK takes its kind as the
-    /// label, its plural as the key, and lands under [`OTHER_GROUP`] with the generic icon.
-    pub fn from_served(group: &str, kind: &str, plural: &str) -> Self {
+    /// A GVK [`CURATED_GVKS`] names returns its curated [`CATALOGUE`] row, so the routes,
+    /// counts and labels the console ships survive discovery. Any other GVK is uncurated
+    /// and returns `None`: discovery never invents a nav row or route for it.
+    pub fn from_served(group: &str, kind: &str, _plural: &str) -> Option<Self> {
         let curated_key = CURATED_GVKS
             .iter()
             .find(|(served_group, served_kind, _)| *served_group == group && *served_kind == kind)
-            .map(|(_, _, key)| *key);
-        if let Some(key) = curated_key {
-            if let Some(row) = CATALOGUE.iter().find(|row| row.key.as_ref() == key) {
-                return row.clone();
-            }
-        }
-        CatalogueKind {
-            key: Cow::Owned(plural.to_owned()),
-            label: Cow::Owned(kind.to_owned()),
-            group: OTHER_GROUP,
-            icon: GENERIC_ICON,
-        }
+            .map(|(_, _, key)| *key)?;
+        CATALOGUE
+            .iter()
+            .find(|row| row.key.as_ref() == curated_key)
+            .cloned()
     }
 }
 
@@ -228,7 +218,8 @@ pub fn entry_path(group: &str, key: &str) -> String {
     format!("/{}/{}", group_slug(group), key)
 }
 
-/// Builds the tree: curated group order, catalogue order inside a group, unknown groups last.
+/// Builds the tree from the curated catalogue only: curated group order, catalogue order
+/// inside a group. Kinds outside [`CATALOGUE`] are ignored and never routed.
 pub fn build_nav(kinds: &[CatalogueKind], views: &[CatalogueView]) -> Vec<NavGroup> {
     let mut groups: Vec<NavGroup> = Vec::new();
     for title in GROUP_ORDER {
@@ -244,14 +235,19 @@ pub fn build_nav(kinds: &[CatalogueKind], views: &[CatalogueView]) -> Vec<NavGro
             })
             .collect();
         entries.extend(
-            kinds
+            CATALOGUE
                 .iter()
-                .filter(|k| k.group == *title)
-                .map(|k| NavEntry {
-                    label: k.label.to_string(),
-                    icon: k.icon,
-                    path: entry_path(title, &k.key),
-                    badge_kind: Some(k.key.to_string()),
+                .filter(|row| row.group == *title)
+                .filter(|row| {
+                    kinds
+                        .iter()
+                        .any(|kind| kind.key.as_ref() == row.key.as_ref())
+                })
+                .map(|kind| NavEntry {
+                    label: kind.label.to_string(),
+                    icon: kind.icon,
+                    path: entry_path(title, kind.key.as_ref()),
+                    badge_kind: Some(kind.key.to_string()),
                     enabled: true,
                 }),
         );
@@ -259,27 +255,10 @@ pub fn build_nav(kinds: &[CatalogueKind], views: &[CatalogueView]) -> Vec<NavGro
             groups.push(NavGroup { title, entries });
         }
     }
-    let other: Vec<NavEntry> = kinds
-        .iter()
-        .filter(|k| !GROUP_ORDER.contains(&k.group))
-        .map(|k| NavEntry {
-            label: k.label.to_string(),
-            icon: k.icon,
-            path: entry_path(OTHER_GROUP, &k.key),
-            badge_kind: Some(k.key.to_string()),
-            enabled: true,
-        })
-        .collect();
-    if !other.is_empty() {
-        groups.push(NavGroup {
-            title: OTHER_GROUP,
-            entries: other,
-        });
-    }
     groups
 }
 
-/// Kinds the tree failed to route. Empty means nav coverage holds.
+/// Kinds the tree failed to route. Empty means curated nav coverage holds.
 pub fn coverage_gaps(kinds: &[CatalogueKind], groups: &[NavGroup]) -> Vec<String> {
     let routed: std::collections::BTreeSet<&str> = groups
         .iter()
@@ -288,6 +267,11 @@ pub fn coverage_gaps(kinds: &[CatalogueKind], groups: &[NavGroup]) -> Vec<String
         .collect();
     kinds
         .iter()
+        .filter(|kind| {
+            CATALOGUE
+                .iter()
+                .any(|row| row.key.as_ref() == kind.key.as_ref())
+        })
         .map(|k| k.key.to_string())
         .filter(|k| !routed.contains(k.as_str()))
         .collect()
@@ -307,8 +291,61 @@ pub fn entry_for_path<'a>(
 mod tests {
     use super::*;
 
-    fn other_kind() -> CatalogueKind {
-        curated("widgets", "Widgets", "Widgets", "apps")
+    #[test]
+    fn uncurated_kind_is_ignored_even_with_a_curated_group() {
+        let mut kinds = CATALOGUE.to_vec();
+        kinds.push(curated("widgets", "Widgets", "Workloads", "apps"));
+        let groups = build_nav(&kinds, VIEWS);
+        assert!(groups.iter().all(|g| g.title != "Other"));
+        assert!(entry_for_path(&groups, "/other/widgets").is_none());
+        assert!(entry_for_path(&groups, "/workloads/widgets").is_none());
+        let routed: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .filter_map(|e| e.badge_kind.as_deref())
+            .collect();
+        assert!(!routed.contains(&"widgets"));
+        assert_eq!(routed.len(), CATALOGUE.len());
+        assert!(coverage_gaps(&kinds, &groups).is_empty());
+    }
+
+    #[test]
+    fn served_kinds_keep_curated_rows_in_catalogue_order() {
+        let served = [
+            ("apps", "StatefulSet", "statefulsets"),
+            ("example.com", "Widget", "widgets"),
+            ("apps", "Deployment", "deployments"),
+        ];
+        let kinds: Vec<CatalogueKind> = served
+            .iter()
+            .filter_map(|(group, kind, plural)| CatalogueKind::from_served(group, kind, plural))
+            .collect();
+        assert_eq!(kinds.len(), 2, "the uncurated widget is dropped");
+        assert_eq!(kinds[0].label, "StatefulSets");
+        assert_eq!(kinds[0].key, "statefulsets");
+        assert_eq!(kinds[0].group, "Workloads");
+        assert!(CatalogueKind::from_served("example.com", "Widget", "widgets").is_none());
+
+        let groups = build_nav(&kinds, VIEWS);
+        let workloads = groups
+            .iter()
+            .find(|g| g.title == "Workloads")
+            .expect("workloads group");
+        let keys: Vec<&str> = workloads
+            .entries
+            .iter()
+            .filter_map(|e| e.badge_kind.as_deref())
+            .collect();
+        assert_eq!(
+            keys,
+            ["deployments", "statefulsets"],
+            "served curated kinds follow the catalogue's order"
+        );
+
+        assert!(groups.iter().all(|g| g.title != "Other"));
+        assert!(entry_for_path(&groups, "/other/widgets").is_none());
+        assert!(entry_for_path(&groups, "/workloads/widgets").is_none());
+        assert!(coverage_gaps(&kinds, &groups).is_empty());
     }
 
     #[test]
@@ -373,57 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn ungrouped_kind_lands_in_other_and_still_gets_a_route() {
-        let mut kinds = CATALOGUE.to_vec();
-        kinds.push(other_kind());
-        let groups = build_nav(&kinds, VIEWS);
-        assert_eq!(groups.last().map(|g| g.title), Some(OTHER_GROUP));
-        assert!(coverage_gaps(&kinds, &groups).is_empty());
-        let (group, entry) = entry_for_path(&groups, "/other/widgets").expect("routed widget");
-        assert_eq!(group.title, OTHER_GROUP);
-        assert_eq!(entry.label, "Widgets");
-    }
-
-    #[test]
-    fn served_kinds_keep_curated_rows_and_take_catalogue_order() {
-        let served = [
-            ("apps", "StatefulSet", "statefulsets"),
-            ("example.com", "Widget", "widgets"),
-            ("apps", "Deployment", "deployments"),
-        ];
-        let kinds: Vec<CatalogueKind> = served
-            .iter()
-            .map(|(group, kind, plural)| CatalogueKind::from_served(group, kind, plural))
-            .collect();
-
-        assert_eq!(kinds[0].label, "StatefulSets");
-        assert_eq!(kinds[0].key, "statefulsets");
-        assert_eq!(kinds[0].group, "Workloads");
-
-        let groups = build_nav(&kinds, VIEWS);
-        let workloads = groups
-            .iter()
-            .find(|g| g.title == "Workloads")
-            .expect("workloads group");
-        let keys: Vec<&str> = workloads
-            .entries
-            .iter()
-            .filter_map(|e| e.badge_kind.as_deref())
-            .collect();
-        assert_eq!(
-            keys,
-            ["statefulsets", "deployments"],
-            "served kinds keep the catalogue's order, not the curated one"
-        );
-
-        let (group, entry) = entry_for_path(&groups, "/other/widgets").expect("routed widget");
-        assert_eq!(group.title, OTHER_GROUP);
-        assert_eq!(entry.label, "Widget");
-        assert_eq!(entry.icon, GENERIC_ICON);
-        assert!(coverage_gaps(&kinds, &groups).is_empty());
-    }
-
-    #[test]
     fn views_render_before_kinds_in_their_group() {
         let groups = build_nav(CATALOGUE, VIEWS);
         let cluster = groups
@@ -455,7 +441,7 @@ mod tests {
         ];
         let kinds: Vec<CatalogueKind> = served
             .iter()
-            .map(|(group, kind, plural)| CatalogueKind::from_served(group, kind, plural))
+            .filter_map(|(group, kind, plural)| CatalogueKind::from_served(group, kind, plural))
             .collect();
         let groups = build_nav(&kinds, VIEWS);
 

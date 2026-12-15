@@ -13,7 +13,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use openkite_ui::nav::{GENERIC_ICON, OTHER_GROUP};
 use openkite_ui::{CatalogueKind, Connection, Counts, CATALOGUE};
 
 /// Serializable mirror of [`CatalogueKind`]: owned strings instead of
@@ -51,21 +50,15 @@ pub fn kinds(nav: &[CatalogueKind]) -> Vec<KindNav> {
 
 /// Rebuilds `CatalogueKind`s from the wire list. `group`/`icon` stay
 /// `&'static str` on `CatalogueKind`, so a kind matching the curated
-/// [`CATALOGUE`] by key gets its canonical group/icon back; a kind curation
-/// hasn't caught up with falls back to [`OTHER_GROUP`]/[`GENERIC_ICON`], the
-/// same fallback `nav::icon_for` uses for a discovered-but-uncurated kind.
+/// [`CATALOGUE`] by key gets its canonical row back; a kind outside the
+/// curated catalogue is dropped and never reaches the nav or a route.
 pub fn to_kinds(wire: &[KindNav]) -> Vec<CatalogueKind> {
     wire.iter()
-        .map(|kind| {
-            let canonical = CATALOGUE
+        .filter_map(|kind| {
+            CATALOGUE
                 .iter()
-                .find(|candidate| candidate.key.as_ref() == kind.key.as_str());
-            CatalogueKind {
-                key: Cow::Owned(kind.key.clone()),
-                label: Cow::Owned(kind.label.clone()),
-                group: canonical.map_or(OTHER_GROUP, |candidate| candidate.group),
-                icon: canonical.map_or(GENERIC_ICON, |candidate| candidate.icon),
-            }
+                .find(|candidate| candidate.key.as_ref() == kind.key.as_str())
+                .cloned()
         })
         .collect()
 }
@@ -172,6 +165,18 @@ mod tests {
         let wire_kinds = kinds(CATALOGUE);
         let restored = to_kinds(&wire_kinds);
         assert_eq!(restored, CATALOGUE.to_vec());
+    }
+
+    #[test]
+    fn to_kinds_drops_kinds_outside_the_curated_catalogue() {
+        let mut wire_kinds = kinds(CATALOGUE);
+        wire_kinds.push(KindNav {
+            key: "gadgets".to_owned(),
+            label: "Gadgets".to_owned(),
+            group: "Other".to_owned(),
+            icon: "resource".to_owned(),
+        });
+        assert_eq!(to_kinds(&wire_kinds), CATALOGUE.to_vec());
     }
 
     #[test]
