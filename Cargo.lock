@@ -4061,6 +4061,7 @@ name = "openkite-web"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "dioxus",
  "dioxus-ssr",
  "dioxus-web",
@@ -4073,6 +4074,8 @@ dependencies = [
  "openkite-engine",
  "openkite-engine-testkit",
  "openkite-ui",
+ "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",

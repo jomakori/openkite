@@ -42,6 +42,8 @@ pub mod hydrate;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shell_api;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod shell_auth;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod term_api;
 
 // Everything below needs axum/tokio/dioxus-ssr, none of which build for wasm32
@@ -131,6 +133,10 @@ mod server {
             // The dock posts one command line per keystroke-run and reads back the lines the
             // pod printed; it shares the same narrow live state as the other API routes.
             .route("/api/term", post(crate::term_api::term))
+            .with_state(Arc::clone(&live));
+        // Shell and settings routes are the only privileged ones: every caller must be the
+        // loopback developer or a Cloudflare Access user, and the handler sees who called.
+        let guarded = Router::new()
             // Throwaway shell pods: create one, stream its exec session over chunked HTTP, and
             // feed input/resize back through the same narrow live state.
             .route("/api/shell", post(crate::shell_api::create))
@@ -143,11 +149,16 @@ mod server {
                 "/api/settings",
                 get(crate::shell_api::settings).post(crate::shell_api::save_settings),
             )
+            .route_layer(axum::middleware::from_fn_with_state(
+                Arc::new(crate::shell_auth::ShellAuth::from_env()),
+                crate::shell_auth::gate,
+            ))
             .with_state(Arc::clone(&live));
         router
             .fallback(not_found)
             .with_state(AppState { live })
             .merge(actions)
+            .merge(guarded)
     }
 
     /// Serve until the process receives SIGTERM or Ctrl-C.
@@ -167,9 +178,12 @@ mod server {
         }
         tracing::info!(%address, version = version(), "openkite-web listening");
 
-        axum::serve(listener, router(live))
-            .with_graceful_shutdown(shutdown_signal())
-            .await
+        axum::serve(
+            listener,
+            router(live).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
     }
 
     /// Release tag from the environment, falling back to the build-time value.
