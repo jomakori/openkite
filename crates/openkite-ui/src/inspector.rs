@@ -57,23 +57,45 @@ impl Tab {
     }
 }
 
-/// Tab set for a kind, in render order — the prototype's `tabsDef` rule for rule.
+/// Kinds whose objects own containers: only pods carry a pod spec to lay out.
+const CONTAINER_KINDS: &[&str] = &["pods"];
+
+/// Kinds the server fills metric cards for: usage comes from `metrics.k8s.io/PodMetrics`,
+/// which reports running pods only, so any other kind would show an empty panel.
+const METRIC_KINDS: &[&str] = &["pods"];
+
+/// Kinds whose objects get no Events tab: definitions, RBAC, storage classes, helm
+/// releases, network policies, and config/secret objects have no useful per-object
+/// event stream. Event rows use the dedicated event inspector, not these tabs.
+const NO_EVENT_KINDS: &[&str] = &[
+    "crds",
+    "helm",
+    "configmaps",
+    "secrets",
+    "networkpolicies",
+    "storageclasses",
+    "serviceaccounts",
+    "roles",
+    "clusterroles",
+    "rolebindings",
+];
+
+/// Tab set for a kind, in render order, from capabilities the server can actually fill.
 ///
-/// Only pods get a Metrics tab: the server reads usage from `metrics.k8s.io/PodMetrics`,
-/// which reports running pods, and fills no cards for any other kind. A Metrics tab on
-/// other kinds would be an empty panel.
+/// Resources and Schema stay out of every kind's tab set while the server returns no
+/// resource links or CRD schemas; their panels remain available for when it does.
 pub fn tabs_for(kind: &str) -> Vec<Tab> {
     let mut tabs = vec![Tab::Overview];
-    if kind == "pods" {
+    if CONTAINER_KINDS.contains(&kind) {
         tabs.push(Tab::Containers);
+    }
+    if METRIC_KINDS.contains(&kind) {
         tabs.push(Tab::Metrics);
     }
-    match kind {
-        "crds" => tabs.extend([Tab::Resources, Tab::Schema]),
-        "helm" => tabs.push(Tab::Resources),
-        _ => {}
+    tabs.push(Tab::Yaml);
+    if !NO_EVENT_KINDS.contains(&kind) {
+        tabs.push(Tab::Events);
     }
-    tabs.extend([Tab::Yaml, Tab::Events]);
     tabs
 }
 
@@ -578,45 +600,137 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tab_rules_follow_the_reference() {
-        assert_eq!(
-            tab_ids("pods"),
-            ["overview", "containers", "metrics", "yaml", "events"]
-        );
-        assert_eq!(tab_ids("deployments"), ["overview", "yaml", "events"]);
-        assert_eq!(
-            tab_ids("crds"),
-            ["overview", "resources", "schema", "yaml", "events"]
-        );
-        assert_eq!(tab_ids("helm"), ["overview", "resources", "yaml", "events"]);
-        assert_eq!(tab_ids("services"), ["overview", "yaml", "events"]);
-    }
+    fn tabs_follow_category_capabilities_for_every_catalogue_kind() {
+        use crate::nav::CATALOGUE;
+        use Tab::*;
 
-    #[test]
-    fn only_pods_get_a_metrics_tab() {
-        assert!(tabs_for("pods").contains(&Tab::Metrics));
-        for kind in [
-            "deployments",
-            "services",
-            "nodes",
-            "crds",
-            "helm",
-            "secrets",
-        ] {
+        let cases: &[(&str, &[Tab])] = &[
+            ("nodes", &[Overview, Yaml, Events]),
+            ("namespaces", &[Overview, Yaml, Events]),
+            ("events", &[Overview, Yaml, Events]),
+            ("pods", &[Overview, Containers, Metrics, Yaml, Events]),
+            ("deployments", &[Overview, Yaml, Events]),
+            ("daemonsets", &[Overview, Yaml, Events]),
+            ("statefulsets", &[Overview, Yaml, Events]),
+            ("replicasets", &[Overview, Yaml, Events]),
+            ("jobs", &[Overview, Yaml, Events]),
+            ("cronjobs", &[Overview, Yaml, Events]),
+            ("configmaps", &[Overview, Yaml]),
+            ("secrets", &[Overview, Yaml]),
+            ("hpas", &[Overview, Yaml, Events]),
+            ("services", &[Overview, Yaml, Events]),
+            ("ingresses", &[Overview, Yaml, Events]),
+            ("networkpolicies", &[Overview, Yaml]),
+            ("pvcs", &[Overview, Yaml, Events]),
+            ("pvs", &[Overview, Yaml, Events]),
+            ("storageclasses", &[Overview, Yaml]),
+            ("serviceaccounts", &[Overview, Yaml]),
+            ("roles", &[Overview, Yaml]),
+            ("clusterroles", &[Overview, Yaml]),
+            ("rolebindings", &[Overview, Yaml]),
+            ("crds", &[Overview, Yaml]),
+            ("certificates", &[Overview, Yaml, Events]),
+            ("servicemonitors", &[Overview, Yaml, Events]),
+            ("applications", &[Overview, Yaml, Events]),
+            ("applicationsets", &[Overview, Yaml, Events]),
+            ("appprojects", &[Overview, Yaml, Events]),
+            // Curated but off the sidebar, plus discovered CRs and unknown kinds.
+            ("helm", &[Overview, Yaml]),
+            ("widgets", &[Overview, Yaml, Events]),
+        ];
+
+        for &(kind, expected) in cases {
+            assert_eq!(tabs_for(kind), expected.to_vec(), "{kind}");
+        }
+        for kind in CATALOGUE.iter() {
+            let key = kind.key.as_ref();
             assert!(
-                !tabs_for(kind).contains(&Tab::Metrics),
-                "{kind} has no metrics source"
+                cases.iter().any(|(name, _)| *name == key),
+                "CATALOGUE kind {key} missing from tab table"
             );
         }
     }
 
     #[test]
-    fn every_kind_opens_on_overview_and_ends_on_events() {
-        for kind in ["pods", "nodes", "crds", "helm", "secrets", "unknown-kind"] {
+    fn only_pods_get_containers_and_metrics_tabs() {
+        use crate::nav::CATALOGUE;
+
+        let kinds: Vec<&str> = CATALOGUE
+            .iter()
+            .map(|kind| kind.key.as_ref())
+            .chain(["helm", "widgets"])
+            .collect();
+        for kind in kinds {
+            let tabs = tabs_for(kind);
+            assert_eq!(
+                tabs.contains(&Tab::Containers),
+                kind == "pods",
+                "{kind} Containers"
+            );
+            assert_eq!(
+                tabs.contains(&Tab::Metrics),
+                kind == "pods",
+                "{kind} Metrics"
+            );
+            assert!(!tabs.contains(&Tab::Resources), "{kind} Resources");
+            assert!(!tabs.contains(&Tab::Schema), "{kind} Schema");
+        }
+    }
+
+    #[test]
+    fn kinds_without_useful_events_omit_the_events_tab() {
+        for kind in [
+            "crds",
+            "helm",
+            "configmaps",
+            "secrets",
+            "networkpolicies",
+            "storageclasses",
+            "serviceaccounts",
+            "roles",
+            "clusterroles",
+            "rolebindings",
+        ] {
+            assert!(!tabs_for(kind).contains(&Tab::Events), "{kind}");
+        }
+        for kind in [
+            "pods",
+            "deployments",
+            "nodes",
+            "namespaces",
+            "services",
+            "ingresses",
+            "hpas",
+            "pvcs",
+            "pvs",
+            "certificates",
+            "widgets",
+        ] {
+            assert!(tabs_for(kind).contains(&Tab::Events), "{kind}");
+        }
+    }
+
+    #[test]
+    fn every_kind_opens_on_overview_and_keeps_yaml_before_any_events() {
+        use crate::nav::CATALOGUE;
+
+        for kind in CATALOGUE
+            .iter()
+            .map(|kind| kind.key.as_ref())
+            .chain(["helm", "widgets"])
+        {
             let tabs = tabs_for(kind);
             assert_eq!(tabs.first(), Some(&Tab::Overview), "{kind}");
-            assert_eq!(tabs.last(), Some(&Tab::Events), "{kind}");
-            assert!(tabs.contains(&Tab::Yaml), "{kind}");
+            let yaml = tabs
+                .iter()
+                .position(|tab| *tab == Tab::Yaml)
+                .unwrap_or_else(|| panic!("{kind} lacks YAML"));
+            if let Some(events) = tabs.iter().position(|tab| *tab == Tab::Events) {
+                assert!(events > yaml, "{kind} Events before YAML");
+                assert_eq!(tabs.last(), Some(&Tab::Events), "{kind}");
+            } else {
+                assert_eq!(tabs.last(), Some(&Tab::Yaml), "{kind}");
+            }
         }
     }
 
@@ -676,6 +790,10 @@ mod tests {
         assert_eq!(state.tab, Tab::Overview);
         assert!(state.show_tab("pods", Tab::Metrics));
         assert!(state.show_tab("services", Tab::Yaml));
+        assert!(!state.show_tab("deployments", Tab::Containers));
+        assert!(!state.show_tab("configmaps", Tab::Events));
+        assert!(!state.show_tab("crds", Tab::Resources));
+        assert!(!state.show_tab("crds", Tab::Schema));
     }
 
     /// The window a reader picks is what the next detail request carries; asking for the

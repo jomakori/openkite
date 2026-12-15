@@ -85,6 +85,22 @@ fn open_on(kind: &str, tab: Tab) -> InspectorState {
     state
 }
 
+/// Force a panel that no kind currently offers a tab for, so its renderer stays covered
+/// for when the server starts returning resource links or CRD schemas.
+fn open_panel(tab: Tab) -> InspectorState {
+    let mut state = InspectorState::default();
+    state.open("crd/prod/widgets");
+    state.tab = tab;
+    state
+}
+
+fn rendered_tab_ids(html: &str) -> Vec<&str> {
+    html.split("data-tab=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect()
+}
+
 fn sample_detail() -> Detail {
     Detail {
         props: vec![
@@ -105,17 +121,89 @@ fn tab_strip_matches_the_rule_for_every_kind() {
     let state = open_on("pods", Tab::Overview);
     for kind in CATALOGUE.iter() {
         let html = render(kind.key.as_ref(), state.clone(), InspectorData::default());
-        let ids: Vec<&str> = html
-            .split("data-tab=\"")
-            .skip(1)
-            .filter_map(|rest| rest.split('"').next())
-            .collect();
         let expected: Vec<&str> = tabs_for(kind.key.as_ref())
             .into_iter()
             .map(Tab::id)
             .collect();
-        assert_eq!(ids, expected, "tab strip drifted for {}", kind.key.as_ref());
+        assert_eq!(
+            rendered_tab_ids(&html),
+            expected,
+            "tab strip drifted for {}",
+            kind.key.as_ref()
+        );
     }
+}
+
+#[test]
+fn tab_strip_offers_only_tabs_the_kind_can_fill() {
+    let cases: &[(&str, &[&str])] = &[
+        ("nodes", &["overview", "yaml", "events"]),
+        ("namespaces", &["overview", "yaml", "events"]),
+        ("events", &["overview", "yaml", "events"]),
+        (
+            "pods",
+            &["overview", "containers", "metrics", "yaml", "events"],
+        ),
+        ("deployments", &["overview", "yaml", "events"]),
+        ("daemonsets", &["overview", "yaml", "events"]),
+        ("statefulsets", &["overview", "yaml", "events"]),
+        ("replicasets", &["overview", "yaml", "events"]),
+        ("jobs", &["overview", "yaml", "events"]),
+        ("cronjobs", &["overview", "yaml", "events"]),
+        ("configmaps", &["overview", "yaml"]),
+        ("secrets", &["overview", "yaml"]),
+        ("services", &["overview", "yaml", "events"]),
+        ("ingresses", &["overview", "yaml", "events"]),
+        ("hpas", &["overview", "yaml", "events"]),
+        ("pvcs", &["overview", "yaml", "events"]),
+        ("pvs", &["overview", "yaml", "events"]),
+        ("networkpolicies", &["overview", "yaml"]),
+        ("storageclasses", &["overview", "yaml"]),
+        ("serviceaccounts", &["overview", "yaml"]),
+        ("roles", &["overview", "yaml"]),
+        ("clusterroles", &["overview", "yaml"]),
+        ("rolebindings", &["overview", "yaml"]),
+        ("crds", &["overview", "yaml"]),
+        ("certificates", &["overview", "yaml", "events"]),
+        ("helm", &["overview", "yaml"]),
+        ("widgets", &["overview", "yaml", "events"]),
+    ];
+    for &(kind, expected) in cases {
+        let html = render(kind, open_on(kind, Tab::Overview), InspectorData::default());
+        assert_eq!(rendered_tab_ids(&html), expected.to_vec(), "{kind}: {html}");
+    }
+}
+
+#[test]
+fn popup_tab_strip_omits_empty_resource_schema_and_event_tabs() {
+    // crds and helm have no server-side resource links or schema yet, so those panels
+    // must not be offered as tabs.
+    for kind in ["crds", "helm"] {
+        for tab in [Tab::Overview, Tab::Yaml] {
+            let html = render(kind, open_on(kind, tab), InspectorData::default());
+            assert!(
+                !html.contains("data-tab=\"resources\""),
+                "{kind} offered Resources: {html}"
+            );
+            assert!(
+                !html.contains("data-tab=\"schema\""),
+                "{kind} offered Schema: {html}"
+            );
+            assert!(
+                !html.contains("insp-tab-resources") && !html.contains("insp-tab-schema"),
+                "{kind} rendered a Resources/Schema tab id: {html}"
+            );
+        }
+    }
+
+    let html = render(
+        "configmaps",
+        open_on("configmaps", Tab::Overview),
+        InspectorData::default(),
+    );
+    assert!(!html.contains("data-tab=\"events\""), "{html}");
+    assert!(!html.contains("insp-tab-events"), "{html}");
+    assert!(html.contains("data-tab=\"yaml\""), "{html}");
 }
 
 #[test]
@@ -355,7 +443,7 @@ fn resource_links_are_followable() {
         }],
         ..InspectorData::default()
     };
-    let html = render("crds", open_on("crds", Tab::Resources), data);
+    let html = render("crds", open_panel(Tab::Resources), data);
     assert!(html.contains("data-goto=\"deployment/prod/api\""), "{html}");
     assert!(html.contains("Deployment/api"), "{html}");
 }
@@ -393,11 +481,7 @@ fn events_panel_marks_warnings() {
 
 #[test]
 fn schema_panel_falls_back_to_one_field() {
-    let html = render(
-        "crds",
-        open_on("crds", Tab::Schema),
-        InspectorData::default(),
-    );
+    let html = render("crds", open_panel(Tab::Schema), InspectorData::default());
     assert_eq!(html.matches("class=\"schema-row\"").count(), 1, "{html}");
     assert!(html.contains("No schema published"), "{html}");
 }
@@ -409,7 +493,7 @@ fn nested_schema_rows_indent_by_depth() {
             .with_children(vec![SchemaNode::new("replicas", "integer", "Pod count")])],
         ..InspectorData::default()
     };
-    let html = render("crds", open_on("crds", Tab::Schema), data);
+    let html = render("crds", open_panel(Tab::Schema), data);
     assert!(html.contains("data-depth=\"0\""), "{html}");
     assert!(html.contains("data-depth=\"1\""), "{html}");
     assert!(html.contains("Pod count"), "{html}");

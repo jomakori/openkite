@@ -295,8 +295,8 @@ body.tab-dragging{user-select:none;-webkit-user-select:none;cursor:grabbing}
 .qa.primary:hover{background:color-mix(in oklab,var(--accent) 86%, var(--mix-text))}
 .qa.danger{color:color-mix(in oklab,var(--danger) 70%, var(--mix-text))}
 .qa.danger .icon{color:inherit}
-.insp-tabs{display:flex;gap:2px;margin:0 0 16px;border-bottom:1px solid var(--glass-hair)}
-.insp-tab{min-height:44px;padding:0 12px;font-size:12px;font-weight:500;color:var(--muted);border-radius:var(--r-sm) var(--r-sm) 0 0;border-bottom:2px solid transparent}
+.insp-tabs{display:flex;gap:2px;margin:0 0 16px;border-bottom:1px solid var(--glass-hair);overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin}
+.insp-tab{flex:0 0 auto;white-space:nowrap;min-height:44px;padding:0 12px;font-size:12px;font-weight:500;color:var(--muted);border-radius:var(--r-sm) var(--r-sm) 0 0;border-bottom:2px solid transparent}
 .insp-tab:hover{color:var(--fg);background:color-mix(in oklab,var(--fg) 5%, transparent)}
 .insp-tab[aria-selected="true"]{color:var(--fg);border-bottom-color:var(--accent)}
 .chip-list{display:flex;flex-wrap:wrap;gap:6px}
