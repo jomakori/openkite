@@ -30,10 +30,12 @@ pub struct ObjectDetail {
     pub note: Option<String>,
 }
 
-/// One event row, sized for the panel rather than for the wire's Event type, whose
-/// `kind` is the `'static` string the list item class needs.
+/// One event row, sized for the panel rather than for the wire's Event type.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DetailEvent {
+    /// The server's raw event type; older payloads only carried `warning`.
+    #[serde(default)]
+    pub kind: String,
     #[serde(default)]
     pub warning: bool,
     #[serde(default)]
@@ -84,10 +86,11 @@ impl ObjectDetail {
 }
 
 impl DetailEvent {
-    /// The server's aggregated row, flattened to the wire shape. `kind` is the only field
-    /// that cannot travel as-is, because the panel keeps it `'static` for its class name.
+    /// The server's aggregated row, flattened to the wire shape. The raw event type travels
+    /// as-is so no severity is collapsed on the way to the panel.
     pub fn from_event(event: &Event) -> Self {
         DetailEvent {
+            kind: event.kind.clone(),
             warning: event.kind == "Warning",
             reason: event.reason.clone(),
             message: event.message.clone(),
@@ -97,10 +100,17 @@ impl DetailEvent {
         }
     }
 
-    /// The panel's own event type, whose class comes from the `'static` kind string.
+    /// The panel's own event type, whose class comes from the severity kind string.
     pub fn to_event(&self) -> Event {
+        let kind = if !self.kind.is_empty() {
+            self.kind.clone()
+        } else if self.warning {
+            "Warning".to_owned()
+        } else {
+            "Normal".to_owned()
+        };
         Event {
-            kind: if self.warning { "Warning" } else { "Normal" },
+            kind,
             reason: self.reason.clone(),
             message: self.message.clone(),
             age: self.age.clone(),

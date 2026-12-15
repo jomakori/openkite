@@ -3,8 +3,8 @@
 use dioxus::prelude::*;
 use openkite_ui::detail::DetailReply;
 use openkite_ui::inspector::{
-    action_bar, tabs_for, Container, Detail, DetailState, Event, InspectorData, InspectorState,
-    Manifest, MetricCard, ResourceLink, SchemaNode, Tab,
+    action_bar, tabs_for, Container, Detail, DetailState, Event, EventLink, EventSummary,
+    InspectorData, InspectorState, Manifest, MetricCard, ResourceLink, SchemaNode, Tab,
 };
 use openkite_ui::inspector_view::Inspector;
 use openkite_ui::nav::CATALOGUE;
@@ -16,6 +16,8 @@ struct HarnessProps {
     kind_label: String,
     state: InspectorState,
     data: InspectorData,
+    event: Option<EventSummary>,
+    event_link: Option<EventLink>,
 }
 
 #[allow(non_snake_case)]
@@ -36,6 +38,8 @@ fn Harness(props: HarnessProps) -> Element {
             on_tab,
             on_action,
             on_goto,
+            event: props.event.clone(),
+            event_link: props.event_link.clone(),
         }
     }
 }
@@ -48,6 +52,26 @@ fn render(kind: &str, state: InspectorState, data: InspectorData) -> String {
             kind_label: "Pod".to_string(),
             state,
             data,
+            event: None,
+            event_link: None,
+        },
+    );
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+fn render_event(event: EventSummary, event_link: Option<EventLink>) -> String {
+    let mut state = InspectorState::default();
+    state.open(&event.row);
+    let mut dom = VirtualDom::new_with_props(
+        Harness,
+        HarnessProps {
+            kind: "events".to_string(),
+            kind_label: "Event".to_string(),
+            state,
+            data: InspectorData::default(),
+            event: Some(event),
+            event_link,
         },
     );
     dom.rebuild_in_place();
@@ -341,7 +365,7 @@ fn events_panel_marks_warnings() {
     let data = InspectorData {
         events: vec![
             Event {
-                kind: "Normal",
+                kind: "Normal".to_string(),
                 reason: "Scheduled".to_string(),
                 message: "Assigned to node-a".to_string(),
                 age: "2m".to_string(),
@@ -349,7 +373,7 @@ fn events_panel_marks_warnings() {
                 span: String::new(),
             },
             Event {
-                kind: "Warning",
+                kind: "Warning".to_string(),
                 reason: "BackOff".to_string(),
                 message: "Back-off restarting failed container".to_string(),
                 age: "40s".to_string(),
@@ -407,4 +431,42 @@ fn the_scrim_is_never_shown_by_markup() {
     let html = render("pods", InspectorState::default(), InspectorData::default());
     assert!(html.contains("class=\"inspector-scrim\""), "{html}");
     assert!(!html.contains("inspector-scrim show"), "{html}");
+}
+
+#[test]
+fn event_inspector_shows_event_fields_without_tabs_or_actions() {
+    let html = render_event(
+        EventSummary {
+            row: "event/default/abc".to_string(),
+            severity: "Error".to_string(),
+            reason: "Failed".to_string(),
+            message: "Failed to pull image".to_string(),
+            involved_kind: "Pod".to_string(),
+            involved_name: "api-0".to_string(),
+            involved_namespace: "prod".to_string(),
+            namespace: "prod".to_string(),
+            count: 3,
+            last_seen: Some(1_800_000_000_000),
+            age: "5m".to_string(),
+        },
+        Some(EventLink {
+            label: "Pod/api-0".to_string(),
+            href: "/workloads/pods?select=prod/api-0".to_string(),
+        }),
+    );
+    assert!(html.contains("data-panel=\"event\""), "{html}");
+    assert!(html.contains("class=\"pill danger\""), "{html}");
+    assert!(html.contains("Error"), "{html}");
+    assert!(html.contains("Failed to pull image"), "{html}");
+    assert!(html.contains("Pod/api-0"), "{html}");
+    assert!(
+        html.contains("data-goto=\"/workloads/pods?select=prod/api-0\""),
+        "{html}"
+    );
+    assert!(html.contains("5m"), "{html}");
+    assert!(!html.contains("insp-tabs"), "{html}");
+    assert!(!html.contains("insp-tab-containers"), "{html}");
+    assert!(!html.contains("qa-row"), "{html}");
+    assert!(!html.contains("data-part=\"delete\""), "{html}");
+    assert!(!html.contains("data-menu=\"actions\""), "{html}");
 }

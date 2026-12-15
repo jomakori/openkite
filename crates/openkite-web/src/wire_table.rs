@@ -39,6 +39,9 @@ pub struct TablePageWire {
     /// Row id -> the object that row stands for. Empty for ordinary tables.
     #[serde(default)]
     pub targets: Vec<crate::wire_events::DetailTarget>,
+    /// Row id -> the event's own inspector summary. Empty for ordinary tables.
+    #[serde(default)]
+    pub events: Vec<openkite_ui::inspector::EventSummary>,
     /// Columns the kind is served with, when discovery supplied them. Empty means the
     /// kind has a hand-written table and the client resolves it from `kind` alone.
     #[serde(default)]
@@ -201,6 +204,7 @@ pub fn table_page(
         degraded,
         group: None,
         targets: Vec::new(),
+        events: Vec::new(),
         columns,
     }
 }

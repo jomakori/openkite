@@ -213,10 +213,12 @@ impl Live {
     ) -> (
         Vec<openkite_ui::table::Row>,
         Vec<crate::wire_events::DetailTarget>,
+        Vec<openkite_ui::inspector::EventSummary>,
         Option<String>,
     ) {
         let Live::Connected(engine) = self else {
             return (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Some("The cluster is not reachable right now.".to_owned()),
@@ -236,16 +238,17 @@ impl Live {
         };
         let keys = self.event_kind_keys().await;
         let now_secs = (openkite_engine::events::now_millis() / 1000) as i64;
-        let (rows, targets) =
+        let (rows, targets, events) =
             crate::wire_events::table_rows(&aggregated_events(&raw), now_secs, |kind| {
                 keys.get(kind).cloned()
             });
-        (rows, targets, degraded)
+        (rows, targets, events, degraded)
     }
 
-    /// Involved kind (`Pod`) -> catalogue key and nav label (`pods`, `Pods`) for the kinds the
-    /// cluster actually serves, so an event row can open its object.
-    async fn event_kind_keys(&self) -> BTreeMap<String, (String, String)> {
+    /// Involved kind (`Pod`) -> catalogue key, nav label and route (`pods`, `Pods`,
+    /// `/workloads/pods`) for the kinds the cluster actually serves, so an event inspector
+    /// can link to its object only when that kind has a page.
+    async fn event_kind_keys(&self) -> BTreeMap<String, (String, String, String)> {
         let Live::Connected(engine) = self else {
             return BTreeMap::new();
         };
@@ -258,11 +261,17 @@ impl Live {
             if entry.plural.contains('/') {
                 continue;
             }
-            let kind = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural);
-            if let Some(kind) = kind {
-                keys.entry(entry.kind.clone())
-                    .or_insert((kind.key.to_string(), kind.label.to_string()));
-            }
+            let Some(kind) =
+                CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural)
+            else {
+                continue;
+            };
+            let path = openkite_ui::nav::entry_path(kind.group, kind.key.as_ref());
+            keys.entry(entry.kind.clone()).or_insert((
+                kind.key.to_string(),
+                kind.label.to_string(),
+                path,
+            ));
         }
         keys
     }
@@ -1731,11 +1740,10 @@ fn aggregated_event_rows(events: &[Event]) -> Vec<openkite_ui::inspector::Event>
                 return None;
             };
             Some(openkite_ui::inspector::Event {
-                kind: if status.type_.as_deref() == Some("Warning") {
-                    "Warning"
-                } else {
-                    "Normal"
-                },
+                kind: status
+                    .type_
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or_else(|| "Normal".to_owned()),
                 reason: status.reason.unwrap_or_default(),
                 message: status.message.unwrap_or_default(),
                 age: age_of_millis(status.last_seen),
@@ -2343,6 +2351,40 @@ mod tests {
         assert_eq!(rows[0].kind, "Warning");
         assert_eq!(rows[0].span, "2m", "first to last observation");
         assert_eq!(rows[0].age, "0s");
+    }
+
+    #[test]
+    fn non_warning_event_severity_survives_aggregation() {
+        let now = openkite_engine::events::now_millis();
+        let at = Time(
+            k8s_openapi::jiff::Timestamp::from_millisecond((now - 10_000) as i64)
+                .expect("timestamp"),
+        );
+        let events = vec![Event {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some("api-1.err".to_owned()),
+                namespace: Some("demo".to_owned()),
+                uid: Some("ev-error".to_owned()),
+                ..Default::default()
+            },
+            type_: Some("Error".to_owned()),
+            reason: Some("Failed".to_owned()),
+            message: Some("Failed to pull image".to_owned()),
+            count: Some(1),
+            involved_object: k8s_openapi::api::core::v1::ObjectReference {
+                kind: Some("Pod".to_owned()),
+                name: Some("api-1".to_owned()),
+                namespace: Some("demo".to_owned()),
+                uid: Some("pod-uid".to_owned()),
+                ..Default::default()
+            },
+            first_timestamp: Some(at.clone()),
+            last_timestamp: Some(at),
+            ..Event::default()
+        }];
+        let rows = aggregated_event_rows(&events);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "Error");
     }
 
     #[test]

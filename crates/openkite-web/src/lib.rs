@@ -250,13 +250,14 @@ mod server {
         Query(query): Query<EventsQuery>,
     ) -> impl IntoResponse {
         let uid = query.uid.filter(|uid| !uid.is_empty());
-        let (rows, targets, degraded) = state.live.events_table(uid.as_deref()).await;
+        let (rows, targets, events, degraded) = state.live.events_table(uid.as_deref()).await;
         let kinds = state.live.catalogue_kinds().await;
         let connection = state.live.connection();
         let cluster = state.live.cluster();
         Html(render_events(EventPage {
             rows,
             targets,
+            events,
             kinds,
             connection,
             cluster,
@@ -389,6 +390,9 @@ mod server {
         state: TableState,
         #[props(default)]
         targets: Vec<crate::wire_events::DetailTarget>,
+        /// Row id -> event inspector summary. Empty for ordinary tables.
+        #[props(default)]
+        events: Vec<openkite_ui::inspector::EventSummary>,
         #[props(default)]
         subtitle: Option<String>,
     }
@@ -422,6 +426,7 @@ mod server {
                         state: props.state.clone(),
                         permissions: props.permissions.clone(),
                         targets: props.targets.clone(),
+                        events: props.events.clone(),
                         subtitle: props.subtitle.clone(),
                     }
                 },
@@ -536,6 +541,7 @@ mod server {
             group: None,
             state: table_state,
             targets: Vec::new(),
+            events: Vec::new(),
             subtitle: None,
         }))
         .into_response()
@@ -580,10 +586,12 @@ mod server {
         html_document(title, dioxus_ssr::render(&dom), &props_script, &page_script)
     }
 
-    /// The `/events` route's inputs: the table rows plus the object each row stands for.
+    /// The `/events` route's inputs: the table rows, the event inspector summaries, and
+    /// the optional links to each row's involved object.
     struct EventPage {
         rows: Vec<Row>,
         targets: Vec<crate::wire_events::DetailTarget>,
+        events: Vec<openkite_ui::inspector::EventSummary>,
         kinds: Vec<CatalogueKind>,
         connection: Connection,
         cluster: String,
@@ -601,6 +609,7 @@ mod server {
             &page.cluster,
             page.rows.clone(),
             page.targets.clone(),
+            page.events.clone(),
             page.degraded.clone(),
         );
         let sort = Sort::new("age", SortDir::Asc);
@@ -622,6 +631,7 @@ mod server {
                     ..TableState::default()
                 },
                 targets: page.targets,
+                events: page.events,
                 subtitle: Some(subtitle),
             },
             payload,

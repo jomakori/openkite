@@ -130,6 +130,7 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
                 state,
                 permissions,
                 targets: table.targets.clone(),
+                events: table.events.clone(),
             }
         }
     });

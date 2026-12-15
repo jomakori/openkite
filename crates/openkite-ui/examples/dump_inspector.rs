@@ -143,7 +143,7 @@ fn data() -> InspectorData {
         ],
         events: vec![
             Event {
-                kind: "Normal",
+                kind: "Normal".to_string(),
                 reason: "Scheduled".to_string(),
                 message: "Successfully assigned prod/api-7d9c4f8b6-2xqzt to node-3".to_string(),
                 age: "3d".to_string(),
@@ -151,7 +151,7 @@ fn data() -> InspectorData {
                 span: String::new(),
             },
             Event {
-                kind: "Warning",
+                kind: "Warning".to_string(),
                 reason: "BackOff".to_string(),
                 message: "Back-off restarting failed container api".to_string(),
                 age: "2h".to_string(),

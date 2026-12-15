@@ -5,6 +5,8 @@
 //! [`Row`](crate::table::Row) has no manifest field at all, so a list row can never drag
 //! YAML along with it.
 
+use serde::{Deserialize, Serialize};
+
 /// One inspector tab. The order of [`Tab::ALL`] is the order the prototype renders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tab {
@@ -410,8 +412,8 @@ pub struct Container {
 /// One row in the Events panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
-    /// `Normal` or `Warning`; rendered as the list item class.
-    pub kind: &'static str,
+    /// The server's raw event type (`Normal`, `Warning`, ...); rendered as the list item class.
+    pub kind: String,
     pub reason: String,
     pub message: String,
     pub age: String,
@@ -419,6 +421,48 @@ pub struct Event {
     pub count: u32,
     /// First to last observation, e.g. `2m-40s`; empty when the row has no span.
     pub span: String,
+}
+
+/// One event row's own inspector payload: everything the `/events` row carries that its
+/// inspector shows, keyed back to the row id it belongs to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventSummary {
+    /// The table row this event belongs to.
+    #[serde(default)]
+    pub row: String,
+    /// The server's raw event type/severity, never collapsed to `Normal`.
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub involved_kind: String,
+    #[serde(default)]
+    pub involved_name: String,
+    #[serde(default)]
+    pub involved_namespace: String,
+    /// Namespace the Event object itself lives in.
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub count: u32,
+    /// Last observation, Unix milliseconds, when the server reported one.
+    #[serde(default)]
+    pub last_seen: Option<u64>,
+    /// Rendered age of the last observation, in the console's one age vocabulary.
+    #[serde(default)]
+    pub age: String,
+}
+
+/// An explicit link from the event inspector to its involved object, offered only when the
+/// involved kind is one the console serves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventLink {
+    pub label: String,
+    pub href: String,
 }
 
 /// One linked instance in the Resources panel.
