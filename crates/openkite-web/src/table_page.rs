@@ -181,7 +181,11 @@ pub fn TableView(props: TableViewProps) -> Element {
         .as_ref()
         .and_then(|id| props.targets.iter().find(|target| &target.row == id))
         .cloned();
-    let target = if event.is_some() { None } else { raw_target.clone() };
+    let target = if event.is_some() {
+        None
+    } else {
+        raw_target.clone()
+    };
     let event_link = match (event.as_ref(), raw_target.as_ref()) {
         (Some(_), Some(link)) if !link.path.is_empty() => Some(EventLink {
             label: format!("{}/{}", kind_label(&link.kind, &link.label), link.name),
@@ -343,7 +347,9 @@ fn detail_request_for(
     }
     let row = rows.iter().find(|row| row.id == id)?;
     let target = targets.iter().find(|target| target.row == id);
-    let request_kind = target.map_or(kind, |target| target.kind.as_str()).to_owned();
+    let request_kind = target
+        .map_or(kind, |target| target.kind.as_str())
+        .to_owned();
     let name = target
         .map_or(row.name.as_str(), |target| target.name.as_str())
         .to_owned();
@@ -737,13 +743,8 @@ mod tests {
             namespace: "prod".to_owned(),
             name: "api-0".to_owned(),
         };
-        let request = detail_request_for(
-            &event_row.id,
-            "events",
-            &[event_row],
-            &[target],
-            &[summary],
-        );
+        let request =
+            detail_request_for(&event_row.id, "events", &[event_row], &[target], &[summary]);
         assert_eq!(request, None, "an event row must never fetch /api/detail");
     }
 
@@ -752,7 +753,11 @@ mod tests {
         let request = detail_request_for("uid-a", "pods", &[row()], &[], &[]);
         assert_eq!(
             request,
-            Some(("pods".to_owned(), Some("prod".to_owned()), "api-0".to_owned()))
+            Some((
+                "pods".to_owned(),
+                Some("prod".to_owned()),
+                "api-0".to_owned()
+            ))
         );
     }
 }

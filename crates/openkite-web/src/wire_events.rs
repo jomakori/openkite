@@ -98,9 +98,7 @@ pub fn table_rows(
 
         let involved_name = event.involved_name.clone().unwrap_or_default();
         if !involved_name.is_empty() {
-            if let Some((kind, label, path)) =
-                event.involved_kind.as_deref().and_then(&key_for)
-            {
+            if let Some((kind, label, path)) = event.involved_kind.as_deref().and_then(&key_for) {
                 targets.push(DetailTarget {
                     row: id,
                     kind,

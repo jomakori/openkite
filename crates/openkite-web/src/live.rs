@@ -261,8 +261,7 @@ impl Live {
             if entry.plural.contains('/') {
                 continue;
             }
-            let Some(kind) =
-                CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural)
+            let Some(kind) = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural)
             else {
                 continue;
             };
