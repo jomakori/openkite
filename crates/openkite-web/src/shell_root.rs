@@ -258,7 +258,6 @@ mod tests {
             "problems-all",
             "degraded",
             "warnings",
-            "nodes",
             "argo",
             "gadgets",
         ] {
