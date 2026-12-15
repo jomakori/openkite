@@ -99,6 +99,18 @@ async fn detail_without_a_metrics_source_says_so_instead_of_failing() {
 }
 
 #[tokio::test]
+async fn detail_accepts_a_range_and_an_unknown_one_falls_back_to_an_hour() {
+    let (_apiserver, live) = live_with_access(&[("get", "", "pods"), ("list", "", "events")]).await;
+    for range in ["15m", "1h", "6h", "24h", "7d"] {
+        let mut body = cache_pod();
+        body["range"] = json!(range);
+        let (status, reply) = post_detail(Arc::clone(&live), body).await;
+        assert_eq!(status, StatusCode::OK, "{range}: {reply}");
+        assert_eq!(reply["ok"].as_bool(), Some(true), "{range}: {reply}");
+    }
+}
+
+#[tokio::test]
 async fn detail_for_a_missing_object_is_a_clean_404() {
     let (_apiserver, live) = live_with_access(&[("get", "", "pods")]).await;
     let (status, body) = post_detail(

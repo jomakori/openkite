@@ -5,8 +5,6 @@
 //! `qa-row`). Rules such as which tabs a kind has live in [`crate::inspector`]; this module
 //! only renders them and wires events.
 
-use std::collections::HashMap;
-
 use dioxus::prelude::*;
 
 use crate::access::{verb_for_action, Permissions};
@@ -14,7 +12,7 @@ use crate::inspector::{
     action_bar, default_schema, ActionBar, DetailState, InspectorData, InspectorState, MetricCard,
     QuickAction, Range, SchemaNode, Tab,
 };
-use crate::metrics::{Series, SAMPLE_CAP};
+use crate::metrics::Series;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct InspectorProps {
@@ -96,6 +94,22 @@ fn overview_panel(data: &InspectorData) -> Element {
                 }
             }
         }
+        if !data.metrics.is_empty() {
+            div { class: "insp-eyebrow", "Usage" }
+            div { class: "gauge-row",
+                for card in data.metrics.iter() {
+                    div { class: "meter",
+                        div { class: "meter-head",
+                            span { "{card.label}" }
+                            span { class: "mono", "{card.value}" }
+                        }
+                        div { class: "meter-track",
+                            span { class: "meter-fill", style: "width:{card.pct.min(100)}%" }
+                        }
+                    }
+                }
+            }
+        }
         if !detail.labels.is_empty() {
             div { class: "insp-eyebrow", "Labels" }
             div { class: "chip-list",
@@ -160,85 +174,6 @@ fn containers_panel(data: &InspectorData) -> Element {
                 }
             }
         }
-    }
-}
-
-/// One card as it arrived (label, value, percent, samples), enough to tell a fresh refresh
-/// from a repeated one.
-type CardSignature = Vec<(String, String, u8, Vec<u8>)>;
-
-/// Sample history the metrics panel accumulates across refreshes, keyed by card label.
-///
-/// Observations carry no timestamps, so a window is bucketed by order: the newest quarter,
-/// half, three quarters or all of the accumulated readings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MetricHistory {
-    by_label: HashMap<String, Vec<u8>>,
-    /// The refresh this history last folded in, so a repeated identical one adds nothing.
-    seen: Option<CardSignature>,
-}
-
-impl MetricHistory {
-    /// Folds one refresh of cards in; returns whether it carried anything new.
-    pub fn observe(&mut self, cards: &[MetricCard]) -> bool {
-        let signature: CardSignature = cards
-            .iter()
-            .map(|card| {
-                (
-                    card.label.clone(),
-                    card.value.clone(),
-                    card.pct,
-                    card.samples.clone(),
-                )
-            })
-            .collect();
-        if self.seen.as_ref() == Some(&signature) {
-            return false;
-        }
-        self.seen = Some(signature);
-        for card in cards {
-            let Some(latest) = card.samples.last().copied() else {
-                continue;
-            };
-            let history = self.by_label.entry(card.label.clone()).or_default();
-            // The first refresh seeds the window the server already had; later ones add
-            // the reading that just arrived rather than replaying the whole window.
-            if history.is_empty() {
-                history.extend_from_slice(&card.samples);
-            } else {
-                history.push(latest);
-            }
-            if history.len() > SAMPLE_CAP {
-                let excess = history.len() - SAMPLE_CAP;
-                history.drain(..excess);
-            }
-        }
-        true
-    }
-
-    /// The samples a card draws for `range`: accumulated history when there is any,
-    /// otherwise the window the card itself carried.
-    pub fn window(&self, card: &MetricCard, range: Range) -> Vec<u8> {
-        let samples = match self.by_label.get(&card.label) {
-            Some(history) if !history.is_empty() => history.as_slice(),
-            _ => card.samples.as_slice(),
-        };
-        let quarters = match range {
-            Range::FifteenMinutes => 1,
-            Range::OneHour => 2,
-            Range::SixHours => 3,
-            Range::OneDay => 4,
-        };
-        let keep = samples.len().saturating_mul(quarters).div_ceil(4);
-        samples[samples.len() - keep..].to_vec()
-    }
-
-    /// Readings kept for a label, oldest first.
-    pub fn samples(&self, label: &str) -> &[u8] {
-        self.by_label
-            .get(label)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
     }
 }
 
@@ -382,10 +317,6 @@ fn MetricRow(props: MetricRowProps) -> Element {
 fn MetricsPanel(props: MetricsPanelProps) -> Element {
     // Folds are keyed by label, so two cards open and close independently.
     let open = use_signal(Vec::<String>::new);
-    let mut history = use_signal(MetricHistory::default);
-    // Folding the refresh in during render keeps the buffer and the markup in step; the
-    // signature guard makes a repeated identical refresh a no-op rather than a loop.
-    let _ = history.write().observe(&props.metrics);
 
     // A cluster without a metrics-source reports nothing here; the panel says so in the
     // same empty-state style the Events pane uses rather than rendering a blank box.
@@ -418,25 +349,22 @@ fn MetricsPanel(props: MetricsPanelProps) -> Element {
         toggle_open(&mut open.write(), &label);
     });
     let opened = open.read().clone();
-    let rows: Vec<Element> = {
-        let accumulated = history.read();
-        props
-            .metrics
-            .iter()
-            .map(|card| {
-                rsx! {
-                    MetricRow {
-                        card: card.clone(),
-                        samples: accumulated.window(card, range),
-                        expanded: is_open(&opened, &card.label),
-                        range,
-                        on_toggle,
-                        on_range,
-                    }
+    let rows: Vec<Element> = props
+        .metrics
+        .iter()
+        .map(|card| {
+            rsx! {
+                MetricRow {
+                    card: card.clone(),
+                    samples: card.samples.clone(),
+                    expanded: is_open(&opened, &card.label),
+                    range,
+                    on_toggle,
+                    on_range,
                 }
-            })
-            .collect()
-    };
+            }
+        })
+        .collect();
     rsx! {
         div { "data-panel": "metrics",
             {settle}
@@ -833,6 +761,25 @@ mod tests {
         dioxus_ssr::render(&dom)
     }
 
+    #[derive(Props, Clone, PartialEq)]
+    struct OverviewHarnessProps {
+        metrics: Vec<MetricCard>,
+    }
+
+    #[allow(non_snake_case)]
+    fn OverviewHarness(props: OverviewHarnessProps) -> Element {
+        overview_panel(&InspectorData {
+            metrics: props.metrics.clone(),
+            ..InspectorData::default()
+        })
+    }
+
+    fn render_overview(metrics: Vec<MetricCard>) -> String {
+        let mut dom = VirtualDom::new_with_props(OverviewHarness, OverviewHarnessProps { metrics });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
     fn card(label: &str, value: &str, samples: &[u8]) -> MetricCard {
         MetricCard {
             label: label.to_string(),
@@ -855,71 +802,6 @@ mod tests {
         assert!(!toggle_open(&mut open, "CPU"));
         assert!(!is_open(&open, "CPU"));
         assert!(is_open(&open, "Memory"));
-    }
-
-    #[test]
-    fn history_grows_with_each_refresh_that_changed() {
-        let mut history = MetricHistory::default();
-        assert!(history.observe(&[card("CPU", "180m", &[10])]));
-        assert_eq!(history.samples("CPU"), &[10]);
-        assert!(history.observe(&[card("CPU", "190m", &[10, 20])]));
-        assert_eq!(history.samples("CPU"), &[10, 20]);
-    }
-
-    #[test]
-    fn a_repeated_identical_refresh_adds_nothing() {
-        let mut history = MetricHistory::default();
-        let refresh = [card("CPU", "180m", &[10, 20])];
-        assert!(history.observe(&refresh));
-        assert!(!history.observe(&refresh), "the same refresh is a no-op");
-        assert_eq!(history.samples("CPU"), &[10, 20]);
-    }
-
-    #[test]
-    fn history_caps_at_the_sample_cap_and_drops_the_oldest() {
-        let mut history = MetricHistory::default();
-        for sample in 0..(SAMPLE_CAP as u8 + 10) {
-            history.observe(&[card("CPU", "180m", &[sample])]);
-        }
-        let kept = history.samples("CPU");
-        assert_eq!(kept.len(), SAMPLE_CAP);
-        assert_eq!(kept.last().copied(), Some(SAMPLE_CAP as u8 + 9));
-        assert_eq!(
-            kept.first().copied(),
-            Some(10),
-            "the oldest readings aged out"
-        );
-    }
-
-    #[test]
-    fn a_refresh_leaves_the_labels_it_did_not_carry_alone() {
-        let mut history = MetricHistory::default();
-        history.observe(&[card("CPU", "180m", &[10]), card("Memory", "420Mi", &[30])]);
-        history.observe(&[card("CPU", "190m", &[10, 20])]);
-        assert_eq!(history.samples("CPU"), &[10, 20]);
-        assert_eq!(history.samples("Memory"), &[30], "Memory was not refreshed");
-    }
-
-    #[test]
-    fn a_window_takes_the_newest_slice_of_the_history() {
-        let mut history = MetricHistory::default();
-        let samples: Vec<u8> = (0..8).collect();
-        let cpu = card("CPU", "180m", &samples);
-        history.observe(std::slice::from_ref(&cpu));
-        assert_eq!(history.window(&cpu, Range::FifteenMinutes), vec![6, 7]);
-        assert_eq!(history.window(&cpu, Range::OneHour), vec![4, 5, 6, 7]);
-        assert_eq!(
-            history.window(&cpu, Range::SixHours),
-            vec![2, 3, 4, 5, 6, 7]
-        );
-        assert_eq!(history.window(&cpu, Range::OneDay), samples);
-    }
-
-    #[test]
-    fn a_card_without_history_draws_its_own_samples() {
-        let history = MetricHistory::default();
-        let cpu = card("CPU", "180m", &[5, 6, 7, 8]);
-        assert_eq!(history.window(&cpu, Range::OneHour), vec![7, 8]);
     }
 
     #[test]
@@ -1011,5 +893,28 @@ mod tests {
             !html.contains("gauge-row") && !html.contains("meter"),
             "the bar gauges are gone: {html}"
         );
+    }
+
+    #[test]
+    fn the_panel_plots_exactly_the_servers_samples() {
+        let cpu = card("CPU", "180m", &[10, 20, 30]);
+        let panel = render_panel(vec![cpu.clone()]);
+        let row = render_row(cpu.clone(), cpu.samples.clone(), false, Range::OneHour);
+        assert!(
+            panel.contains(&row),
+            "the card draws its own samples: {panel}"
+        );
+    }
+
+    #[test]
+    fn overview_keeps_the_usage_gauge_row() {
+        let html = render_overview(vec![
+            card("CPU", "180m", &[10, 20]),
+            card("Memory", "420Mi", &[30, 40]),
+        ]);
+        assert!(html.contains("gauge-row"), "{html}");
+        assert!(html.contains(">Usage<"), "{html}");
+        assert_eq!(html.matches("class=\"meter\"").count(), 2, "{html}");
+        assert!(html.contains("width:20%"), "{html}");
     }
 }

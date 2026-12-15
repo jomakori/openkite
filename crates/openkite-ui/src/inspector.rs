@@ -57,15 +57,15 @@ impl Tab {
 
 /// Tab set for a kind, in render order — the prototype's `tabsDef` rule for rule.
 ///
-/// Every kind gets a Metrics tab because the detail request can measure anything that
-/// owns pods: a pod directly, a workload through its selector, a namespace through the
-/// pods it holds. A kind that owns nothing simply reports no cards.
+/// Only pods get a Metrics tab: the server reads usage from `metrics.k8s.io/PodMetrics`,
+/// which reports running pods, and fills no cards for any other kind. A Metrics tab on
+/// other kinds would be an empty panel.
 pub fn tabs_for(kind: &str) -> Vec<Tab> {
     let mut tabs = vec![Tab::Overview];
     if kind == "pods" {
         tabs.push(Tab::Containers);
+        tabs.push(Tab::Metrics);
     }
-    tabs.push(Tab::Metrics);
     match kind {
         "crds" => tabs.extend([Tab::Resources, Tab::Schema]),
         "helm" => tabs.push(Tab::Resources),
@@ -539,29 +539,31 @@ mod tests {
             tab_ids("pods"),
             ["overview", "containers", "metrics", "yaml", "events"]
         );
-        assert_eq!(
-            tab_ids("deployments"),
-            ["overview", "metrics", "yaml", "events"]
-        );
+        assert_eq!(tab_ids("deployments"), ["overview", "yaml", "events"]);
         assert_eq!(
             tab_ids("crds"),
-            [
-                "overview",
-                "metrics",
-                "resources",
-                "schema",
-                "yaml",
-                "events"
-            ]
+            ["overview", "resources", "schema", "yaml", "events"]
         );
-        assert_eq!(
-            tab_ids("helm"),
-            ["overview", "metrics", "resources", "yaml", "events"]
-        );
-        assert_eq!(
-            tab_ids("services"),
-            ["overview", "metrics", "yaml", "events"]
-        );
+        assert_eq!(tab_ids("helm"), ["overview", "resources", "yaml", "events"]);
+        assert_eq!(tab_ids("services"), ["overview", "yaml", "events"]);
+    }
+
+    #[test]
+    fn only_pods_get_a_metrics_tab() {
+        assert!(tabs_for("pods").contains(&Tab::Metrics));
+        for kind in [
+            "deployments",
+            "services",
+            "nodes",
+            "crds",
+            "helm",
+            "secrets",
+        ] {
+            assert!(
+                !tabs_for(kind).contains(&Tab::Metrics),
+                "{kind} has no metrics source"
+            );
+        }
     }
 
     #[test]
@@ -626,9 +628,9 @@ mod tests {
     fn unavailable_tabs_are_refused() {
         let mut state = InspectorState::default();
         assert!(state.open("svc/a"));
-        assert!(!state.show_tab("services", Tab::Schema));
+        assert!(!state.show_tab("services", Tab::Metrics));
         assert_eq!(state.tab, Tab::Overview);
-        assert!(state.show_tab("services", Tab::Metrics));
+        assert!(state.show_tab("pods", Tab::Metrics));
         assert!(state.show_tab("services", Tab::Yaml));
     }
 
