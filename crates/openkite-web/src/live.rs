@@ -2138,7 +2138,7 @@ mod tests {
         );
         assert_eq!(kinds[1].label, "HPA");
         assert_eq!(kinds[1].group, "Config");
-        assert_eq!(kinds[1].icon, openkite_ui::nav::GENERIC_ICON);
+        assert_eq!(kinds[1].icon, "scale");
     }
 
     #[test]
