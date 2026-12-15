@@ -546,6 +546,22 @@ pub fn highlight(text: &str) -> Vec<Vec<Segment>> {
     text.lines().map(highlight_line).collect()
 }
 
+/// Highlight one document as one flat run stream that keeps every newline verbatim.
+pub fn highlight_verbatim(text: &str) -> Vec<Segment> {
+    let mut out = Vec::new();
+    for chunk in text.split_inclusive('\n') {
+        let (line, newline) = match chunk.strip_suffix('\n') {
+            Some(line) => (line, true),
+            None => (chunk, false),
+        };
+        out.extend(highlight_line(line));
+        if newline {
+            out.push(segment("", "\n"));
+        }
+    }
+    out
+}
+
 fn highlight_line(line: &str) -> Vec<Segment> {
     let mut segments = Vec::new();
     let indent = line.len() - line.trim_start().len();
@@ -561,7 +577,7 @@ fn highlight_line(line: &str) -> Vec<Segment> {
         segments.push(segment("y-c", body));
         return segments;
     }
-    if body == "---" || body == "..." {
+    if matches!(body.strip_suffix('\r').unwrap_or(body), "---" | "...") {
         segments.push(segment("y-d", body));
         return segments;
     }
@@ -925,5 +941,33 @@ mod tests {
                 .collect();
             assert_eq!(rebuilt, line);
         }
+    }
+
+    #[test]
+    fn verbatim_segments_keep_newlines_and_classify_tokens() {
+        let text = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  # note\n\nreplicas: 3";
+        let segments = highlight_verbatim(text);
+        let rebuilt: String = segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect();
+        assert_eq!(rebuilt, text);
+        assert!(segments
+            .iter()
+            .any(|segment| segment.class == "y-k" && segment.text == "kind"));
+        assert!(segments
+            .iter()
+            .any(|segment| segment.class == "y-n" && segment.text == " 3"));
+        assert!(segments
+            .iter()
+            .any(|segment| segment.class == "y-c" && segment.text == "# note"));
+        assert!(segments.iter().any(|segment| segment.text == "\n"));
+
+        let crlf = highlight_verbatim("---\r\nkind: Pod\r\n");
+        let rebuilt: String = crlf.iter().map(|segment| segment.text.as_str()).collect();
+        assert_eq!(rebuilt, "---\r\nkind: Pod\r\n");
+        assert!(crlf
+            .iter()
+            .any(|segment| segment.class == "y-d" && segment.text == "---\r"));
     }
 }

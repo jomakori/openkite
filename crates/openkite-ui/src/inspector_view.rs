@@ -12,6 +12,7 @@ use crate::inspector::{
     action_bar, default_schema, ActionBar, DetailState, InspectorData, InspectorState, MetricCard,
     QuickAction, Range, SchemaNode, Tab,
 };
+use crate::manifest_edit::highlight_verbatim;
 use crate::metrics::Series;
 
 #[derive(Props, Clone, PartialEq)]
@@ -55,7 +56,11 @@ fn manifest_or_placeholder(data: &InspectorData) -> Element {
                 span { class: "mono", "{manifest.line_count()} lines" }
                 span { class: "mono muted", "read only" }
             }
-            pre { class: "yaml", "data-yaml": "loaded", "{manifest.text}" }
+            pre { class: "yaml", "data-yaml": "loaded",
+                for segment in highlight_verbatim(&manifest.text) {
+                    span { class: "{segment.class}", "{segment.text}" }
+                }
+            }
         };
     }
     if let Some(error) = data.detail_error.as_ref() {
