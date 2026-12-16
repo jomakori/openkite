@@ -133,8 +133,9 @@ impl Live {
         }
     }
 
-    /// The resource kinds the sidebar shows: one row per served GVK, or the curated
-    /// catalogue when there is no cluster to discover and when discovery fails.
+    /// The resource kinds the sidebar shows: one row per served curated GVK, or the full
+    /// curated catalogue when there is no cluster to discover and when discovery fails.
+    /// Kinds outside [`CATALOGUE`] are dropped, never given a nav row.
     pub async fn catalogue_kinds(&self) -> Vec<CatalogueKind> {
         let Live::Connected(engine) = self else {
             return CATALOGUE.to_vec();
@@ -258,11 +259,13 @@ impl Live {
             if entry.plural.contains('/') {
                 continue;
             }
-            let kind = openkite_ui::nav::CatalogueKind::from_served(
+            let Some(kind) = openkite_ui::nav::CatalogueKind::from_served(
                 &entry.group,
                 &entry.kind,
                 &entry.plural,
-            );
+            ) else {
+                continue;
+            };
             keys.entry(entry.kind.clone())
                 .or_insert((kind.key.to_string(), kind.label.to_string()));
         }
@@ -2055,7 +2058,10 @@ fn nav_kinds(entries: &[CatalogueEntry]) -> Vec<CatalogueKind> {
     let mut seen = std::collections::HashSet::new();
     let mut kinds = Vec::with_capacity(entries.len());
     for entry in entries {
-        let kind = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural);
+        let Some(kind) = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural)
+        else {
+            continue;
+        };
         if seen.insert(kind.key.clone()) {
             kinds.push(kind);
         }
@@ -2105,7 +2111,7 @@ mod tests {
     }
 
     #[test]
-    fn discovered_kinds_dedupe_versions_and_keep_curated_rows() {
+    fn discovered_kinds_dedupe_versions_and_drop_uncurated_rows() {
         let entries = vec![
             catalogue_entry("apps", "v1", "Deployment", "deployments"),
             catalogue_entry(
@@ -2127,12 +2133,12 @@ mod tests {
         let keys: Vec<&str> = kinds.iter().map(|kind| kind.key.as_ref()).collect();
         assert_eq!(
             keys,
-            ["deployments", "hpas", "widgets"],
-            "one row per kind, in served order"
+            ["deployments", "hpas"],
+            "one curated row per kind, in served order; uncurated kinds are dropped"
         );
         assert_eq!(kinds[1].label, "HPA");
-        assert_eq!(kinds[2].group, "Other");
-        assert_eq!(kinds[2].icon, openkite_ui::nav::GENERIC_ICON);
+        assert_eq!(kinds[1].group, "Config");
+        assert_eq!(kinds[1].icon, "scale");
     }
 
     #[test]

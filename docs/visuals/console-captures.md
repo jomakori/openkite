@@ -26,7 +26,7 @@ Clicking the first row, then pressing Escape, on each surface with data:
 | `/workloads/pods` | 6 | open | closed | `api-7d9f-abcde` |
 | `/workloads/deployments` | 4 | open | closed | `api` |
 | `/argocd` | 1 | open | closed | `demo-checkout` |
-| `/other/applications` | 1 | open | closed | `demo-checkout` |
+| `/custom-resources/applications` | 1 | open | closed | `demo-checkout` |
 
 `/overview` has no table by design. `/argocd/projects` and `/argocd/repositories`
 serve a denial instead of a table because the fixture scenario seeds only

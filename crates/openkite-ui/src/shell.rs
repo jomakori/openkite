@@ -9,8 +9,8 @@ use crate::search_sheet_view::{SearchSheet, SearchSheetProps};
 
 /// Per-kind row counts behind the nav badges; filled from the cluster, never guessed.
 ///
-/// Keys are owned because the sidebar shows discovered kinds as well as curated ones, so a
-/// count can arrive for a kind that has no `&'static str` spelling in this crate.
+/// Keys are owned so the sidebar's `&'static str` catalogue keys and the wire's
+/// owned strings share one map.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Counts {
     counts: std::collections::BTreeMap<String, usize>,
@@ -100,16 +100,16 @@ pub fn SearchOrb(open: bool, on_open: EventHandler<()>) -> Element {
     }
 }
 
-/// One nav tile; badges read the counts map instead of the row set.
+/// One full-width nav row; badges read the counts map instead of the row set.
 ///
-/// Tiles stay anchors so the sidebar navigates without the hydration script; the active
-/// tile carries `aria-current` and the `active` class the stylesheet keys off.
+/// Rows stay anchors so the sidebar navigates without the hydration script; the active
+/// row carries `aria-current` and the `active` class the stylesheet keys off.
 #[component]
-fn NavTile(entry: NavEntry, count: usize, active: bool) -> Element {
+fn NavItem(entry: NavEntry, count: usize, active: bool) -> Element {
     let class = if active {
-        "nav-tile active"
+        "nav-item active"
     } else {
-        "nav-tile"
+        "nav-item"
     };
     let badge_kind = entry.badge_kind.clone().unwrap_or_default();
     rsx! {
@@ -120,7 +120,7 @@ fn NavTile(entry: NavEntry, count: usize, active: bool) -> Element {
             "data-swap-label": "{entry.label}",
             aria_current: if active { "page" } else { "false" },
             Icon { name: entry.icon }
-            span { class: "nt-l", "{entry.label}" }
+            span { "{entry.label}" }
             if entry.badge_kind.is_some() && count > 0 {
                 span { class: "nav-badge", "data-count": "{badge_kind}", "{count}" }
             }
@@ -302,9 +302,9 @@ pub fn AppShell(props: AppShellProps) -> Element {
                                 span { "{group.title}" }
                                 Icon { name: "chevron" }
                             }
-                            div { class: "nav-grid",
+                            div { class: "nav-items",
                                 for entry in group.entries.iter() {
-                                    NavTile {
+                                    NavItem {
                                         key: "{entry.path}",
                                         entry: entry.clone(),
                                         count: entry.badge_kind.as_deref().map(|kind| counts.get(kind)).unwrap_or(0),

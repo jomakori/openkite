@@ -99,12 +99,12 @@ pub fn shell_script() -> String {
       setOpen(drawerOf(backdrop), false, true);
       return;
     }
-    // Nav groups: the header is a button carrying aria-expanded, the grid follows it.
-    // Collapsing hides the grid, which the sheet styles as .nav-grid[hidden]{display:none}.
+    // Nav groups: the header is a button carrying aria-expanded, the list follows it.
+    // Collapsing hides the list, which the sheet styles as .nav-items[hidden]{display:none}.
     var group = event.target.closest('.nav-group');
     if (group) {
       var grid = group.nextElementSibling;
-      if (grid && grid.classList.contains('nav-grid')) {
+      if (grid && grid.classList.contains('nav-items')) {
         var closed = group.getAttribute('aria-expanded') !== 'false';
         group.setAttribute('aria-expanded', closed ? 'false' : 'true');
         grid.hidden = closed;
@@ -206,7 +206,7 @@ mod tests {
     fn the_script_collapses_nav_groups_through_the_attributes_the_sheet_keys_off() {
         let script = shell_script();
         assert!(script.contains("'.nav-group'"));
-        assert!(script.contains("classList.contains('nav-grid')"));
+        assert!(script.contains("classList.contains('nav-items')"));
         assert!(script.contains("grid.hidden = closed"));
     }
 
