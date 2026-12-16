@@ -165,7 +165,6 @@ fn tab_strip_offers_only_tabs_the_kind_can_fill() {
         ("rolebindings", &["overview", "yaml"]),
         ("crds", &["overview", "yaml"]),
         ("certificates", &["overview", "yaml", "events"]),
-        ("helm", &["overview", "yaml"]),
         ("widgets", &["overview", "yaml", "events"]),
     ];
     for &(kind, expected) in cases {
@@ -176,9 +175,9 @@ fn tab_strip_offers_only_tabs_the_kind_can_fill() {
 
 #[test]
 fn popup_tab_strip_omits_empty_resource_schema_and_event_tabs() {
-    // crds and helm have no server-side resource links or schema yet, so those panels
-    // must not be offered as tabs.
-    for kind in ["crds", "helm"] {
+    // crds has no server-side resource links or schema yet, so those panels must not
+    // be offered as tabs.
+    for kind in ["crds"] {
         for tab in [Tab::Overview, Tab::Yaml] {
             let html = render(kind, open_on(kind, tab), InspectorData::default());
             assert!(

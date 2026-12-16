@@ -346,11 +346,10 @@ impl Live {
         let Live::Connected(engine) = self else {
             return openkite_ui::access::Permissions::default();
         };
-        let Some(entry) = engine
-            .catalogue()
-            .await
-            .ok()
-            .and_then(|snapshot| resolve_entry(&snapshot.catalogue.entries, kind_key).cloned())
+        let Some(entry) =
+            engine.catalogue().await.ok().and_then(|snapshot| {
+                resolve_entry(&snapshot.catalogue.entries, kind_key, "").cloned()
+            })
         else {
             return openkite_ui::access::Permissions::default();
         };
@@ -412,24 +411,22 @@ impl Live {
             return Err(ActionFailure::upstream("engine unavailable"));
         };
 
-        let kind = match engine.catalogue().await {
-            Ok(snapshot) => snapshot
-                .catalogue
-                .entries
-                .iter()
-                .find(|entry| entry.group == request.group && entry.plural == request.plural)
-                .map(|entry| entry.kind.clone())
-                .unwrap_or_else(|| crate::actions_api::guess_kind(&request.plural)),
-            Err(_) => crate::actions_api::guess_kind(&request.plural),
+        let entry = engine.catalogue().await.ok().and_then(|snapshot| {
+            resolve_entry(&snapshot.catalogue.entries, &request.plural, &request.group).cloned()
+        });
+        let (group, version, plural, kind) = match entry {
+            Some(entry) => (entry.group, entry.version, entry.plural, entry.kind),
+            None => (
+                request.group.clone(),
+                request.version.clone(),
+                request.plural.clone(),
+                crate::actions_api::guess_kind(&request.plural),
+            ),
         };
 
         let ui_verb = openkite_ui::access::verb_for_action(&request.verb);
         let permissions = self
-            .permissions(
-                &request.group,
-                &request.plural,
-                request.namespace.as_deref(),
-            )
+            .permissions(&group, &plural, request.namespace.as_deref())
             .await;
         if !permissions.allows(ui_verb) {
             let scope = request
@@ -442,22 +439,22 @@ impl Live {
                 verb = request.verb,
                 kind = kind,
                 name = request.name,
-                group = request.group,
-                plural = request.plural,
+                group = group,
+                plural = plural,
                 scope = scope,
             )));
         }
 
         let resource = ApiResource {
-            group: request.group.clone(),
-            version: request.version.clone(),
-            api_version: if request.group.is_empty() {
-                request.version.clone()
+            group: group.clone(),
+            version: version.clone(),
+            api_version: if group.is_empty() {
+                version.clone()
             } else {
-                format!("{}/{}", request.group, request.version)
+                format!("{group}/{version}")
             },
             kind: kind.clone(),
-            plural: request.plural.clone(),
+            plural: plural.clone(),
         };
         let actions = Actions::new(engine.client());
 
@@ -555,8 +552,7 @@ impl Live {
         let snapshot = engine.catalogue().await.map_err(|error| {
             DetailFailure::upstream(format!("catalogue discovery failed: {error}"))
         })?;
-        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, &request.kind)
-            .filter(|entry| request.group.is_empty() || entry.group == request.group)
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, &request.kind, &request.group)
         else {
             return Err(DetailFailure::bad_request(format!(
                 "unknown kind: {}",
@@ -726,7 +722,7 @@ impl Live {
             }
         };
 
-        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, kind_key) else {
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, kind_key, "") else {
             return KindRows {
                 rows: Vec::new(),
                 columns: Vec::new(),
@@ -805,7 +801,7 @@ impl Live {
             }
         };
 
-        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, plural) else {
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, plural, "") else {
             return ObjectsFound {
                 objects: Vec::new(),
                 degraded: Some(format!("unknown kind: {plural}")),
@@ -2076,34 +2072,35 @@ fn pick_preferred<'a>(
 
 /// The one canonical mapping from a curated catalogue key to its served discovery entry.
 ///
-/// A key that is itself a served plural wins; when curation also names a GVK for that key,
-/// the curated GVK is preferred among plural matches (core `events` over `events.k8s.io`).
-/// Short curated keys (`hpas`, `pvcs`, `pvs`, `crds`) fall through to the GVK map.
-/// Every remaining match picks the preferred API version deterministically.
-pub fn resolve_entry<'a>(entries: &'a [CatalogueEntry], key: &str) -> Option<&'a CatalogueEntry> {
+/// A non-empty `group` narrows the candidates before any preference is applied. A key that is
+/// itself a served plural wins; when curation also names a GVK for that key, the curated GVK is
+/// preferred among plural matches (core `events` over `events.k8s.io`). Short curated keys
+/// (`hpas`, `pvcs`, `pvs`, `crds`) fall through to the GVK map. Every remaining match picks the
+/// preferred API version deterministically.
+pub fn resolve_entry<'a>(
+    entries: &'a [CatalogueEntry],
+    key: &str,
+    group: &str,
+) -> Option<&'a CatalogueEntry> {
     let curated = openkite_ui::nav::curated_gvk(key);
-    let plural_matches = |entries: &'a [CatalogueEntry]| {
-        entries
-            .iter()
-            .filter(|entry| entry.plural.eq_ignore_ascii_case(key))
+    let in_group = |entry_group: &str| group.is_empty() || entry_group == group;
+    let is_plural = |entry: &CatalogueEntry| {
+        entry.plural.eq_ignore_ascii_case(key) && in_group(entry.group.as_str())
     };
-    let has_plural = plural_matches(entries).next().is_some();
-    if has_plural {
-        if let Some((group, kind)) = curated {
-            if let Some(entry) = pick_preferred(
-                plural_matches(entries).filter(|entry| entry.group == group && entry.kind == kind),
-            ) {
+    if entries.iter().any(|entry| is_plural(entry)) {
+        if let Some((curated_group, kind)) = curated {
+            if let Some(entry) = pick_preferred(entries.iter().filter(|entry| {
+                is_plural(*entry) && entry.group == curated_group && entry.kind == kind
+            })) {
                 return Some(entry);
             }
         }
-        return pick_preferred(plural_matches(entries));
+        return pick_preferred(entries.iter().filter(|entry| is_plural(*entry)));
     }
-    let (group, kind) = curated?;
-    pick_preferred(
-        entries
-            .iter()
-            .filter(|entry| entry.group == group && entry.kind == kind),
-    )
+    let (curated_group, kind) = curated?;
+    pick_preferred(entries.iter().filter(|entry| {
+        entry.group == curated_group && entry.kind == kind && in_group(entry.group.as_str())
+    }))
 }
 
 /// Sidebar rows for a discovered catalogue: curated rows only, in curated order, for the
@@ -2111,7 +2108,7 @@ pub fn resolve_entry<'a>(entries: &'a [CatalogueEntry], key: &str) -> Option<&'a
 fn nav_kinds(entries: &[CatalogueEntry]) -> Vec<CatalogueKind> {
     CATALOGUE
         .iter()
-        .filter(|kind| resolve_entry(entries, &kind.key).is_some())
+        .filter(|kind| resolve_entry(entries, &kind.key, "").is_some())
         .cloned()
         .collect()
 }
@@ -2216,23 +2213,23 @@ mod tests {
             crd,
         ];
 
-        let hpa = resolve_entry(&entries, "hpas").expect("hpas resolves");
+        let hpa = resolve_entry(&entries, "hpas", "").expect("hpas resolves");
         assert_eq!(hpa.plural, "horizontalpodautoscalers");
         assert_eq!(hpa.group, "autoscaling");
         assert_eq!(hpa.version, "v2");
         assert!(hpa.namespaced);
 
-        let pvc = resolve_entry(&entries, "pvcs").expect("pvcs resolves");
+        let pvc = resolve_entry(&entries, "pvcs", "").expect("pvcs resolves");
         assert_eq!(pvc.plural, "persistentvolumeclaims");
         assert_eq!(pvc.group, "");
         assert!(pvc.namespaced);
 
-        let pv = resolve_entry(&entries, "pvs").expect("pvs resolves");
+        let pv = resolve_entry(&entries, "pvs", "").expect("pvs resolves");
         assert_eq!(pv.plural, "persistentvolumes");
         assert_eq!(pv.group, "");
         assert!(!pv.namespaced, "PersistentVolume is cluster-scoped");
 
-        let crd = resolve_entry(&entries, "crds").expect("crds resolves");
+        let crd = resolve_entry(&entries, "crds", "").expect("crds resolves");
         assert_eq!(crd.plural, "customresourcedefinitions");
         assert_eq!(crd.group, "apiextensions.k8s.io");
         assert_eq!(crd.version, "v1");
@@ -2271,12 +2268,53 @@ mod tests {
             ),
         ];
         assert_eq!(
-            resolve_entry(&entries, "hpas").map(|entry| entry.version.as_str()),
+            resolve_entry(&entries, "hpas", "").map(|entry| entry.version.as_str()),
             Some("v2")
         );
         assert_eq!(
-            resolve_entry(&entries, "horizontalpodautoscalers").map(|entry| entry.version.as_str()),
+            resolve_entry(&entries, "horizontalpodautoscalers", "")
+                .map(|entry| entry.version.as_str()),
             Some("v2")
+        );
+    }
+
+    #[test]
+    fn group_qualifier_narrows_plural_collisions_before_preference() {
+        let entries = vec![
+            catalogue_entry("", "v1", "Event", "events"),
+            catalogue_entry("events.k8s.io", "v1", "Event", "events"),
+            catalogue_entry("", "v1", "Pod", "pods"),
+            catalogue_entry("metrics.k8s.io", "v1beta1", "PodMetrics", "pods"),
+            catalogue_entry("networking.istio.io", "v1alpha3", "Gateway", "gateways"),
+            catalogue_entry("gateway.networking.k8s.io", "v1", "Gateway", "gateways"),
+        ];
+
+        assert_eq!(
+            resolve_entry(&entries, "events", "").map(|entry| entry.group.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "events", "events.k8s.io").map(|entry| entry.group.as_str()),
+            Some("events.k8s.io")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "pods", "").map(|entry| entry.group.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "pods", "metrics.k8s.io").map(|entry| entry.kind.as_str()),
+            Some("PodMetrics")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "gateways", "").map(|entry| entry.group.as_str()),
+            Some("gateway.networking.k8s.io"),
+            "without a group qualifier the preferred version wins"
+        );
+        assert_eq!(
+            resolve_entry(&entries, "gateways", "networking.istio.io")
+                .map(|entry| entry.group.as_str()),
+            Some("networking.istio.io"),
+            "an explicit group narrows candidates before version preference"
         );
     }
 

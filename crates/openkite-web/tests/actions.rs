@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use openkite_engine::Engine;
-use openkite_engine_testkit::{demo, FakeApiserver};
+use openkite_engine_testkit::{demo, FakeApiserver, ResourceDef, Scenario};
 use openkite_web::{router, Live};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -17,7 +17,15 @@ use tower::ServiceExt;
 /// The caller must keep the returned `FakeApiserver` alive for as long as `Live` is
 /// used: dropping it closes the listening socket and every request becomes a 502.
 async fn live_with_access(rules: &[(&str, &str, &str)]) -> (FakeApiserver, Arc<Live>) {
-    let apiserver = FakeApiserver::start(demo::scenario()).await;
+    live_with_scenario(demo::scenario(), rules).await
+}
+
+/// The same fixture apiserver over a caller-supplied scenario.
+async fn live_with_scenario(
+    scenario: Scenario,
+    rules: &[(&str, &str, &str)],
+) -> (FakeApiserver, Arc<Live>) {
+    let apiserver = FakeApiserver::start(scenario).await;
     for (verb, group, resource) in rules {
         apiserver.allow_access(verb, group, resource, None);
     }
@@ -186,6 +194,94 @@ async fn drain_without_a_node_name_is_a_bad_request() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["ok"].as_bool(), Some(false));
     assert!(body["error"].as_str().unwrap().contains("node"));
+}
+
+/// The demo cluster plus an HPA served at both `v1` and `v2`, with one object under `v2`.
+fn hpa_scenario() -> Scenario {
+    let v1 = ResourceDef::new(
+        "autoscaling",
+        "v1",
+        "HorizontalPodAutoscaler",
+        "horizontalpodautoscalers",
+        true,
+    );
+    let v2 = ResourceDef::new(
+        "autoscaling",
+        "v2",
+        "HorizontalPodAutoscaler",
+        "horizontalpodautoscalers",
+        true,
+    );
+    demo::scenario()
+        .with_resource(v1)
+        .with_resource(v2.clone())
+        .add(
+            &v2,
+            json!({
+                "apiVersion": "autoscaling/v2",
+                "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "api", "namespace": "demo"},
+                "spec": {"minReplicas": 1, "maxReplicas": 3},
+            }),
+        )
+}
+
+#[tokio::test]
+async fn hpas_actions_review_the_served_autoscaling_resource() {
+    let (_apiserver, live) = live_with_scenario(hpa_scenario(), &[]).await;
+    let (status, body) = post_action(
+        live,
+        json!({
+            "group": "", "version": "v1", "plural": "hpas",
+            "namespace": "demo", "name": "api", "verb": "delete",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let message = body["error"].as_str().unwrap();
+    assert!(message.contains("HorizontalPodAutoscaler"), "{message}");
+    assert!(
+        message.contains("autoscaling/horizontalpodautoscalers"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn hpas_delete_targets_the_preferred_autoscaling_version() {
+    let (_apiserver, live) = live_with_scenario(
+        hpa_scenario(),
+        &[("delete", "autoscaling", "horizontalpodautoscalers")],
+    )
+    .await;
+    let (status, body) = post_action(
+        live,
+        json!({
+            "group": "", "version": "v1", "plural": "hpas",
+            "namespace": "demo", "name": "api", "verb": "delete", "typed": "api",
+        }),
+    )
+    .await;
+
+    // The object only exists at v2, so ok=true proves the resolved version was used.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"].as_bool(), Some(true));
+}
+
+#[tokio::test]
+async fn deployments_delete_targets_the_apps_group() {
+    let (_apiserver, live) = live_with_access(&[("delete", "apps", "deployments")]).await;
+    let (status, body) = post_action(
+        live,
+        json!({
+            "group": "", "version": "v1", "plural": "deployments",
+            "namespace": "demo", "name": "api", "verb": "delete", "typed": "api",
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"].as_bool(), Some(true));
 }
 
 // Cordon patches a node directly and the fixtures apiserver serves PATCH for

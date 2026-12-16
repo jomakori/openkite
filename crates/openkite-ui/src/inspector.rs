@@ -64,12 +64,11 @@ const CONTAINER_KINDS: &[&str] = &["pods"];
 /// which reports running pods only, so any other kind would show an empty panel.
 const METRIC_KINDS: &[&str] = &["pods"];
 
-/// Kinds whose objects get no Events tab: definitions, RBAC, storage classes, helm
-/// releases, network policies, and config/secret objects have no useful per-object
+/// Kinds whose objects get no Events tab: definitions, RBAC, storage classes,
+/// network policies, and config/secret objects have no useful per-object
 /// event stream. Event rows use the dedicated event inspector, not these tabs.
 const NO_EVENT_KINDS: &[&str] = &[
     "crds",
-    "helm",
     "configmaps",
     "secrets",
     "networkpolicies",
@@ -253,7 +252,7 @@ pub fn actions_for(kind: &str) -> &'static [&'static str] {
         "nodes" => &["cordon", "drain", "edit"],
         "cronjobs" => &["trigger", "edit", "delete"],
         "jobs" | "replicasets" | "namespaces" | "services" | "secrets" | "configmaps" | "pvcs"
-        | "storageclasses" | "helm" => &["logs", "edit", "delete"],
+        | "storageclasses" => &["logs", "edit", "delete"],
         _ => &["edit"],
     }
 }
@@ -634,8 +633,7 @@ mod tests {
             ("applications", &[Overview, Yaml, Events]),
             ("applicationsets", &[Overview, Yaml, Events]),
             ("appprojects", &[Overview, Yaml, Events]),
-            // Curated but off the sidebar, plus discovered CRs and unknown kinds.
-            ("helm", &[Overview, Yaml]),
+            // Discovered CRs and unknown kinds.
             ("widgets", &[Overview, Yaml, Events]),
         ];
 
@@ -658,7 +656,7 @@ mod tests {
         let kinds: Vec<&str> = CATALOGUE
             .iter()
             .map(|kind| kind.key.as_ref())
-            .chain(["helm", "widgets"])
+            .chain(["widgets"])
             .collect();
         for kind in kinds {
             let tabs = tabs_for(kind);
@@ -681,7 +679,6 @@ mod tests {
     fn kinds_without_useful_events_omit_the_events_tab() {
         for kind in [
             "crds",
-            "helm",
             "configmaps",
             "secrets",
             "networkpolicies",
@@ -717,7 +714,7 @@ mod tests {
         for kind in CATALOGUE
             .iter()
             .map(|kind| kind.key.as_ref())
-            .chain(["helm", "widgets"])
+            .chain(["widgets"])
         {
             let tabs = tabs_for(kind);
             assert_eq!(tabs.first(), Some(&Tab::Overview), "{kind}");

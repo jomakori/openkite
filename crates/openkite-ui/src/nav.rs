@@ -90,8 +90,6 @@ pub const CATALOGUE: &[CatalogueKind] = &[
 ];
 
 /// The GVKs curation knows by name: served group, served kind, and the row key it maps to.
-///
-/// Entries without a GVK here — helm releases are not a served resource — stay const-only.
 const CURATED_GVKS: &[(&str, &str, &str)] = &[
     ("", "Node", "nodes"),
     ("", "Namespace", "namespaces"),

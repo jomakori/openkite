@@ -574,39 +574,6 @@ pub const KIND_COLUMNS: &[(&str, &[Column])] = &[
         ],
     ),
     (
-        "helm",
-        &[
-            Column {
-                id: "name",
-                label: "Name",
-            },
-            Column {
-                id: "ns",
-                label: "Namespace",
-            },
-            Column {
-                id: "revision",
-                label: "Revision",
-            },
-            Column {
-                id: "status",
-                label: "Status",
-            },
-            Column {
-                id: "chart",
-                label: "Chart",
-            },
-            Column {
-                id: "app-version",
-                label: "App Version",
-            },
-            Column {
-                id: "age",
-                label: "Age",
-            },
-        ],
-    ),
-    (
         "crds",
         &[
             Column {

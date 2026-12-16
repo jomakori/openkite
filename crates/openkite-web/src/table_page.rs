@@ -187,8 +187,8 @@ pub fn TableView(props: TableViewProps) -> Element {
         raw_target.clone()
     };
     let event_link = match (event.as_ref(), raw_target.as_ref()) {
-        (Some(_), Some(link)) if !link.path.is_empty() => Some(EventLink {
-            label: format!("{}/{}", kind_label(&link.kind, &link.label), link.name),
+        (Some(event), Some(link)) if !link.path.is_empty() => Some(EventLink {
+            label: involved_label(event, link),
             href: openkite_ui::shell::select_href(&link.path, &link.namespace, &link.name),
         }),
         _ => None,
@@ -477,6 +477,16 @@ fn kind_label(kind: &str, label: &str) -> String {
     }
 }
 
+/// The event's involved-object link label, preferring the server's real Kind over a plural trim.
+fn involved_label(event: &EventSummary, link: &DetailTarget) -> String {
+    let kind = if event.involved_kind.is_empty() {
+        kind_label(&link.kind, &link.label)
+    } else {
+        event.involved_kind.clone()
+    };
+    format!("{kind}/{}", link.name)
+}
+
 /// The row's own cells, as the inspector's overview list.
 fn detail_for(row: &Row) -> Detail {
     let mut props = Vec::new();
@@ -696,6 +706,24 @@ mod tests {
     fn pods_read_as_one_pod() {
         assert_eq!(kind_label("pods", "Pods"), "Pod");
         assert_eq!(kind_label("services", "Services"), "Service");
+    }
+
+    #[test]
+    fn event_link_label_uses_the_involved_kind() {
+        let event = EventSummary {
+            involved_kind: "Ingress".to_owned(),
+            involved_name: "edge".to_owned(),
+            ..EventSummary::default()
+        };
+        let link = DetailTarget {
+            row: "event/default/abc".to_owned(),
+            kind: "ingresses".to_owned(),
+            label: "Ingresses".to_owned(),
+            path: "/networking/ingresses".to_owned(),
+            namespace: "prod".to_owned(),
+            name: "edge".to_owned(),
+        };
+        assert_eq!(involved_label(&event, &link), "Ingress/edge");
     }
 
     #[test]
