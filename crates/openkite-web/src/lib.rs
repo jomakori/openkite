@@ -113,6 +113,7 @@ mod server {
             .route("/overview", get(overview))
             .route("/table", get(table))
             .route("/events", get(events))
+            .route("/cluster/events", get(events))
             .route("/{group}/{kind}", get(kind_page))
             .route("/styles/console.css", get(styles))
             .route("/styles/charts.css", get(chart_styles))

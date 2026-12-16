@@ -224,6 +224,9 @@ pub fn group_slug(group: &str) -> String {
 /// tree (the hydration client's `BoardAction::OpenKind` handler) can route to the
 /// same place the sidebar does without hand-building a URL.
 pub fn entry_path(group: &str, key: &str) -> String {
+    if key == "events" {
+        return "/events".to_owned();
+    }
     format!("/{}/{}", group_slug(group), key)
 }
 
@@ -490,6 +493,11 @@ mod tests {
     fn group_slug_is_path_safe() {
         assert_eq!(group_slug("Access Control"), "access-control");
         assert_eq!(group_slug("Custom Resources"), "custom-resources");
+    }
+
+    #[test]
+    fn events_entry_uses_the_dedicated_events_route() {
+        assert_eq!(entry_path("Cluster", "events"), "/events");
     }
 
     #[test]
