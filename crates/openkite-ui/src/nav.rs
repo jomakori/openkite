@@ -245,18 +245,23 @@ pub fn build_nav(kinds: &[CatalogueKind], views: &[CatalogueView]) -> Vec<NavGro
                 enabled: v.enabled,
             })
             .collect();
-        entries.extend(
-            kinds
+        let mut served: Vec<&CatalogueKind> = kinds
+            .iter()
+            .filter(|k| k.group == *title && curated_kind(&k.key).is_some())
+            .collect();
+        served.sort_by_key(|k| {
+            CATALOGUE
                 .iter()
-                .filter(|k| k.group == *title && curated_kind(&k.key).is_some())
-                .map(|k| NavEntry {
-                    label: k.label.to_string(),
-                    icon: k.icon,
-                    path: entry_path(title, &k.key),
-                    badge_kind: Some(k.key.to_string()),
-                    enabled: true,
-                }),
-        );
+                .position(|row| row.key == k.key)
+                .unwrap_or(usize::MAX)
+        });
+        entries.extend(served.into_iter().map(|k| NavEntry {
+            label: k.label.to_string(),
+            icon: k.icon,
+            path: entry_path(title, &k.key),
+            badge_kind: Some(k.key.to_string()),
+            enabled: true,
+        }));
         if !entries.is_empty() {
             groups.push(NavGroup { title, entries });
         }
