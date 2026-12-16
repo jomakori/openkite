@@ -2088,15 +2088,15 @@ pub fn resolve_entry<'a>(
     let is_plural = |entry: &CatalogueEntry| {
         entry.plural.eq_ignore_ascii_case(key) && in_group(entry.group.as_str())
     };
-    if entries.iter().any(|entry| is_plural(entry)) {
+    if entries.iter().any(&is_plural) {
         if let Some((curated_group, kind)) = curated {
             if let Some(entry) = pick_preferred(entries.iter().filter(|entry| {
-                is_plural(*entry) && entry.group == curated_group && entry.kind == kind
+                is_plural(entry) && entry.group == curated_group && entry.kind == kind
             })) {
                 return Some(entry);
             }
         }
-        return pick_preferred(entries.iter().filter(|entry| is_plural(*entry)));
+        return pick_preferred(entries.iter().filter(|entry| is_plural(entry)));
     }
     let (curated_group, kind) = curated?;
     pick_preferred(entries.iter().filter(|entry| {
