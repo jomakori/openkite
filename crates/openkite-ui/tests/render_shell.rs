@@ -40,8 +40,8 @@ fn shell_renders_every_surface_anchor() {
         "class=\"nav\"",
         "class=\"nav-section\"",
         "class=\"nav-group\"",
-        "class=\"nav-grid\"",
-        "class=\"nav-tile",
+        "class=\"nav-items\"",
+        "class=\"nav-item",
         "class=\"nav-badge\"",
         "class=\"sidebar-footer\"",
         "class=\"foot-row\"",
@@ -65,14 +65,14 @@ fn shell_renders_every_surface_anchor() {
 }
 
 #[test]
-fn nav_sections_are_a_group_header_over_a_tile_grid() {
+fn nav_sections_are_a_group_header_over_a_row_list() {
     let html = render("/workloads/pods", Counts::new());
     // Header button, then the grid that follows it in the markup the collapse script reads.
     let group = html
         .find("class=\"nav-group\"")
         .expect("a nav group header");
-    let grid = html.find("class=\"nav-grid\"").expect("a nav tile grid");
-    assert!(group < grid, "the group header comes before its grid");
+    let list = html.find("class=\"nav-items\"").expect("a nav row list");
+    assert!(group < list, "the group header comes before its list");
     assert!(
         html.contains("aria-expanded=\"true\""),
         "the group header states whether it is open"
@@ -127,15 +127,15 @@ fn every_bottom_tab_pairs_an_icon_with_a_label() {
 }
 
 #[test]
-fn shell_renders_one_nav_tile_per_catalogue_kind() {
+fn shell_renders_one_nav_item_per_catalogue_kind() {
     let html = render("/overview", Counts::new());
     for kind in CATALOGUE {
         assert!(
             html.contains(&format!(
-                "class=\"nav-tile\" href=\"{}\"",
+                "class=\"nav-item\" href=\"{}\"",
                 entry_path(kind.group, kind.key.as_ref())
             )),
-            "missing nav tile for {}",
+            "missing nav item for {}",
             kind.key.as_ref()
         );
     }

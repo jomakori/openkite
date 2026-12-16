@@ -17,6 +17,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use openkite_engine::Engine;
 use openkite_engine_testkit::{core_kinds, FakeApiserver};
+use openkite_ui::nav::CATALOGUE;
 use openkite_web::{router, Live};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -280,5 +281,49 @@ async fn every_core_kind_opens_in_the_inspector_as_yaml() {
         assert!(yaml.contains(&format!("kind: {kind}")), "{kind}: {yaml}");
         assert!(yaml.contains(&format!("name: {name}")), "{kind}: {yaml}");
         assert!(yaml.contains("apiVersion:"), "{kind}: {yaml}");
+    }
+}
+
+#[test]
+fn uncurated_kinds_are_not_in_the_catalogue() {
+    for (_group, kind, plural, _namespaced, _name) in KINDS {
+        assert!(
+            !CATALOGUE
+                .iter()
+                .any(|row| row.key.as_ref() == *plural || row.label.as_ref() == *kind),
+            "{kind} must not have a curated catalogue row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn uncurated_kinds_have_no_route_and_no_nav_row() {
+    let (_apiserver, live) = read_only_live().await;
+
+    for (_group, kind, plural, _namespaced, _name) in KINDS {
+        let path = format!("/other/{plural}");
+        let (status, body) = get(Arc::clone(&live), &path).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{kind} at {path} must not render: {body}"
+        );
+        assert!(
+            !body.contains("class=\"resource-table\""),
+            "{kind} rendered a table at {path}: {body}"
+        );
+    }
+
+    let (status, overview) = get(live, "/overview").await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert!(
+        !overview.contains("/other/"),
+        "the shell must not advertise an /other/ route: {overview}"
+    );
+    for (_group, _kind, plural, _namespaced, _name) in KINDS {
+        assert!(
+            !overview.contains(&format!("href=\"/other/{plural}\"")),
+            "{plural} appeared in the nav: {overview}"
+        );
     }
 }

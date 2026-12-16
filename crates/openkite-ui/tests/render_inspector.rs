@@ -241,7 +241,9 @@ fn yaml_is_pending_until_the_manifest_is_fetched() {
     };
     let loaded = render("pods", open_on("pods", Tab::Yaml), data);
     assert!(loaded.contains("data-yaml=\"loaded\""), "{loaded}");
-    assert!(loaded.contains("kind: Pod"), "{loaded}");
+    assert!(loaded.contains("y-k"), "{loaded}");
+    assert!(loaded.contains("y-d"), "{loaded}");
+    assert!(loaded.contains(">kind<"), "{loaded}");
     assert!(loaded.contains("3 lines"), "{loaded}");
 }
 
@@ -409,7 +411,9 @@ fn containers_appear_when_the_detail_reply_lands() {
 fn yaml_pane_says_loaded_only_when_the_reply_carried_a_manifest() {
     let loaded = render("pods", open_on("pods", Tab::Yaml), arrived());
     assert!(loaded.contains("data-yaml=\"loaded\""), "{loaded}");
-    assert!(loaded.contains("kind: Pod"), "{loaded}");
+    assert!(loaded.contains("y-k"), "{loaded}");
+    assert!(loaded.contains(">kind<"), "{loaded}");
+    assert!(loaded.contains("> Pod<"), "{loaded}");
 
     // A reply that carried no manifest (a kind the server cannot render) must not claim to
     // be loaded: the pane keeps its pending state instead of rendering empty YAML.

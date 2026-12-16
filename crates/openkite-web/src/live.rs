@@ -133,8 +133,9 @@ impl Live {
         }
     }
 
-    /// The resource kinds the sidebar shows: one row per served GVK, or the curated
-    /// catalogue when there is no cluster to discover and when discovery fails.
+    /// The resource kinds the sidebar shows: one row per served curated GVK, or the full
+    /// curated catalogue when there is no cluster to discover and when discovery fails.
+    /// Kinds outside [`CATALOGUE`] are dropped, never given a nav row.
     pub async fn catalogue_kinds(&self) -> Vec<CatalogueKind> {
         let Live::Connected(engine) = self else {
             return CATALOGUE.to_vec();
@@ -2181,6 +2182,8 @@ mod tests {
             "curated rows only, in catalogue order; the Widget is uncurated"
         );
         assert_eq!(kinds[1].label, "HPA");
+        assert_eq!(kinds[1].group, "Config");
+        assert_eq!(kinds[1].icon, "scale");
         assert!(kinds.iter().all(|kind| kind.group != "Other"));
     }
 

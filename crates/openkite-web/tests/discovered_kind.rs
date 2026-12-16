@@ -15,6 +15,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use openkite_engine::Engine;
 use openkite_engine_testkit::{demo, FakeApiserver};
+use openkite_ui::nav::CATALOGUE;
 use openkite_web::{router, Live};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -197,4 +198,47 @@ async fn the_discovered_kind_opens_read_only_in_the_inspector() {
     assert!(!permissions.can_create());
     assert!(!permissions.can_update());
     assert!(!permissions.can_delete());
+}
+
+#[test]
+fn discovered_gadget_is_not_in_the_catalogue() {
+    assert!(
+        !CATALOGUE
+            .iter()
+            .any(|row| row.key.as_ref() == demo::GADGET_PLURAL),
+        "gadgets must not be added to CATALOGUE"
+    );
+}
+
+#[tokio::test]
+async fn discovered_kind_has_no_nav_row_in_the_overview() {
+    let (_apiserver, live) = read_only_live().await;
+    let (status, overview) = get(live, "/overview").await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert!(
+        !overview.contains("/other/"),
+        "the shell must not advertise an /other/ route: {overview}"
+    );
+    assert!(
+        !overview.contains(&format!("href=\"{GADGET_PATH}\"")),
+        "gadgets appeared in the nav: {overview}"
+    );
+    assert!(
+        !overview.contains(">Gadgets<"),
+        "gadgets appeared as a nav or search label: {overview}"
+    );
+}
+
+#[tokio::test]
+async fn crds_remain_on_the_curated_definitions_page() {
+    let live = Arc::new(Live::unavailable());
+    let (status, body) = get(Arc::clone(&live), "/custom-resources/crds").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, overview) = get(live, "/overview").await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert!(
+        overview.contains("href=\"/custom-resources/crds\""),
+        "Definitions must stay in the nav: {overview}"
+    );
 }

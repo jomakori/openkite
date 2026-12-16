@@ -49,20 +49,16 @@ pub fn kinds(nav: &[CatalogueKind]) -> Vec<KindNav> {
 }
 
 /// Rebuilds `CatalogueKind`s from the wire list. `group`/`icon` stay
-/// `&'static str` on `CatalogueKind`, so every row matches the curated
-/// [`CATALOGUE`] by key; anything uncurated is dropped rather than rendered.
+/// `&'static str` on `CatalogueKind`, so a kind matching the curated
+/// [`CATALOGUE`] by key gets its canonical row back; a kind outside the
+/// curated catalogue is dropped and never reaches the nav or a route.
 pub fn to_kinds(wire: &[KindNav]) -> Vec<CatalogueKind> {
     wire.iter()
         .filter_map(|kind| {
-            let canonical = CATALOGUE
+            CATALOGUE
                 .iter()
-                .find(|candidate| candidate.key.as_ref() == kind.key.as_str())?;
-            Some(CatalogueKind {
-                key: canonical.key.clone(),
-                label: Cow::Owned(kind.label.clone()),
-                group: canonical.group,
-                icon: canonical.icon,
-            })
+                .find(|candidate| candidate.key.as_ref() == kind.key.as_str())
+                .cloned()
         })
         .collect()
 }
@@ -172,16 +168,15 @@ mod tests {
     }
 
     #[test]
-    fn uncurated_wire_kinds_are_dropped() {
+    fn to_kinds_drops_kinds_outside_the_curated_catalogue() {
         let mut wire_kinds = kinds(CATALOGUE);
         wire_kinds.push(KindNav {
-            key: "widgets".to_owned(),
-            label: "Widgets".to_owned(),
+            key: "gadgets".to_owned(),
+            label: "Gadgets".to_owned(),
             group: "Other".to_owned(),
-            icon: "apps".to_owned(),
+            icon: "resource".to_owned(),
         });
-        let restored = to_kinds(&wire_kinds);
-        assert_eq!(restored, CATALOGUE.to_vec());
+        assert_eq!(to_kinds(&wire_kinds), CATALOGUE.to_vec());
     }
 
     #[test]

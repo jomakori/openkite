@@ -18,6 +18,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use openkite_engine::Engine;
 use openkite_engine_testkit::{gateway_kinds, FakeApiserver, Scenario};
+use openkite_ui::nav::CATALOGUE;
 use openkite_web::{router, Live};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -352,4 +353,33 @@ async fn a_fourth_kind_in_the_same_group_needs_no_code_change() {
         cells.iter().any(|value| value == &"203.0.113.10"),
         "{cells:?}"
     );
+}
+
+#[test]
+fn gateway_kinds_are_not_in_the_catalogue() {
+    for case in KINDS {
+        assert!(
+            !CATALOGUE.iter().any(|row| row.key.as_ref() == case.plural),
+            "{} must not be added to CATALOGUE",
+            case.plural
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_kinds_have_no_nav_row_in_the_overview() {
+    let plurals: Vec<&str> = KINDS.iter().map(|case| case.plural).collect();
+    let (_apiserver, live) = read_only_live(gateway_kinds::scenario(), &plurals).await;
+    let (status, overview) = get(live, "/overview").await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert!(
+        !overview.contains("/other/"),
+        "the shell must not advertise an /other/ route: {overview}"
+    );
+    for plural in plurals {
+        assert!(
+            !overview.contains(&format!("href=\"{}\"", kind_path(plural))),
+            "{plural} appeared in the nav: {overview}"
+        );
+    }
 }
