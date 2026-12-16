@@ -9,8 +9,8 @@ use dioxus::prelude::*;
 
 use crate::access::{verb_for_action, Permissions};
 use crate::inspector::{
-    action_bar, default_schema, ActionBar, DetailState, InspectorData, InspectorState, MetricCard,
-    QuickAction, Range, SchemaNode, Tab,
+    action_bar, default_schema, ActionBar, DetailState, EventLink, EventSummary, InspectorData,
+    InspectorState, MetricCard, QuickAction, Range, SchemaNode, Tab,
 };
 use crate::manifest_edit::highlight_verbatim;
 use crate::metrics::Series;
@@ -37,6 +37,12 @@ pub struct InspectorProps {
     /// What the identity may do to this kind; an action it cannot perform is absent.
     #[props(default)]
     pub permissions: Permissions,
+    /// Set for an event row: the panel renders the event itself, without tabs or actions.
+    #[props(default)]
+    pub event: Option<EventSummary>,
+    /// Explicit link to the involved object, present only when its kind is served.
+    #[props(default)]
+    pub event_link: Option<EventLink>,
 }
 
 /// Icon from the sprite.
@@ -560,6 +566,86 @@ fn action_button(action: QuickAction, on_action: EventHandler<String>) -> Elemen
     }
 }
 
+/// An event's own inspector content: no tabs, no actions, just the event's fields and an
+/// explicit link to the involved object when that kind has a page.
+fn event_panel(
+    event: &EventSummary,
+    link: Option<&EventLink>,
+    on_goto: EventHandler<String>,
+) -> Element {
+    let tone = match crate::table::severity_tone(&event.severity) {
+        "warn" => "warn",
+        "danger" => "danger",
+        _ => "success",
+    };
+    let severity = if event.severity.is_empty() {
+        "—".to_string()
+    } else {
+        event.severity.clone()
+    };
+    let namespace = if !event.namespace.is_empty() {
+        event.namespace.clone()
+    } else if !event.involved_namespace.is_empty() {
+        event.involved_namespace.clone()
+    } else {
+        "—".to_string()
+    };
+    let involved = match (
+        event.involved_kind.is_empty(),
+        event.involved_name.is_empty(),
+    ) {
+        (false, false) => format!("{}/{}", event.involved_kind, event.involved_name),
+        (true, false) => event.involved_name.clone(),
+        (false, true) => event.involved_kind.clone(),
+        (true, true) => "—".to_string(),
+    };
+    let last_seen = if !event.age.is_empty() {
+        event.age.clone()
+    } else {
+        event
+            .last_seen
+            .map(|seen| seen.to_string())
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let link_element = link.map(|link| {
+        let href = link.href.clone();
+        rsx! {
+            button {
+                r#type: "button",
+                class: "link-btn",
+                "data-goto": "{link.href}",
+                onclick: move |_| on_goto.call(href.clone()),
+                "{link.label}"
+            }
+        }
+    });
+    rsx! {
+        div { class: "insp-panel", "data-panel": "event",
+            div { class: "kv-list",
+                div { class: "kv-row",
+                    dt { "Severity" }
+                    dd { span { class: "pill {tone}", "{severity}" } }
+                }
+                div { class: "kv-row", dt { "Reason" } dd { class: "mono", "{event.reason}" } }
+                div { class: "kv-row", dt { "Message" } dd { "{event.message}" } }
+                div { class: "kv-row",
+                    dt { "Involved" }
+                    dd {
+                        if let Some(link) = link_element {
+                            {link}
+                        } else {
+                            span { class: "mono", "{involved}" }
+                        }
+                    }
+                }
+                div { class: "kv-row", dt { "Namespace" } dd { class: "mono", "{namespace}" } }
+                div { class: "kv-row", dt { "Count" } dd { class: "mono", "{event.count}" } }
+                div { class: "kv-row", dt { "Last seen" } dd { class: "mono", "{last_seen}" } }
+            }
+        }
+    }
+}
+
 #[allow(non_snake_case)]
 pub fn Inspector(props: InspectorProps) -> Element {
     let tabs = crate::inspector::tabs_for(&props.kind);
@@ -621,23 +707,25 @@ pub fn Inspector(props: InspectorProps) -> Element {
                     span { id: "inspectorKind", class: "muted", "{props.kind_label}" }
                 }
                 div { class: "insp-tools",
-                    button {
-                        r#type: "button",
-                        class: "btn btn-ghost",
-                        "data-part": "copy-name",
-                        title: "Copy the object name",
-                        onclick: move |_| on_action.call("copy-name".to_string()),
-                        {icon("copy")}
-                        span { "Copy" }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "btn btn-ghost btn-danger",
-                        "data-part": "delete",
-                        title: "Delete this object",
-                        onclick: move |_| on_action.call("delete".to_string()),
-                        {icon("trash")}
-                        span { "Delete" }
+                    if props.event.is_none() {
+                        button {
+                            r#type: "button",
+                            class: "btn btn-ghost",
+                            "data-part": "copy-name",
+                            title: "Copy the object name",
+                            onclick: move |_| on_action.call("copy-name".to_string()),
+                            {icon("copy")}
+                            span { "Copy" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "btn btn-ghost btn-danger",
+                            "data-part": "delete",
+                            title: "Delete this object",
+                            onclick: move |_| on_action.call("delete".to_string()),
+                            {icon("trash")}
+                            span { "Delete" }
+                        }
                     }
                     button {
                         r#type: "button",
@@ -649,48 +737,54 @@ pub fn Inspector(props: InspectorProps) -> Element {
                     }
                 }
             }
-            div { class: "qa-row",
-                div { class: "qa-left",
-                    for button in left_buttons { {button} }
+            if let Some(event) = props.event.clone() {
+                div { class: "inspector-body",
+                    {event_panel(&event, props.event_link.as_ref(), on_goto)}
                 }
-                div { class: "qa-right",
-                    for button in right_buttons { {button} }
-                    if !bar.menu.is_empty() {
-                        div {
-                            class: if props.state.menu_open { "menu-wrap open" } else { "menu-wrap" },
-                            button {
-                                r#type: "button",
-                                class: "btn btn-ghost",
-                                "data-part": "more",
-                                aria_haspopup: "menu",
-                                "aria-expanded": if props.state.menu_open { "true" } else { "false" },
-                                onclick: move |_| on_action.call("more".to_string()),
-                                {icon("kebab")}
-                            }
-                            ul { class: "menu", role: "menu", "data-menu": "actions",
-                                for item in menu_items { {item} }
+            } else {
+                div { class: "qa-row",
+                    div { class: "qa-left",
+                        for button in left_buttons { {button} }
+                    }
+                    div { class: "qa-right",
+                        for button in right_buttons { {button} }
+                        if !bar.menu.is_empty() {
+                            div {
+                                class: if props.state.menu_open { "menu-wrap open" } else { "menu-wrap" },
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-ghost",
+                                    "data-part": "more",
+                                    aria_haspopup: "menu",
+                                    "aria-expanded": if props.state.menu_open { "true" } else { "false" },
+                                    onclick: move |_| on_action.call("more".to_string()),
+                                    {icon("kebab")}
+                                }
+                                ul { class: "menu", role: "menu", "data-menu": "actions",
+                                    for item in menu_items { {item} }
+                                }
                             }
                         }
                     }
                 }
-            }
-            div { class: "insp-tabs", role: "tablist", "aria-label": "Inspector sections",
-                for tab in tabs.iter().copied() {
-                    button {
-                        r#type: "button",
-                        class: if tab == active { "insp-tab active" } else { "insp-tab" },
-                        role: "tab",
-                        id: "insp-tab-{tab.id()}",
-                        "data-tab": "{tab.id()}",
-                        "aria-selected": if tab == active { "true" } else { "false" },
-                        "aria-controls": "insp-panel-{tab.id()}",
-                        onclick: move |_| on_tab.call(tab),
-                        "{tab.label()}"
+                div { class: "insp-tabs", role: "tablist", "aria-label": "Inspector sections",
+                    for tab in tabs.iter().copied() {
+                        button {
+                            r#type: "button",
+                            class: if tab == active { "insp-tab active" } else { "insp-tab" },
+                            role: "tab",
+                            id: "insp-tab-{tab.id()}",
+                            "data-tab": "{tab.id()}",
+                            "aria-selected": if tab == active { "true" } else { "false" },
+                            "aria-controls": "insp-panel-{tab.id()}",
+                            onclick: move |_| on_tab.call(tab),
+                            "{tab.label()}"
+                        }
                     }
                 }
-            }
-            div { class: "inspector-body",
-                {panel(active, &props.data, props.state.range, on_goto, props.on_range)}
+                div { class: "inspector-body",
+                    {panel(active, &props.data, props.state.range, on_goto, props.on_range)}
+                }
             }
         }
     }

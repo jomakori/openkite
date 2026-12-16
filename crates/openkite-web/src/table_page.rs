@@ -8,7 +8,9 @@ use dioxus::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::detail::DetailReply;
 use openkite_ui::detail::ObjectDetail;
-use openkite_ui::inspector::{Detail, DetailState, InspectorData, InspectorState, Range, Tab};
+use openkite_ui::inspector::{
+    Detail, DetailState, EventLink, EventSummary, InspectorData, InspectorState, Range, Tab,
+};
 use openkite_ui::{Inspector, Permissions, ResourceTable, Row, TableState};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
@@ -52,10 +54,13 @@ pub struct TableViewProps {
     pub state: TableState,
     #[props(default)]
     pub permissions: Permissions,
-    /// Row id -> the object that row is about, for views whose rows point somewhere else
-    /// than themselves (`/events` opens the involved object, not the Event).
+    /// Row id -> the object that row can explicitly link to. For `/events` this is never
+    /// what a click opens: the row opens its own event inspector, and the link lives there.
     #[props(default)]
     pub targets: Vec<DetailTarget>,
+    /// Row id -> the event's own inspector summary. Non-empty only on `/events`.
+    #[props(default)]
+    pub events: Vec<EventSummary>,
     /// Overrides the generated `All <kind> in <cluster>` line (`/events?uid=` names the
     /// object the page is scoped to).
     #[props(default)]
@@ -129,6 +134,7 @@ pub fn TableView(props: TableViewProps) -> Element {
     let fetch_kind = props.kind.clone();
     let fetch_rows = props.rows.clone();
     let fetch_targets = props.targets.clone();
+    let fetch_events = props.events.clone();
     let detail = use_resource(move || {
         #[cfg(target_arch = "wasm32")]
         let _ = tick();
@@ -136,22 +142,17 @@ pub fn TableView(props: TableViewProps) -> Element {
         let kind = fetch_kind.clone();
         let rows = fetch_rows.clone();
         let targets = fetch_targets.clone();
+        let events = fetch_events.clone();
         async move {
             let Some(id) = inspector().open.clone() else {
                 return Fetch::Idle;
             };
-            let Some(row) = rows.iter().find(|row| row.id == id) else {
+            let Some((request_kind, namespace, name)) =
+                detail_request_for(&id, &kind, &rows, &targets, &events)
+            else {
                 return Fetch::Idle;
             };
-            let target = targets.iter().find(|target| target.row == id);
-            let request_kind = target.map_or(kind.as_str(), |target| target.kind.as_str());
-            let name = target.map_or(row.name.as_str(), |target| target.name.as_str());
-            let namespace = match target {
-                Some(target) if !target.namespace.is_empty() => Some(target.namespace.as_str()),
-                Some(_) => None,
-                None => row.namespace.as_deref(),
-            };
-            request_detail(request_kind, namespace, name, range).await
+            request_detail(&request_kind, namespace.as_deref(), &name, range).await
         }
     });
 
@@ -168,14 +169,33 @@ pub fn TableView(props: TableViewProps) -> Element {
         .as_ref()
         .and_then(|id| props.rows.iter().find(|row| &row.id == id))
         .cloned();
-    // The inspected object: the row itself, or the object the row points at.
-    let target = open
+    // The inspected object: an event row inspects the event itself; every other row is the
+    // row itself, or the object its link points at.
+    let event = open
+        .open
+        .as_ref()
+        .and_then(|id| props.events.iter().find(|event| &event.row == id))
+        .cloned();
+    let raw_target = open
         .open
         .as_ref()
         .and_then(|id| props.targets.iter().find(|target| &target.row == id))
         .cloned();
+    let target = if event.is_some() {
+        None
+    } else {
+        raw_target.clone()
+    };
+    let event_link = match (event.as_ref(), raw_target.as_ref()) {
+        (Some(event), Some(link)) if !link.path.is_empty() => Some(EventLink {
+            label: involved_label(event, link),
+            href: openkite_ui::shell::select_href(&link.path, &link.namespace, &link.name),
+        }),
+        _ => None,
+    };
     let data = match open_row.as_ref() {
         None => InspectorData::default(),
+        Some(_) if event.is_some() => InspectorData::default(),
         Some(row) => {
             // A row that points at another object has no properties of its own worth
             // showing, so the panel starts empty and waits for the detail request.
@@ -303,9 +323,42 @@ pub fn TableView(props: TableViewProps) -> Element {
                 on_goto,
                 on_range,
                 permissions: props.permissions.clone(),
+                event,
+                event_link,
             }
         }
     }
+}
+
+/// Decides whether an inspected row needs `/api/detail` and which object it names.
+///
+/// Event rows inspect themselves: their payload already carries every field the event
+/// panel shows, so they never issue a detail request and never inherit the involved
+/// object's identity. Every other row requests its linked object, or itself.
+fn detail_request_for(
+    id: &str,
+    kind: &str,
+    rows: &[Row],
+    targets: &[DetailTarget],
+    events: &[EventSummary],
+) -> Option<(String, Option<String>, String)> {
+    if events.iter().any(|event| event.row == id) {
+        return None;
+    }
+    let row = rows.iter().find(|row| row.id == id)?;
+    let target = targets.iter().find(|target| target.row == id);
+    let request_kind = target
+        .map_or(kind, |target| target.kind.as_str())
+        .to_owned();
+    let name = target
+        .map_or(row.name.as_str(), |target| target.name.as_str())
+        .to_owned();
+    let namespace = match target {
+        Some(target) if !target.namespace.is_empty() => Some(target.namespace.clone()),
+        Some(_) => None,
+        None => row.namespace.clone(),
+    };
+    Some((request_kind, namespace, name))
 }
 
 /// What the lazy detail request produced for the open object. The host build only ever
@@ -422,6 +475,16 @@ fn kind_label(kind: &str, label: &str) -> String {
         "pods" => "Pod".to_owned(),
         _ => label.trim_end_matches('s').to_owned(),
     }
+}
+
+/// The event's involved-object link label, preferring the server's real Kind over a plural trim.
+fn involved_label(event: &EventSummary, link: &DetailTarget) -> String {
+    let kind = if event.involved_kind.is_empty() {
+        kind_label(&link.kind, &link.label)
+    } else {
+        event.involved_kind.clone()
+    };
+    format!("{kind}/{}", link.name)
 }
 
 /// The row's own cells, as the inspector's overview list.
@@ -646,6 +709,24 @@ mod tests {
     }
 
     #[test]
+    fn event_link_label_uses_the_involved_kind() {
+        let event = EventSummary {
+            involved_kind: "Ingress".to_owned(),
+            involved_name: "edge".to_owned(),
+            ..EventSummary::default()
+        };
+        let link = DetailTarget {
+            row: "event/default/abc".to_owned(),
+            kind: "ingresses".to_owned(),
+            label: "Ingresses".to_owned(),
+            path: "/networking/ingresses".to_owned(),
+            namespace: "prod".to_owned(),
+            name: "edge".to_owned(),
+        };
+        assert_eq!(involved_label(&event, &link), "Ingress/edge");
+    }
+
+    #[test]
     fn a_landing_names_the_row_the_sheet_asked_for() {
         assert_eq!(
             parse_select("?select=prod/api-0"),
@@ -665,5 +746,51 @@ mod tests {
         );
         assert_eq!(strip_select("?select=prod/api-0"), None);
         assert_eq!(strip_select(""), None);
+    }
+
+    #[test]
+    fn an_event_row_never_requests_api_detail() {
+        let event_row = Row::new("event/default/abc", "api-0.abc")
+            .with_namespace("prod")
+            .with_cell("type", "Warning")
+            .with_cell("reason", "BackOff");
+        let summary = EventSummary {
+            row: event_row.id.clone(),
+            severity: "Warning".to_owned(),
+            reason: "BackOff".to_owned(),
+            involved_kind: "Pod".to_owned(),
+            involved_name: "api-0".to_owned(),
+            involved_namespace: "prod".to_owned(),
+            ..EventSummary::default()
+        };
+        let target = DetailTarget {
+            row: event_row.id.clone(),
+            kind: "pods".to_owned(),
+            label: "Pods".to_owned(),
+            path: "/workloads/pods".to_owned(),
+            namespace: "prod".to_owned(),
+            name: "api-0".to_owned(),
+        };
+        let request = detail_request_for(
+            &event_row.id,
+            "events",
+            std::slice::from_ref(&event_row),
+            &[target],
+            &[summary],
+        );
+        assert_eq!(request, None, "an event row must never fetch /api/detail");
+    }
+
+    #[test]
+    fn a_non_event_row_still_requests_detail() {
+        let request = detail_request_for("uid-a", "pods", &[row()], &[], &[]);
+        assert_eq!(
+            request,
+            Some((
+                "pods".to_owned(),
+                Some("prod".to_owned()),
+                "api-0".to_owned()
+            ))
+        );
     }
 }

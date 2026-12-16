@@ -2,10 +2,7 @@
 
 use std::borrow::Cow;
 
-/// One resource kind as the navigation tree sees it.
-///
-/// Curation owns the key and label of the kinds it names; a discovered kind it has not
-/// caught up with carries its own name, so both fields are borrowed-or-owned.
+/// One curated resource kind as the navigation tree sees it.
 #[derive(Clone, PartialEq, Debug)]
 pub struct CatalogueKind {
     pub key: Cow<'static, str>,
@@ -38,7 +35,6 @@ pub const GROUP_ORDER: &[&str] = &[
     "Network",
     "Storage",
     "Access Control",
-    "Helm",
     "Custom Resources",
 ];
 
@@ -75,7 +71,6 @@ pub const CATALOGUE: &[CatalogueKind] = &[
     curated("roles", "Roles", "Access Control", "projects"),
     curated("clusterroles", "ClusterRoles", "Access Control", "projects"),
     curated("rolebindings", "RoleBindings", "Access Control", "projects"),
-    curated("helm", "Releases", "Helm", "repo"),
     curated("crds", "Definitions", "Custom Resources", "projects"),
     curated("certificates", "Certificates", "Custom Resources", "check"),
     curated(
@@ -95,8 +90,6 @@ pub const CATALOGUE: &[CatalogueKind] = &[
 ];
 
 /// The GVKs curation knows by name: served group, served kind, and the row key it maps to.
-///
-/// Entries without a GVK here — helm releases are not a served resource — stay const-only.
 const CURATED_GVKS: &[(&str, &str, &str)] = &[
     ("", "Node", "nodes"),
     ("", "Namespace", "namespaces"),
@@ -128,6 +121,24 @@ const CURATED_GVKS: &[(&str, &str, &str)] = &[
     ("argoproj.io", "ApplicationSet", "applicationsets"),
     ("argoproj.io", "AppProject", "appprojects"),
 ];
+
+/// The served `(group, kind)` curation maps `key` to, if curation knows the key.
+pub fn curated_gvk(key: &str) -> Option<(&'static str, &'static str)> {
+    CURATED_GVKS
+        .iter()
+        .find(|(_, _, curated_key)| *curated_key == key)
+        .map(|(group, kind, _)| (*group, *kind))
+}
+
+/// The curated catalogue row for `key`, if it is curated.
+pub fn curated_kind(key: &str) -> Option<&'static CatalogueKind> {
+    CATALOGUE.iter().find(|kind| kind.key.as_ref() == key)
+}
+
+/// The nav path for a curated kind key.
+pub fn kind_path(key: &str) -> Option<String> {
+    curated_kind(key).map(|kind| entry_path(kind.group, &kind.key))
+}
 
 impl CatalogueKind {
     /// One served GVK as the nav sees it, when curation names it.
@@ -215,6 +226,9 @@ pub fn group_slug(group: &str) -> String {
 /// tree (the hydration client's `BoardAction::OpenKind` handler) can route to the
 /// same place the sidebar does without hand-building a URL.
 pub fn entry_path(group: &str, key: &str) -> String {
+    if key == "events" {
+        return "/events".to_owned();
+    }
     format!("/{}/{}", group_slug(group), key)
 }
 
@@ -349,6 +363,19 @@ mod tests {
     }
 
     #[test]
+    fn helm_is_not_in_the_curated_nav_and_crds_keep_their_path() {
+        let groups = build_nav(CATALOGUE, VIEWS);
+        let paths: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .map(|e| e.path.as_str())
+            .collect();
+        assert!(!paths.contains(&"/helm/helm"), "{paths:?}");
+        assert!(paths.contains(&"/custom-resources/crds"), "{paths:?}");
+        assert!(CATALOGUE.iter().all(|kind| kind.key != "helm"));
+    }
+
+    #[test]
     fn every_catalogue_kind_is_routed_exactly_once() {
         let groups = build_nav(CATALOGUE, VIEWS);
         assert!(
@@ -471,6 +498,11 @@ mod tests {
     fn group_slug_is_path_safe() {
         assert_eq!(group_slug("Access Control"), "access-control");
         assert_eq!(group_slug("Custom Resources"), "custom-resources");
+    }
+
+    #[test]
+    fn events_entry_uses_the_dedicated_events_route() {
+        assert_eq!(entry_path("Cluster", "events"), "/events");
     }
 
     #[test]

@@ -214,10 +214,12 @@ impl Live {
     ) -> (
         Vec<openkite_ui::table::Row>,
         Vec<crate::wire_events::DetailTarget>,
+        Vec<openkite_ui::inspector::EventSummary>,
         Option<String>,
     ) {
         let Live::Connected(engine) = self else {
             return (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Some("The cluster is not reachable right now.".to_owned()),
@@ -237,16 +239,17 @@ impl Live {
         };
         let keys = self.event_kind_keys().await;
         let now_secs = (openkite_engine::events::now_millis() / 1000) as i64;
-        let (rows, targets) =
+        let (rows, targets, events) =
             crate::wire_events::table_rows(&aggregated_events(&raw), now_secs, |kind| {
                 keys.get(kind).cloned()
             });
-        (rows, targets, degraded)
+        (rows, targets, events, degraded)
     }
 
-    /// Involved kind (`Pod`) -> catalogue key and nav label (`pods`, `Pods`) for the kinds the
-    /// cluster actually serves, so an event row can open its object.
-    async fn event_kind_keys(&self) -> BTreeMap<String, (String, String)> {
+    /// Involved kind (`Pod`) -> catalogue key, nav label and route (`pods`, `Pods`,
+    /// `/workloads/pods`) for the kinds the cluster actually serves, so an event inspector
+    /// can link to its object only when that kind has a page.
+    async fn event_kind_keys(&self) -> BTreeMap<String, (String, String, String)> {
         let Live::Connected(engine) = self else {
             return BTreeMap::new();
         };
@@ -259,15 +262,16 @@ impl Live {
             if entry.plural.contains('/') {
                 continue;
             }
-            let Some(kind) = openkite_ui::nav::CatalogueKind::from_served(
-                &entry.group,
-                &entry.kind,
-                &entry.plural,
-            ) else {
+            let Some(kind) = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural)
+            else {
                 continue;
             };
-            keys.entry(entry.kind.clone())
-                .or_insert((kind.key.to_string(), kind.label.to_string()));
+            let path = openkite_ui::nav::entry_path(kind.group, kind.key.as_ref());
+            keys.entry(entry.kind.clone()).or_insert((
+                kind.key.to_string(),
+                kind.label.to_string(),
+                path,
+            ));
         }
         keys
     }
@@ -335,27 +339,22 @@ impl Live {
     ///
     /// A review that fails leaves the console as it was rather than blanking a working
     /// screen; the failure is logged so it can be seen.
-    /// Access decisions for `kind_key` (a [`CatalogueEntry::plural`]), reviewed against
-    /// the kind's own API group. Reviewing with an empty group denies every grouped kind,
-    /// which reads as "you cannot read Deployments" on a cluster that allows it.
+    /// Access decisions for `kind_key` (a curated key or a served plural), reviewed against
+    /// the kind's own API group and resolved plural. Reviewing with an empty group denies
+    /// every grouped kind, which reads as "you cannot read Deployments" on a cluster that
+    /// allows it.
     pub async fn permissions_for_kind(&self, kind_key: &str) -> openkite_ui::access::Permissions {
         let Live::Connected(engine) = self else {
             return openkite_ui::access::Permissions::default();
         };
-        let group = engine
-            .catalogue()
-            .await
-            .ok()
-            .and_then(|snapshot| {
-                snapshot
-                    .catalogue
-                    .entries
-                    .iter()
-                    .find(|entry| entry.plural == kind_key)
-                    .map(|entry| entry.group.clone())
+        let Some(entry) =
+            engine.catalogue().await.ok().and_then(|snapshot| {
+                resolve_entry(&snapshot.catalogue.entries, kind_key, "").cloned()
             })
-            .unwrap_or_default();
-        self.permissions(&group, kind_key, None).await
+        else {
+            return openkite_ui::access::Permissions::default();
+        };
+        self.permissions(&entry.group, &entry.plural, None).await
     }
 
     pub async fn permissions(
@@ -413,24 +412,22 @@ impl Live {
             return Err(ActionFailure::upstream("engine unavailable"));
         };
 
-        let kind = match engine.catalogue().await {
-            Ok(snapshot) => snapshot
-                .catalogue
-                .entries
-                .iter()
-                .find(|entry| entry.group == request.group && entry.plural == request.plural)
-                .map(|entry| entry.kind.clone())
-                .unwrap_or_else(|| crate::actions_api::guess_kind(&request.plural)),
-            Err(_) => crate::actions_api::guess_kind(&request.plural),
+        let entry = engine.catalogue().await.ok().and_then(|snapshot| {
+            resolve_entry(&snapshot.catalogue.entries, &request.plural, &request.group).cloned()
+        });
+        let (group, version, plural, kind) = match entry {
+            Some(entry) => (entry.group, entry.version, entry.plural, entry.kind),
+            None => (
+                request.group.clone(),
+                request.version.clone(),
+                request.plural.clone(),
+                crate::actions_api::guess_kind(&request.plural),
+            ),
         };
 
         let ui_verb = openkite_ui::access::verb_for_action(&request.verb);
         let permissions = self
-            .permissions(
-                &request.group,
-                &request.plural,
-                request.namespace.as_deref(),
-            )
+            .permissions(&group, &plural, request.namespace.as_deref())
             .await;
         if !permissions.allows(ui_verb) {
             let scope = request
@@ -443,22 +440,22 @@ impl Live {
                 verb = request.verb,
                 kind = kind,
                 name = request.name,
-                group = request.group,
-                plural = request.plural,
+                group = group,
+                plural = plural,
                 scope = scope,
             )));
         }
 
         let resource = ApiResource {
-            group: request.group.clone(),
-            version: request.version.clone(),
-            api_version: if request.group.is_empty() {
-                request.version.clone()
+            group: group.clone(),
+            version: version.clone(),
+            api_version: if group.is_empty() {
+                version.clone()
             } else {
-                format!("{}/{}", request.group, request.version)
+                format!("{group}/{version}")
             },
             kind: kind.clone(),
-            plural: request.plural.clone(),
+            plural: plural.clone(),
         };
         let actions = Actions::new(engine.client());
 
@@ -556,11 +553,8 @@ impl Live {
         let snapshot = engine.catalogue().await.map_err(|error| {
             DetailFailure::upstream(format!("catalogue discovery failed: {error}"))
         })?;
-        let Some(entry) = snapshot.catalogue.entries.iter().find(|entry| {
-            let matches_kind = entry.plural.eq_ignore_ascii_case(&request.kind)
-                || entry.kind.eq_ignore_ascii_case(&request.kind);
-            matches_kind && (request.group.is_empty() || entry.group == request.group)
-        }) else {
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, &request.kind, &request.group)
+        else {
             return Err(DetailFailure::bad_request(format!(
                 "unknown kind: {}",
                 request.kind
@@ -729,12 +723,7 @@ impl Live {
             }
         };
 
-        let Some(entry) = snapshot
-            .catalogue
-            .entries
-            .iter()
-            .find(|entry| entry.plural == kind_key)
-        else {
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, kind_key, "") else {
             return KindRows {
                 rows: Vec::new(),
                 columns: Vec::new(),
@@ -813,12 +802,7 @@ impl Live {
             }
         };
 
-        let Some(entry) = snapshot
-            .catalogue
-            .entries
-            .iter()
-            .find(|entry| entry.plural == plural)
-        else {
+        let Some(entry) = resolve_entry(&snapshot.catalogue.entries, plural, "") else {
             return ObjectsFound {
                 objects: Vec::new(),
                 degraded: Some(format!("unknown kind: {plural}")),
@@ -1752,11 +1736,10 @@ fn aggregated_event_rows(events: &[Event]) -> Vec<openkite_ui::inspector::Event>
                 return None;
             };
             Some(openkite_ui::inspector::Event {
-                kind: if status.type_.as_deref() == Some("Warning") {
-                    "Warning"
-                } else {
-                    "Normal"
-                },
+                kind: status
+                    .type_
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or_else(|| "Normal".to_owned()),
                 reason: status.reason.unwrap_or_default(),
                 message: status.message.unwrap_or_default(),
                 age: age_of_millis(status.last_seen),
@@ -2053,20 +2036,82 @@ fn namespace_counts(namespaces: &[Namespace], pods: &[Pod]) -> Vec<(String, usiz
         .collect()
 }
 
-/// Sidebar rows for a discovered catalogue: a kind served at several versions is one row.
-fn nav_kinds(entries: &[CatalogueEntry]) -> Vec<CatalogueKind> {
-    let mut seen = std::collections::HashSet::new();
-    let mut kinds = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Some(kind) = CatalogueKind::from_served(&entry.group, &entry.kind, &entry.plural)
-        else {
-            continue;
-        };
-        if seen.insert(kind.key.clone()) {
-            kinds.push(kind);
-        }
+/// Deterministic preference for a served API version: stable beats beta beats alpha, then
+/// the newer major and higher prerelease ordinal win. Unknown shapes rank lowest.
+fn version_rank(version: &str) -> (u32, u32, u32) {
+    let Some(rest) = version.strip_prefix('v') else {
+        return (0, 0, 0);
+    };
+    let split = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let (major, suffix) = rest.split_at(split);
+    let Ok(major) = major.parse::<u32>() else {
+        return (0, 0, 0);
+    };
+    if suffix.is_empty() {
+        return (3, major, 0);
     }
-    kinds
+    if let Some(minor) = suffix.strip_prefix("beta") {
+        return (2, major, minor.parse().unwrap_or(0));
+    }
+    if let Some(minor) = suffix.strip_prefix("alpha") {
+        return (1, major, minor.parse().unwrap_or(0));
+    }
+    (0, 0, 0)
+}
+
+fn pick_preferred<'a>(
+    entries: impl Iterator<Item = &'a CatalogueEntry>,
+) -> Option<&'a CatalogueEntry> {
+    entries.min_by(|a, b| {
+        version_rank(&b.version)
+            .cmp(&version_rank(&a.version))
+            .then_with(|| a.version.cmp(&b.version))
+    })
+}
+
+/// The one canonical mapping from a curated catalogue key to its served discovery entry.
+///
+/// A non-empty `group` narrows the candidates before any preference is applied. A key that is
+/// itself a served plural wins; when curation also names a GVK for that key, the curated GVK is
+/// preferred among plural matches (core `events` over `events.k8s.io`). Short curated keys
+/// (`hpas`, `pvcs`, `pvs`, `crds`) fall through to the GVK map. Every remaining match picks the
+/// preferred API version deterministically.
+pub fn resolve_entry<'a>(
+    entries: &'a [CatalogueEntry],
+    key: &str,
+    group: &str,
+) -> Option<&'a CatalogueEntry> {
+    let curated = openkite_ui::nav::curated_gvk(key);
+    let in_group = |entry_group: &str| group.is_empty() || entry_group == group;
+    let is_plural = |entry: &CatalogueEntry| {
+        entry.plural.eq_ignore_ascii_case(key) && in_group(entry.group.as_str())
+    };
+    if entries.iter().any(&is_plural) {
+        if let Some((curated_group, kind)) = curated {
+            if let Some(entry) = pick_preferred(entries.iter().filter(|entry| {
+                is_plural(entry) && entry.group == curated_group && entry.kind == kind
+            })) {
+                return Some(entry);
+            }
+        }
+        return pick_preferred(entries.iter().filter(|entry| is_plural(entry)));
+    }
+    let (curated_group, kind) = curated?;
+    pick_preferred(entries.iter().filter(|entry| {
+        entry.group == curated_group && entry.kind == kind && in_group(entry.group.as_str())
+    }))
+}
+
+/// Sidebar rows for a discovered catalogue: curated rows only, in curated order, for the
+/// kinds the cluster actually serves. Uncurated kinds never appear.
+fn nav_kinds(entries: &[CatalogueEntry]) -> Vec<CatalogueKind> {
+    CATALOGUE
+        .iter()
+        .filter(|kind| resolve_entry(entries, &kind.key, "").is_some())
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -2111,7 +2156,7 @@ mod tests {
     }
 
     #[test]
-    fn discovered_kinds_dedupe_versions_and_drop_uncurated_rows() {
+    fn discovered_kinds_keep_only_curated_rows() {
         let entries = vec![
             catalogue_entry("apps", "v1", "Deployment", "deployments"),
             catalogue_entry(
@@ -2134,11 +2179,146 @@ mod tests {
         assert_eq!(
             keys,
             ["deployments", "hpas"],
-            "one curated row per kind, in served order; uncurated kinds are dropped"
+            "curated rows only, in catalogue order; the Widget is uncurated"
         );
         assert_eq!(kinds[1].label, "HPA");
         assert_eq!(kinds[1].group, "Config");
         assert_eq!(kinds[1].icon, "scale");
+        assert!(kinds.iter().all(|kind| kind.group != "Other"));
+    }
+
+    #[test]
+    fn short_curated_keys_resolve_to_served_plurals_and_scope() {
+        let mut pv = catalogue_entry("", "v1", "PersistentVolume", "persistentvolumes");
+        pv.namespaced = false;
+        let mut crd = catalogue_entry(
+            "apiextensions.k8s.io",
+            "v1",
+            "CustomResourceDefinition",
+            "customresourcedefinitions",
+        );
+        crd.namespaced = false;
+        let entries = vec![
+            catalogue_entry(
+                "autoscaling",
+                "v1",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry("", "v1", "PersistentVolumeClaim", "persistentvolumeclaims"),
+            pv,
+            crd,
+        ];
+
+        let hpa = resolve_entry(&entries, "hpas", "").expect("hpas resolves");
+        assert_eq!(hpa.plural, "horizontalpodautoscalers");
+        assert_eq!(hpa.group, "autoscaling");
+        assert_eq!(hpa.version, "v2");
+        assert!(hpa.namespaced);
+
+        let pvc = resolve_entry(&entries, "pvcs", "").expect("pvcs resolves");
+        assert_eq!(pvc.plural, "persistentvolumeclaims");
+        assert_eq!(pvc.group, "");
+        assert!(pvc.namespaced);
+
+        let pv = resolve_entry(&entries, "pvs", "").expect("pvs resolves");
+        assert_eq!(pv.plural, "persistentvolumes");
+        assert_eq!(pv.group, "");
+        assert!(!pv.namespaced, "PersistentVolume is cluster-scoped");
+
+        let crd = resolve_entry(&entries, "crds", "").expect("crds resolves");
+        assert_eq!(crd.plural, "customresourcedefinitions");
+        assert_eq!(crd.group, "apiextensions.k8s.io");
+        assert_eq!(crd.version, "v1");
+        assert!(
+            !crd.namespaced,
+            "CustomResourceDefinition is cluster-scoped"
+        );
+    }
+
+    #[test]
+    fn preferred_api_version_is_deterministic() {
+        let entries = vec![
+            catalogue_entry(
+                "autoscaling",
+                "v1",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2beta2",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+            catalogue_entry(
+                "autoscaling",
+                "v2beta1",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+            ),
+        ];
+        assert_eq!(
+            resolve_entry(&entries, "hpas", "").map(|entry| entry.version.as_str()),
+            Some("v2")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "horizontalpodautoscalers", "")
+                .map(|entry| entry.version.as_str()),
+            Some("v2")
+        );
+    }
+
+    #[test]
+    fn group_qualifier_narrows_plural_collisions_before_preference() {
+        let entries = vec![
+            catalogue_entry("", "v1", "Event", "events"),
+            catalogue_entry("events.k8s.io", "v1", "Event", "events"),
+            catalogue_entry("", "v1", "Pod", "pods"),
+            catalogue_entry("metrics.k8s.io", "v1beta1", "PodMetrics", "pods"),
+            catalogue_entry("networking.istio.io", "v1alpha3", "Gateway", "gateways"),
+            catalogue_entry("gateway.networking.k8s.io", "v1", "Gateway", "gateways"),
+        ];
+
+        assert_eq!(
+            resolve_entry(&entries, "events", "").map(|entry| entry.group.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "events", "events.k8s.io").map(|entry| entry.group.as_str()),
+            Some("events.k8s.io")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "pods", "").map(|entry| entry.group.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "pods", "metrics.k8s.io").map(|entry| entry.kind.as_str()),
+            Some("PodMetrics")
+        );
+        assert_eq!(
+            resolve_entry(&entries, "gateways", "").map(|entry| entry.group.as_str()),
+            Some("gateway.networking.k8s.io"),
+            "without a group qualifier the preferred version wins"
+        );
+        assert_eq!(
+            resolve_entry(&entries, "gateways", "networking.istio.io")
+                .map(|entry| entry.group.as_str()),
+            Some("networking.istio.io"),
+            "an explicit group narrows candidates before version preference"
+        );
     }
 
     #[test]
@@ -2211,6 +2391,40 @@ mod tests {
         assert_eq!(rows[0].kind, "Warning");
         assert_eq!(rows[0].span, "2m", "first to last observation");
         assert_eq!(rows[0].age, "0s");
+    }
+
+    #[test]
+    fn non_warning_event_severity_survives_aggregation() {
+        let now = openkite_engine::events::now_millis();
+        let at = Time(
+            k8s_openapi::jiff::Timestamp::from_millisecond((now - 10_000) as i64)
+                .expect("timestamp"),
+        );
+        let events = vec![Event {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some("api-1.err".to_owned()),
+                namespace: Some("demo".to_owned()),
+                uid: Some("ev-error".to_owned()),
+                ..Default::default()
+            },
+            type_: Some("Error".to_owned()),
+            reason: Some("Failed".to_owned()),
+            message: Some("Failed to pull image".to_owned()),
+            count: Some(1),
+            involved_object: k8s_openapi::api::core::v1::ObjectReference {
+                kind: Some("Pod".to_owned()),
+                name: Some("api-1".to_owned()),
+                namespace: Some("demo".to_owned()),
+                uid: Some("pod-uid".to_owned()),
+                ..Default::default()
+            },
+            first_timestamp: Some(at.clone()),
+            last_timestamp: Some(at),
+            ..Event::default()
+        }];
+        let rows = aggregated_event_rows(&events);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "Error");
     }
 
     #[test]

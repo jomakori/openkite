@@ -1,7 +1,7 @@
 //! Render proof for the shell: the markup a browser receives, not just a compile.
 
 use dioxus::prelude::*;
-use openkite_ui::nav::{coverage_gaps, CATALOGUE};
+use openkite_ui::nav::{coverage_gaps, entry_path, CATALOGUE};
 use openkite_ui::{AppShell, AppShellProps, Connection, Counts, SearchOrb};
 
 fn render(active: &str, counts: Counts) -> String {
@@ -132,9 +132,8 @@ fn shell_renders_one_nav_item_per_catalogue_kind() {
     for kind in CATALOGUE {
         assert!(
             html.contains(&format!(
-                "class=\"nav-item\" href=\"/{}/{}\"",
-                kind.group.to_lowercase().replace(' ', "-"),
-                kind.key.as_ref()
+                "class=\"nav-item\" href=\"{}\"",
+                entry_path(kind.group, kind.key.as_ref())
             )),
             "missing nav item for {}",
             kind.key.as_ref()

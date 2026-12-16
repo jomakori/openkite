@@ -3,8 +3,8 @@
 use dioxus::prelude::*;
 use openkite_ui::detail::DetailReply;
 use openkite_ui::inspector::{
-    action_bar, tabs_for, Container, Detail, DetailState, Event, InspectorData, InspectorState,
-    Manifest, MetricCard, ResourceLink, SchemaNode, Tab,
+    action_bar, tabs_for, Container, Detail, DetailState, Event, EventLink, EventSummary,
+    InspectorData, InspectorState, Manifest, MetricCard, ResourceLink, SchemaNode, Tab,
 };
 use openkite_ui::inspector_view::Inspector;
 use openkite_ui::nav::CATALOGUE;
@@ -16,6 +16,8 @@ struct HarnessProps {
     kind_label: String,
     state: InspectorState,
     data: InspectorData,
+    event: Option<EventSummary>,
+    event_link: Option<EventLink>,
 }
 
 #[allow(non_snake_case)]
@@ -36,6 +38,8 @@ fn Harness(props: HarnessProps) -> Element {
             on_tab,
             on_action,
             on_goto,
+            event: props.event.clone(),
+            event_link: props.event_link.clone(),
         }
     }
 }
@@ -48,6 +52,26 @@ fn render(kind: &str, state: InspectorState, data: InspectorData) -> String {
             kind_label: "Pod".to_string(),
             state,
             data,
+            event: None,
+            event_link: None,
+        },
+    );
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+fn render_event(event: EventSummary, event_link: Option<EventLink>) -> String {
+    let mut state = InspectorState::default();
+    state.open(&event.row);
+    let mut dom = VirtualDom::new_with_props(
+        Harness,
+        HarnessProps {
+            kind: "events".to_string(),
+            kind_label: "Event".to_string(),
+            state,
+            data: InspectorData::default(),
+            event: Some(event),
+            event_link,
         },
     );
     dom.rebuild_in_place();
@@ -59,6 +83,22 @@ fn open_on(kind: &str, tab: Tab) -> InspectorState {
     state.open("pod/prod/api-7d9");
     assert!(state.show_tab(kind, tab), "{kind} has no {tab:?} tab");
     state
+}
+
+/// Force a panel that no kind currently offers a tab for, so its renderer stays covered
+/// for when the server starts returning resource links or CRD schemas.
+fn open_panel(tab: Tab) -> InspectorState {
+    let mut state = InspectorState::default();
+    state.open("crd/prod/widgets");
+    state.tab = tab;
+    state
+}
+
+fn rendered_tab_ids(html: &str) -> Vec<&str> {
+    html.split("data-tab=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect()
 }
 
 fn sample_detail() -> Detail {
@@ -81,17 +121,88 @@ fn tab_strip_matches_the_rule_for_every_kind() {
     let state = open_on("pods", Tab::Overview);
     for kind in CATALOGUE.iter() {
         let html = render(kind.key.as_ref(), state.clone(), InspectorData::default());
-        let ids: Vec<&str> = html
-            .split("data-tab=\"")
-            .skip(1)
-            .filter_map(|rest| rest.split('"').next())
-            .collect();
         let expected: Vec<&str> = tabs_for(kind.key.as_ref())
             .into_iter()
             .map(Tab::id)
             .collect();
-        assert_eq!(ids, expected, "tab strip drifted for {}", kind.key.as_ref());
+        assert_eq!(
+            rendered_tab_ids(&html),
+            expected,
+            "tab strip drifted for {}",
+            kind.key.as_ref()
+        );
     }
+}
+
+#[test]
+fn tab_strip_offers_only_tabs_the_kind_can_fill() {
+    let cases: &[(&str, &[&str])] = &[
+        ("nodes", &["overview", "yaml", "events"]),
+        ("namespaces", &["overview", "yaml", "events"]),
+        ("events", &["overview", "yaml", "events"]),
+        (
+            "pods",
+            &["overview", "containers", "metrics", "yaml", "events"],
+        ),
+        ("deployments", &["overview", "yaml", "events"]),
+        ("daemonsets", &["overview", "yaml", "events"]),
+        ("statefulsets", &["overview", "yaml", "events"]),
+        ("replicasets", &["overview", "yaml", "events"]),
+        ("jobs", &["overview", "yaml", "events"]),
+        ("cronjobs", &["overview", "yaml", "events"]),
+        ("configmaps", &["overview", "yaml"]),
+        ("secrets", &["overview", "yaml"]),
+        ("services", &["overview", "yaml", "events"]),
+        ("ingresses", &["overview", "yaml", "events"]),
+        ("hpas", &["overview", "yaml", "events"]),
+        ("pvcs", &["overview", "yaml", "events"]),
+        ("pvs", &["overview", "yaml", "events"]),
+        ("networkpolicies", &["overview", "yaml"]),
+        ("storageclasses", &["overview", "yaml"]),
+        ("serviceaccounts", &["overview", "yaml"]),
+        ("roles", &["overview", "yaml"]),
+        ("clusterroles", &["overview", "yaml"]),
+        ("rolebindings", &["overview", "yaml"]),
+        ("crds", &["overview", "yaml"]),
+        ("certificates", &["overview", "yaml", "events"]),
+        ("widgets", &["overview", "yaml", "events"]),
+    ];
+    for &(kind, expected) in cases {
+        let html = render(kind, open_on(kind, Tab::Overview), InspectorData::default());
+        assert_eq!(rendered_tab_ids(&html), expected.to_vec(), "{kind}: {html}");
+    }
+}
+
+#[test]
+fn popup_tab_strip_omits_empty_resource_schema_and_event_tabs() {
+    // crds has no server-side resource links or schema yet, so those panels must not
+    // be offered as tabs.
+    for kind in ["crds"] {
+        for tab in [Tab::Overview, Tab::Yaml] {
+            let html = render(kind, open_on(kind, tab), InspectorData::default());
+            assert!(
+                !html.contains("data-tab=\"resources\""),
+                "{kind} offered Resources: {html}"
+            );
+            assert!(
+                !html.contains("data-tab=\"schema\""),
+                "{kind} offered Schema: {html}"
+            );
+            assert!(
+                !html.contains("insp-tab-resources") && !html.contains("insp-tab-schema"),
+                "{kind} rendered a Resources/Schema tab id: {html}"
+            );
+        }
+    }
+
+    let html = render(
+        "configmaps",
+        open_on("configmaps", Tab::Overview),
+        InspectorData::default(),
+    );
+    assert!(!html.contains("data-tab=\"events\""), "{html}");
+    assert!(!html.contains("insp-tab-events"), "{html}");
+    assert!(html.contains("data-tab=\"yaml\""), "{html}");
 }
 
 #[test]
@@ -335,7 +446,7 @@ fn resource_links_are_followable() {
         }],
         ..InspectorData::default()
     };
-    let html = render("crds", open_on("crds", Tab::Resources), data);
+    let html = render("crds", open_panel(Tab::Resources), data);
     assert!(html.contains("data-goto=\"deployment/prod/api\""), "{html}");
     assert!(html.contains("Deployment/api"), "{html}");
 }
@@ -345,7 +456,7 @@ fn events_panel_marks_warnings() {
     let data = InspectorData {
         events: vec![
             Event {
-                kind: "Normal",
+                kind: "Normal".to_string(),
                 reason: "Scheduled".to_string(),
                 message: "Assigned to node-a".to_string(),
                 age: "2m".to_string(),
@@ -353,7 +464,7 @@ fn events_panel_marks_warnings() {
                 span: String::new(),
             },
             Event {
-                kind: "Warning",
+                kind: "Warning".to_string(),
                 reason: "BackOff".to_string(),
                 message: "Back-off restarting failed container".to_string(),
                 age: "40s".to_string(),
@@ -373,11 +484,7 @@ fn events_panel_marks_warnings() {
 
 #[test]
 fn schema_panel_falls_back_to_one_field() {
-    let html = render(
-        "crds",
-        open_on("crds", Tab::Schema),
-        InspectorData::default(),
-    );
+    let html = render("crds", open_panel(Tab::Schema), InspectorData::default());
     assert_eq!(html.matches("class=\"schema-row\"").count(), 1, "{html}");
     assert!(html.contains("No schema published"), "{html}");
 }
@@ -389,7 +496,7 @@ fn nested_schema_rows_indent_by_depth() {
             .with_children(vec![SchemaNode::new("replicas", "integer", "Pod count")])],
         ..InspectorData::default()
     };
-    let html = render("crds", open_on("crds", Tab::Schema), data);
+    let html = render("crds", open_panel(Tab::Schema), data);
     assert!(html.contains("data-depth=\"0\""), "{html}");
     assert!(html.contains("data-depth=\"1\""), "{html}");
     assert!(html.contains("Pod count"), "{html}");
@@ -411,4 +518,42 @@ fn the_scrim_is_never_shown_by_markup() {
     let html = render("pods", InspectorState::default(), InspectorData::default());
     assert!(html.contains("class=\"inspector-scrim\""), "{html}");
     assert!(!html.contains("inspector-scrim show"), "{html}");
+}
+
+#[test]
+fn event_inspector_shows_event_fields_without_tabs_or_actions() {
+    let html = render_event(
+        EventSummary {
+            row: "event/default/abc".to_string(),
+            severity: "Error".to_string(),
+            reason: "Failed".to_string(),
+            message: "Failed to pull image".to_string(),
+            involved_kind: "Pod".to_string(),
+            involved_name: "api-0".to_string(),
+            involved_namespace: "prod".to_string(),
+            namespace: "prod".to_string(),
+            count: 3,
+            last_seen: Some(1_800_000_000_000),
+            age: "5m".to_string(),
+        },
+        Some(EventLink {
+            label: "Pod/api-0".to_string(),
+            href: "/workloads/pods?select=prod/api-0".to_string(),
+        }),
+    );
+    assert!(html.contains("data-panel=\"event\""), "{html}");
+    assert!(html.contains("class=\"pill danger\""), "{html}");
+    assert!(html.contains("Error"), "{html}");
+    assert!(html.contains("Failed to pull image"), "{html}");
+    assert!(html.contains("Pod/api-0"), "{html}");
+    assert!(
+        html.contains("data-goto=\"/workloads/pods?select=prod/api-0\""),
+        "{html}"
+    );
+    assert!(html.contains("5m"), "{html}");
+    assert!(!html.contains("insp-tabs"), "{html}");
+    assert!(!html.contains("insp-tab-containers"), "{html}");
+    assert!(!html.contains("qa-row"), "{html}");
+    assert!(!html.contains("data-part=\"delete\""), "{html}");
+    assert!(!html.contains("data-menu=\"actions\""), "{html}");
 }

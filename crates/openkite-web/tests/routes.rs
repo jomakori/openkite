@@ -216,6 +216,31 @@ async fn events_renders_the_console_shell() {
 }
 
 #[tokio::test]
+async fn cluster_events_serves_the_events_view() {
+    let response = test_router()
+        .oneshot(
+            Request::get("/cluster/events")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("<h1>Events</h1>"), "{body}");
+    assert!(
+        body.contains("id=\"openkite-table\""),
+        "the route must embed the events table payload: {body}"
+    );
+    assert!(
+        body.contains("No events in the last 15 minutes"),
+        "the events payload states the empty aggregation window: {body}"
+    );
+}
+
+#[tokio::test]
 async fn favicon_serves_the_brand_mark() {
     let response = test_router()
         .oneshot(
