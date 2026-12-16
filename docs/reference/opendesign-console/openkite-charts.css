@@ -1116,7 +1116,7 @@ display:inline-block;min-width:100%}
 .yaml-hl .y-n{color:#d19a66}
 .yaml-hl .y-b{color:#c678dd}
 .yaml-hl .y-z{color:#7f8a97;font-style:italic}
-.yaml-hl .y-a{color:#e5c07b}
+.yaml-hl .y-a,pre.yaml .y-a{color:#e5c07b}
 .yaml-hl .y-d{color:color-mix(in oklab,var(--terminal-fg) 55%, transparent)}
 .yaml-hl .y-c{color:#7f8a97;font-style:italic}
 pre.yaml .y-q{color:#98c379}
