@@ -743,8 +743,13 @@ mod tests {
             namespace: "prod".to_owned(),
             name: "api-0".to_owned(),
         };
-        let request =
-            detail_request_for(&event_row.id, "events", &[event_row], &[target], &[summary]);
+        let request = detail_request_for(
+            &event_row.id,
+            "events",
+            std::slice::from_ref(&event_row),
+            &[target],
+            &[summary],
+        );
         assert_eq!(request, None, "an event row must never fetch /api/detail");
     }
 
