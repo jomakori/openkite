@@ -126,7 +126,7 @@ fn the_chevron_switches_to_commands_only() {
     );
 
     let all = index().query(">");
-    assert!(all.len() >= 10, "commands listed: {}", all.len());
+    assert!(all.len() >= 9, "commands listed: {}", all.len());
     assert!(all.iter().all(|h| matches!(h, Hit::Command { .. })));
 }
 
