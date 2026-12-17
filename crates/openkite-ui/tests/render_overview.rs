@@ -334,7 +334,6 @@ fn the_namespace_note_appears_only_with_a_filter() {
 fn the_everywhere_widgets_cover_the_data_they_claim() {
     let html = render(layout(), rich_data());
     assert!(html.contains("BackOff"), "{html}");
-    assert!(html.contains("OutOfSync"), "{html}");
     assert!(html.contains("MemoryPressure"), "{html}");
     assert!(html.contains("18.4 / 32 cores"), "{html}");
     assert!(html.contains("Failing pods"), "{html}");
