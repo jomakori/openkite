@@ -290,7 +290,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                                 role: "menuitem",
                                 "data-nav-group": "{group.title}",
                                 span { "{group.title}" }
-                                small { "{group.entries.len()}" }
+                                small { "{group.sidebar_entries().count()}" }
                             }
                         }
                     }
@@ -303,7 +303,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                                 Icon { name: "chevron" }
                             }
                             div { class: "nav-items",
-                                for entry in group.entries.iter() {
+                                for entry in group.sidebar_entries() {
                                     NavItem {
                                         key: "{entry.path}",
                                         entry: entry.clone(),
