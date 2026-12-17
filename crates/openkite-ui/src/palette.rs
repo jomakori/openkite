@@ -173,12 +173,6 @@ pub const COMMANDS: &[Command] = &[
         keys: "g e",
     },
     Command {
-        id: "argo",
-        title: "Go to Argo CD",
-        hint: "Applications and sync state",
-        keys: "g a",
-    },
-    Command {
         id: "namespaces",
         title: "Go to namespaces",
         hint: "Pick a namespace to filter by",

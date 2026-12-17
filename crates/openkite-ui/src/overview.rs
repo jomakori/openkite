@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::table::Row;
 
-/// The nine board widgets, in their default order.
+/// The eight board widgets, in their default order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum WidgetId {
     Attention,
@@ -18,13 +18,12 @@ pub enum WidgetId {
     Capacity,
     Nodes,
     Health,
-    Argo,
     Events,
 }
 
 impl WidgetId {
     /// Default order, matching the reference board.
-    pub const ALL: [WidgetId; 9] = [
+    pub const ALL: [WidgetId; 8] = [
         WidgetId::Attention,
         WidgetId::Usage,
         WidgetId::Problems,
@@ -32,7 +31,6 @@ impl WidgetId {
         WidgetId::Capacity,
         WidgetId::Nodes,
         WidgetId::Health,
-        WidgetId::Argo,
         WidgetId::Events,
     ];
 
@@ -46,7 +44,6 @@ impl WidgetId {
             WidgetId::Capacity => "capacity",
             WidgetId::Nodes => "nodes",
             WidgetId::Health => "health",
-            WidgetId::Argo => "argo",
             WidgetId::Events => "events",
         }
     }
@@ -64,7 +61,6 @@ impl WidgetId {
             WidgetId::Capacity => "Capacity",
             WidgetId::Nodes => "Nodes",
             WidgetId::Health => "Workload health",
-            WidgetId::Argo => "Argo CD sync",
             WidgetId::Events => "Recent events",
         }
     }
@@ -78,7 +74,6 @@ impl WidgetId {
             WidgetId::Capacity => "Requests against allocatable CPU, memory, pods and storage.",
             WidgetId::Nodes => "Per-node CPU and memory utilisation.",
             WidgetId::Health => "Pods by status and the busiest namespaces.",
-            WidgetId::Argo => "Applications that are out of sync or unhealthy.",
             WidgetId::Events => "Latest cluster events with a warnings filter.",
         }
     }
@@ -98,14 +93,12 @@ impl WidgetId {
                 Interest::Pods,
                 Interest::Deployments,
                 Interest::Nodes,
-                Interest::ArgoApps,
                 Interest::Events,
             ],
             WidgetId::Usage | WidgetId::Problems | WidgetId::Restarts => &[Interest::Pods],
             WidgetId::Capacity => &[],
             WidgetId::Nodes => &[Interest::Nodes],
             WidgetId::Health => &[Interest::Pods, Interest::Namespaces],
-            WidgetId::Argo => &[Interest::ArgoApps],
             WidgetId::Events => &[Interest::Events],
         }
     }
@@ -117,7 +110,6 @@ pub enum Interest {
     Pods,
     Deployments,
     Nodes,
-    ArgoApps,
     Events,
     Namespaces,
 }
@@ -128,7 +120,6 @@ impl Interest {
             Interest::Pods => "pods",
             Interest::Deployments => "deployments",
             Interest::Nodes => "nodes",
-            Interest::ArgoApps => "argoapps",
             Interest::Events => "events",
             Interest::Namespaces => "namespaces",
         }
@@ -575,7 +566,6 @@ pub struct OverviewData {
     pub problems: Vec<ProblemRow>,
     pub restarts: Vec<ProblemRow>,
     pub nodes: Vec<NodeRow>,
-    pub argo: Vec<ArgoRow>,
     pub events: Vec<EventRow>,
     pub namespaces: Vec<(String, usize)>,
     pub capacity: Vec<CapacityGauge>,
@@ -592,14 +582,6 @@ pub struct NodeRow {
     pub mem_pct: u8,
     pub note: String,
     pub degraded: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ArgoRow {
-    pub id: String,
-    pub name: String,
-    pub sync: String,
-    pub health: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -628,7 +610,6 @@ pub struct Attention {
     pub restarts: usize,
     pub degraded: usize,
     pub nodes: usize,
-    pub argo: usize,
     pub warnings: usize,
 }
 
@@ -655,11 +636,6 @@ impl OverviewData {
                 .count(),
             degraded: self.nodes.iter().filter(|n| n.degraded).count(),
             nodes: self.nodes.iter().filter(|n| n.degraded).count(),
-            argo: self
-                .argo
-                .iter()
-                .filter(|a| a.sync != "Synced" || a.health != "Healthy")
-                .count(),
             warnings: self.events.iter().filter(|e| e.kind == "Warning").count(),
         }
     }

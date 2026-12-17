@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 
 use openkite_ui::metrics::{MetricSource, MetricsView, Series, Threshold};
 use openkite_ui::overview::{
-    ArgoRow, Attention, CapacityGauge, EventRow, Group, Lane, NodeRow, OverviewData,
-    OverviewLayout, ProblemRow, Size, WidgetId,
+    Attention, CapacityGauge, EventRow, Group, Lane, NodeRow, OverviewData, OverviewLayout,
+    ProblemRow, Size, WidgetId,
 };
 
 /// Serializable mirror of [`WidgetId`]. `Unknown` absorbs any tag this build does not
@@ -35,7 +35,6 @@ pub enum WidgetIdWire {
     Capacity,
     Nodes,
     Health,
-    Argo,
     Events,
     #[serde(other)]
     Unknown,
@@ -52,7 +51,6 @@ impl WidgetIdWire {
             WidgetIdWire::Capacity => "capacity",
             WidgetIdWire::Nodes => "nodes",
             WidgetIdWire::Health => "health",
-            WidgetIdWire::Argo => "argo",
             WidgetIdWire::Events => "events",
             WidgetIdWire::Unknown => "unknown",
         }
@@ -69,7 +67,6 @@ impl From<WidgetId> for WidgetIdWire {
             WidgetId::Capacity => WidgetIdWire::Capacity,
             WidgetId::Nodes => WidgetIdWire::Nodes,
             WidgetId::Health => WidgetIdWire::Health,
-            WidgetId::Argo => WidgetIdWire::Argo,
             WidgetId::Events => WidgetIdWire::Events,
         }
     }
@@ -87,7 +84,6 @@ fn to_widget_id(wire: WidgetIdWire) -> Option<WidgetId> {
         WidgetIdWire::Capacity => Some(WidgetId::Capacity),
         WidgetIdWire::Nodes => Some(WidgetId::Nodes),
         WidgetIdWire::Health => Some(WidgetId::Health),
-        WidgetIdWire::Argo => Some(WidgetId::Argo),
         WidgetIdWire::Events => Some(WidgetId::Events),
         WidgetIdWire::Unknown => None,
     }
@@ -213,7 +209,6 @@ pub struct AttentionWire {
     pub restarts: usize,
     pub degraded: usize,
     pub nodes: usize,
-    pub argo: usize,
     pub warnings: usize,
 }
 
@@ -225,7 +220,6 @@ impl From<&Attention> for AttentionWire {
             restarts: attention.restarts,
             degraded: attention.degraded,
             nodes: attention.nodes,
-            argo: attention.argo,
             warnings: attention.warnings,
         }
     }
@@ -239,7 +233,6 @@ impl From<AttentionWire> for Attention {
             restarts: wire.restarts,
             degraded: wire.degraded,
             nodes: wire.nodes,
-            argo: wire.argo,
             warnings: wire.warnings,
         }
     }
@@ -312,37 +305,6 @@ impl From<NodeRowWire> for NodeRow {
             mem_pct: wire.mem_pct,
             note: wire.note,
             degraded: wire.degraded,
-        }
-    }
-}
-
-/// Serializable mirror of [`ArgoRow`].
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct ArgoRowWire {
-    pub id: String,
-    pub name: String,
-    pub sync: String,
-    pub health: String,
-}
-
-impl From<&ArgoRow> for ArgoRowWire {
-    fn from(row: &ArgoRow) -> Self {
-        ArgoRowWire {
-            id: row.id.clone(),
-            name: row.name.clone(),
-            sync: row.sync.clone(),
-            health: row.health.clone(),
-        }
-    }
-}
-
-impl From<ArgoRowWire> for ArgoRow {
-    fn from(wire: ArgoRowWire) -> Self {
-        ArgoRow {
-            id: wire.id,
-            name: wire.name,
-            sync: wire.sync,
-            health: wire.health,
         }
     }
 }
@@ -537,7 +499,6 @@ pub struct OverviewWire {
     pub problems: Vec<ProblemRowWire>,
     pub restarts: Vec<ProblemRowWire>,
     pub nodes: Vec<NodeRowWire>,
-    pub argo: Vec<ArgoRowWire>,
     pub events: Vec<EventRowWire>,
     pub namespaces: Vec<(String, usize)>,
     pub capacity: Vec<CapacityGaugeWire>,
@@ -555,7 +516,6 @@ impl From<&OverviewData> for OverviewWire {
             problems: data.problems.iter().map(ProblemRowWire::from).collect(),
             restarts: data.restarts.iter().map(ProblemRowWire::from).collect(),
             nodes: data.nodes.iter().map(NodeRowWire::from).collect(),
-            argo: data.argo.iter().map(ArgoRowWire::from).collect(),
             events: data.events.iter().map(EventRowWire::from).collect(),
             namespaces: data.namespaces.clone(),
             capacity: data.capacity.iter().map(CapacityGaugeWire::from).collect(),
@@ -575,7 +535,6 @@ impl From<OverviewWire> for OverviewData {
             problems: wire.problems.into_iter().map(ProblemRow::from).collect(),
             restarts: wire.restarts.into_iter().map(ProblemRow::from).collect(),
             nodes: wire.nodes.into_iter().map(NodeRow::from).collect(),
-            argo: wire.argo.into_iter().map(ArgoRow::from).collect(),
             events: wire.events.into_iter().map(EventRow::from).collect(),
             namespaces: wire.namespaces,
             capacity: wire.capacity.into_iter().map(CapacityGauge::from).collect(),
@@ -716,12 +675,6 @@ mod tests {
                 note: "ok".to_owned(),
                 degraded: true,
             }],
-            argo: vec![ArgoRow {
-                id: "app-1".to_owned(),
-                name: "app-1".to_owned(),
-                sync: "OutOfSync".to_owned(),
-                health: "Degraded".to_owned(),
-            }],
             events: vec![EventRow {
                 target: Some("pod-1".to_owned()),
                 kind: "Warning".to_owned(),
@@ -752,7 +705,7 @@ mod tests {
     fn fixture_layout() -> OverviewLayout {
         let mut layout = OverviewLayout::default();
         layout.sizes.insert(WidgetId::Nodes, Size::Full);
-        layout.lanes.insert(WidgetId::Argo, Lane::Right);
+        layout.lanes.insert(WidgetId::Problems, Lane::Right);
         layout.hidden.push(WidgetId::Health);
         layout.threshold = 5;
         layout.editing = true;
@@ -771,7 +724,6 @@ mod tests {
         assert_eq!(restored.problems, data.problems);
         assert_eq!(restored.restarts, data.restarts);
         assert_eq!(restored.nodes, data.nodes);
-        assert_eq!(restored.argo, data.argo);
         assert_eq!(restored.events, data.events);
         assert_eq!(restored.namespaces, data.namespaces);
         assert_eq!(restored.capacity, data.capacity);
@@ -863,7 +815,7 @@ mod tests {
         let full = Group::Full(WidgetId::Usage);
         let band = Group::Band {
             left: vec![WidgetId::Nodes],
-            right: vec![WidgetId::Argo, WidgetId::Health],
+            right: vec![WidgetId::Events, WidgetId::Health],
         };
 
         for group in [full, band] {

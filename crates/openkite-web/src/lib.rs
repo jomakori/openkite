@@ -1060,7 +1060,7 @@ mod server {
                 openkite_ui::overview::Size::Full,
             );
             layout.lanes.insert(
-                openkite_ui::overview::WidgetId::Argo,
+                openkite_ui::overview::WidgetId::Nodes,
                 openkite_ui::overview::Lane::Right,
             );
             layout.threshold = 5;

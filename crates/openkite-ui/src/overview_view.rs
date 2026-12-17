@@ -259,7 +259,6 @@ fn body(
         WidgetId::Capacity => capacity(data),
         WidgetId::Nodes => nodes(data, action),
         WidgetId::Health => health(data, action),
-        WidgetId::Argo => argo(data, action),
         WidgetId::Events => events(data, action),
     }
 }
@@ -298,7 +297,6 @@ fn attention(data: &OverviewData, action: EventHandler<BoardAction>) -> Element 
                     {tile(att.restarts, "Restarts ≥ 3", "warn", "restarts", action)}
                     {tile(att.degraded, "Degraded workloads", "danger", "degraded", action)}
                     {tile(att.nodes, "Nodes not ready", "warn", "nodes", action)}
-                    {tile(att.argo, "Apps out of sync", "warn", "argo", action)}
                     {tile(att.warnings, "Warning events", "warn", "warnings", action)}
                 }
             },
@@ -316,7 +314,6 @@ fn attention_kind(act: &str) -> Option<&'static str> {
         "degraded" => Some("deployments"),
         "warnings" => Some("events"),
         "nodes" => Some("nodes"),
-        "argo" => Some("applications"),
         _ => None,
     }
 }
@@ -793,46 +790,6 @@ fn health(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
     }
 }
 
-fn argo(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
-    let bad: Vec<_> = data
-        .argo
-        .iter()
-        .filter(|a| a.sync != "Synced" || a.health != "Healthy")
-        .cloned()
-        .collect();
-    let head = Some(rsx! {
-        span { class: "muted-note", "{data.argo.len() - bad.len()} of {data.argo.len()} healthy" }
-    });
-    if bad.is_empty() {
-        return panel(
-            WidgetId::Argo,
-            head,
-            all_clear("All applications are synced and healthy"),
-        );
-    }
-    rsx! {
-        {panel(
-            WidgetId::Argo,
-            head,
-            rsx! {
-                div { class: "prob-list",
-                    for app in bad {
-                        button {
-                            r#type: "button",
-                            class: "prob-row",
-                            "data-goto": "{app.id}",
-                            onclick: move |_| action.call(BoardAction::Goto(app.id.clone())),
-                            span { class: "pill warn", "{app.sync}" }
-                            span { class: "mono", "{app.name}" }
-                            span { class: "pill warn", "{app.health}" }
-                        }
-                    }
-                }
-            },
-        )}
-    }
-}
-
 fn events(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
     let head = Some(rsx! {
         div { class: "chip-row",
@@ -894,7 +851,6 @@ mod tests {
         assert_eq!(attention_kind("degraded"), Some("deployments"));
         assert_eq!(attention_kind("warnings"), Some("events"));
         assert_eq!(attention_kind("nodes"), Some("nodes"));
-        assert_eq!(attention_kind("argo"), Some("applications"));
         assert_eq!(attention_kind("unknown-key"), None);
     }
 }

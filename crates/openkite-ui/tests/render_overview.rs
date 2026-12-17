@@ -2,8 +2,8 @@
 
 use dioxus::prelude::*;
 use openkite_ui::overview::{
-    ArgoRow, BoardAction, CapacityGauge, EventRow, Interest, Lane, NodeRow, OverviewData,
-    OverviewLayout, Size, WidgetId,
+    BoardAction, CapacityGauge, EventRow, Interest, Lane, NodeRow, OverviewData, OverviewLayout,
+    Size, WidgetId,
 };
 use openkite_ui::overview_view::Overview;
 
@@ -54,20 +54,6 @@ fn rich_data() -> OverviewData {
             mem_pct: 91,
             note: "MemoryPressure".to_string(),
             degraded: true,
-        },
-    ];
-    d.argo = vec![
-        ArgoRow {
-            id: "argo/web".to_string(),
-            name: "web".to_string(),
-            sync: "Synced".to_string(),
-            health: "Healthy".to_string(),
-        },
-        ArgoRow {
-            id: "argo/api".to_string(),
-            name: "api".to_string(),
-            sync: "OutOfSync".to_string(),
-            health: "Degraded".to_string(),
         },
     ];
     d.events = vec![EventRow {
@@ -191,7 +177,6 @@ fn hiding_every_row_widget_leaves_only_capacity() {
         WidgetId::Restarts,
         WidgetId::Nodes,
         WidgetId::Health,
-        WidgetId::Argo,
         WidgetId::Events,
     ] {
         layout.hide(id);
@@ -283,7 +268,7 @@ fn reset_keeps_edit_mode_but_restores_the_defaults() {
 #[test]
 fn customize_toggles_the_edit_bar_and_the_tray() {
     let mut layout = layout();
-    layout.hide(WidgetId::Argo);
+    layout.hide(WidgetId::Health);
     let idle = render(layout.clone(), rich_data());
     assert!(!idle.contains("ov-edit-bar"), "{idle}");
     assert!(!idle.contains("ov-tray"), "{idle}");
@@ -293,7 +278,7 @@ fn customize_toggles_the_edit_bar_and_the_tray() {
     assert!(editing.contains("ov-edit-bar"), "{editing}");
     assert!(editing.contains("data-ovw=\"hide\""), "{editing}");
     assert!(editing.contains("data-ovw=\"add\""), "{editing}");
-    assert!(editing.contains("data-id=\"argo\""), "{editing}");
+    assert!(editing.contains("data-id=\"health\""), "{editing}");
 }
 
 #[test]

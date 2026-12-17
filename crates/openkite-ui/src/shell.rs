@@ -414,13 +414,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         Icon { name: "workloads" }
                         span { "Workloads" }
                     }
-                    // Argo CD Applications are a custom resource now, so the tab is a shortcut
-                    // into the kind page the sidebar links to, not a route of their own.
-                    a { class: tab_class(active_path == APPLICATIONS_PATH, " argo"), href: APPLICATIONS_PATH,
-                        Icon { name: "argo" }
-                        span { "Argo CD" }
-                    }
-                    // The mockup's third tab is the dock switch, not a route: tapping it opens the
+                    // The second tab is the dock switch, not a route: tapping it opens the
                     // dock and tapping it again minimises, which is the only close a phone has.
                     button {
                         class: tab_class(crate::dock_target::DOCK_OPEN(), ""),
@@ -540,14 +534,10 @@ fn navigate(href: &str) {
     });
 }
 
-/// True on the views the Workloads tab stands for; every other non-Argo view is Overview.
+/// True on the views the Workloads tab stands for.
 fn is_workloads(active_path: &str) -> bool {
     active_path == "/table" || active_path.starts_with("/workloads")
 }
-
-/// The mobile tab's target: the Argo CD Applications kind page, which the sidebar reaches
-/// through the same catalogue path (`nav::entry_path`). A test keeps the two in step.
-const APPLICATIONS_PATH: &str = "/custom-resources/applications";
 
 /// Class for one mobile tab: `bottom-tab` plus `active` when it names the current view.
 fn tab_class(active: bool, extra: &str) -> String {
@@ -564,22 +554,12 @@ mod tests {
 
     #[test]
     fn only_the_open_view_tab_is_active() {
-        assert_eq!(tab_class(true, " argo"), "bottom-tab active argo");
+        assert_eq!(tab_class(true, ""), "bottom-tab active");
         assert_eq!(tab_class(false, ""), "bottom-tab");
         assert!(is_workloads("/workloads/pods"));
         assert!(is_workloads("/table"));
         assert!(!is_workloads("/overview"));
         assert!(!is_workloads("/cluster/events"));
-        assert!(!is_workloads(APPLICATIONS_PATH));
-    }
-
-    #[test]
-    fn the_argo_tab_targets_the_applications_kind_page() {
-        assert_eq!(
-            APPLICATIONS_PATH,
-            crate::nav::entry_path("Custom Resources", "applications"),
-            "the mobile tab drifted from the sidebar's catalogue path"
-        );
     }
 
     #[test]
