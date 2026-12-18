@@ -15,5 +15,5 @@ pub fn namespace_filter() -> Option<String> {
 
 /// Replaces the shared namespace selection.
 pub fn set_namespace_filter(namespace: Option<String>) {
-    NAMESPACE_FILTER.set(namespace);
+    NAMESPACE_FILTER.signal().set(namespace);
 }
