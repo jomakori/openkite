@@ -133,8 +133,11 @@ fn shell_renders_one_nav_item_per_sidebar_catalogue_kind() {
         .iter()
         .flat_map(|g| g.sidebar_entries())
     {
+        // The active row carries the `active` class, so accept either form of the row class.
+        let plain = format!("class=\"nav-item\" href=\"{}\"", entry.path);
+        let active = format!("class=\"nav-item active\" href=\"{}\"", entry.path);
         assert!(
-            html.contains(&format!("class=\"nav-item\" href=\"{}\"", entry.path)),
+            html.contains(&plain) || html.contains(&active),
             "missing nav item for {}",
             entry.path
         );
