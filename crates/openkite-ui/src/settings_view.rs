@@ -61,13 +61,19 @@ pub fn ThemeScope(props: ThemeScopeProps) -> Element {
     let theme = settings.theme(props.system);
     // The appearance selectors key off the document root; keep it in step with the
     // scope so a light preset is not stuck under the server-rendered dark defaults.
-    let root_sync = format!(
-        "const root=document.documentElement;root.dataset.theme={:?};root.dataset.appearance={:?};",
-        theme.id.as_str(),
-        theme.appearance.as_str()
-    );
+    // Props are not reactive, so mirror the resolved theme into a signal the effect reads.
+    let resolved = (theme.id.clone(), theme.appearance);
+    let mut applied = use_signal(|| resolved.clone());
+    if *applied.peek() != resolved {
+        applied.set(resolved);
+    }
     use_effect(move || {
-        let script = root_sync.clone();
+        let (id, appearance) = applied();
+        let script = format!(
+            "const root=document.documentElement;root.dataset.theme={:?};root.dataset.appearance={:?};",
+            id,
+            appearance.as_str()
+        );
         spawn(async move {
             let _ = dioxus::document::eval(&script).await;
         });
