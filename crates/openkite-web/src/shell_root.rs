@@ -12,7 +12,7 @@ use dioxus::prelude::*;
 use openkite_ui::nav::kind_path;
 use openkite_ui::search_sheet::Resource;
 #[cfg(target_arch = "wasm32")]
-use openkite_ui::settings::{Density as SettingsDensity, Preference};
+use openkite_ui::settings::{Density as SettingsDensity, Preference, Theme};
 use openkite_ui::{
     apply, AppShell, Appearance, BoardAction, CatalogueKind, NavLayout, Outcome, Overview,
     OverviewData, OverviewLayout, Settings,
@@ -253,6 +253,8 @@ struct SettingsWire {
     theme_light: String,
     theme_dark: String,
     density: String,
+    #[serde(default)]
+    imported: Option<Theme>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -263,6 +265,7 @@ impl SettingsWire {
             theme_light: settings.theme_light.clone(),
             theme_dark: settings.theme_dark.clone(),
             density: settings.density.as_str().to_owned(),
+            imported: settings.imported.clone(),
         }
     }
 
@@ -285,6 +288,7 @@ impl SettingsWire {
             "comfortable" => SettingsDensity::Comfortable,
             _ => settings.density,
         };
+        settings.imported = self.imported;
         settings
     }
 }

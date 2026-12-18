@@ -1072,9 +1072,9 @@ a.bottom-tab{text-decoration:none}
 .metric-back:hover{color:var(--fg);background:color-mix(in oklab,var(--fg) 7%, transparent)}
 .metric-back .icon{width:12px;height:12px;transform:rotate(180deg)}
 @media (pointer:coarse){ .metric-back{width:44px;height:44px;min-width:44px;min-height:44px} }
-.evenc-list{list-style:none;margin:0;padding:0}
-.evenc-list li{display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid color-mix(in oklab,var(--border) 60%, transparent);min-height:48px}
-.evenc-list li:last-child{border-bottom:0}
+.event-list{list-style:none;margin:0;padding:0}
+.event-list li{display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid color-mix(in oklab,var(--border) 60%, transparent);min-height:48px}
+.event-list li:last-child{border-bottom:0}
 .event-text{flex:1;min-width:0;font-size:12px;overflow-wrap:anywhere}
 .event-text .mono{font-family:var(--font-mono);font-size:11.5px}
 .event-age{font-family:var(--font-mono);font-size:11px;color:var(--muted)}
