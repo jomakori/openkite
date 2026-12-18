@@ -726,6 +726,32 @@ pub fn Inspector(props: InspectorProps) -> Element {
                             {icon("trash")}
                             span { "Delete" }
                         }
+                        details { class: "insp-head-more", "data-part": "head-more",
+                            summary {
+                                class: "btn btn-ghost",
+                                aria_label: "More actions for this object",
+                                title: "More actions",
+                                {icon("kebab")}
+                            }
+                            div { class: "insp-head-menu",
+                                button {
+                                    r#type: "button",
+                                    class: "insp-head-item",
+                                    "data-part": "head-copy-name",
+                                    onclick: move |_| on_action.call("copy-name".to_string()),
+                                    {icon("copy")}
+                                    span { "Copy name" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "insp-head-item danger",
+                                    "data-part": "head-delete",
+                                    onclick: move |_| on_action.call("delete".to_string()),
+                                    {icon("trash")}
+                                    span { "Delete" }
+                                }
+                            }
+                        }
                     }
                     button {
                         r#type: "button",

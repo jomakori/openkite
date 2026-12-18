@@ -9,7 +9,9 @@
 //! answer back through the same pane.
 
 use dioxus::prelude::*;
-use openkite_ui::dock_target::{DOCK_OPEN, DOCK_REQUEST, SELECTED_ROW};
+use openkite_ui::dock_target::{
+    DOCK_LOGS_REQUEST, DOCK_OPEN, DOCK_REQUEST, DOCK_TERMINAL_REQUEST, SELECTED_ROW,
+};
 use openkite_ui::logs::{DockAction, DockTab, LogDock, ShellCall};
 use openkite_ui::logs_view::Dock;
 #[cfg(target_arch = "wasm32")]
@@ -121,6 +123,33 @@ pub fn DockLive(props: DockLiveProps) -> Element {
                 }
             }
         });
+    });
+
+    // The inspector's Logs and Shell quick actions ask the dock for a tab through counters:
+    // they live in the page body, the dock in the shell root. Logs opens on that tab without
+    // starting a shell; Shell opens the terminal tab and requests a session like the dock's own
+    // terminal button does.
+    let mut seen_logs_request = use_signal(|| *DOCK_LOGS_REQUEST.peek());
+    use_effect(move || {
+        let request = DOCK_LOGS_REQUEST();
+        if request == seen_logs_request() {
+            return;
+        }
+        seen_logs_request.set(request);
+        let mut dock = dock;
+        let mut state = dock.write();
+        state.open = true;
+        state.apply(DockAction::ShowLogs);
+    });
+    let mut seen_terminal_request = use_signal(|| *DOCK_TERMINAL_REQUEST.peek());
+    use_effect(move || {
+        let request = DOCK_TERMINAL_REQUEST();
+        if request == seen_terminal_request() {
+            return;
+        }
+        seen_terminal_request.set(request);
+        dock.write().apply(DockAction::ShowTerminal);
+        shell_request.set(true);
     });
 
     // Closing the dock or leaving the terminal tab ends the session: a shell pod running with no

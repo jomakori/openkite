@@ -24,3 +24,11 @@ pub static DOCK_REQUEST: GlobalSignal<u32> = Signal::global(|| 0);
 /// Whether the dock is open. The dock owns the state and publishes it here so the mobile Console
 /// tab can show `aria-pressed` and the active style, the way the mockup's bottom tab does.
 pub static DOCK_OPEN: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Counter bumped by the inspector's "Logs" quick action. The dock lives in the shell root, so
+/// the page asks for the tab through a counter instead of a prop.
+pub static DOCK_LOGS_REQUEST: GlobalSignal<u32> = Signal::global(|| 0);
+
+/// Counter bumped by the inspector's "Shell" quick action. Same reason as [`DOCK_LOGS_REQUEST`]:
+/// opening the terminal also needs the dock's shell-creation effect to run.
+pub static DOCK_TERMINAL_REQUEST: GlobalSignal<u32> = Signal::global(|| 0);
