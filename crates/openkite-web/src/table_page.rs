@@ -11,7 +11,9 @@ use openkite_ui::detail::ObjectDetail;
 use openkite_ui::inspector::{
     Detail, DetailState, EventLink, EventSummary, InspectorData, InspectorState, Range, Tab,
 };
-use openkite_ui::{Inspector, Permissions, ResourceTable, Row, TableState};
+use openkite_ui::{
+    namespace_filter, set_namespace_filter, Inspector, Permissions, ResourceTable, Row, TableState,
+};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 
@@ -69,11 +71,43 @@ pub struct TableViewProps {
 
 #[allow(non_snake_case)]
 pub fn TableView(props: TableViewProps) -> Element {
-    let mut state = use_signal(|| props.state.clone());
+    let namespaced = props
+        .rows
+        .iter()
+        .any(|row| row.namespace.as_deref().is_some_and(|ns| !ns.is_empty()));
+    let shared_namespace = namespace_filter();
+    let initial_state = props.state.clone();
+    let mut state = use_signal(move || {
+        let mut initial = initial_state.clone();
+        if namespaced {
+            if let Some(namespace) = shared_namespace.clone() {
+                initial.namespace = Some(namespace);
+            }
+        }
+        initial
+    });
     let mut inspector = use_signal(InspectorState::default);
     let mut scroll_top = use_signal(|| 0.0f64);
 
-    let on_state = use_callback(move |next: TableState| state.set(next));
+    use_effect(move || {
+        if !namespaced {
+            return;
+        }
+        let selected = namespace_filter();
+        if state.peek().namespace != selected {
+            let mut next = state.peek().clone();
+            next.namespace = selected;
+            next.page = 0;
+            state.set(next);
+        }
+    });
+
+    let on_state = use_callback(move |next: TableState| {
+        if namespaced {
+            set_namespace_filter(next.namespace.clone());
+        }
+        state.set(next);
+    });
     let on_scroll = use_callback(move |top: f64| scroll_top.set(top));
 
     // A row click moves the panel to that object. Re-activating the row already on screen

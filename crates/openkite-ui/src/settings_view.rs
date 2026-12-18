@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 
 use crate::settings::{Appearance, Density, Preference, Settings, Theme, SHORTCUTS};
+use crate::shell::NavLayout;
 
 /// Returns focus to the topbar button that opens the sheet.
 const SETTINGS_REFOCUS: &str = "document.querySelector('[data-action=\"settings\"]')?.focus();";
@@ -17,10 +18,19 @@ pub struct SettingsSheetProps {
     pub system: Appearance,
     /// Every theme the picker offers, built-ins first.
     pub themes: Vec<Theme>,
-    /// The text of the Zed import field.
+    /// Text of the Zed import field.
     pub import_text: String,
     /// Why the last import failed, if it did.
     pub import_error: Option<String>,
+    /// Namespaces available to filter, usually derived from the loaded rows.
+    #[props(default)]
+    pub namespaces: Vec<String>,
+    /// The currently selected namespace filter, if any.
+    #[props(default)]
+    pub namespace: Option<String>,
+    /// The current sidebar layout.
+    #[props(default)]
+    pub nav_layout: NavLayout,
     pub on_theme: EventHandler<String>,
     pub on_preference: EventHandler<Preference>,
     pub on_density: EventHandler<Density>,
@@ -28,6 +38,10 @@ pub struct SettingsSheetProps {
     pub on_import: EventHandler<()>,
     pub on_add_kubeconfig: EventHandler<String>,
     pub on_remove_kubeconfig: EventHandler<String>,
+    #[props(default)]
+    pub on_namespace: Option<EventHandler<Option<String>>>,
+    #[props(default)]
+    pub on_nav_layout: Option<EventHandler<NavLayout>>,
     pub on_close: EventHandler<()>,
 }
 
@@ -45,6 +59,19 @@ pub struct ThemeScopeProps {
 pub fn ThemeScope(props: ThemeScopeProps) -> Element {
     let settings = props.settings.clone();
     let theme = settings.theme(props.system);
+    // The appearance selectors key off the document root; keep it in step with the
+    // scope so a light preset is not stuck under the server-rendered dark defaults.
+    let root_sync = format!(
+        "const root=document.documentElement;root.dataset.theme={:?};root.dataset.appearance={:?};",
+        theme.id.as_str(),
+        theme.appearance.as_str()
+    );
+    use_effect(move || {
+        let script = root_sync.clone();
+        spawn(async move {
+            let _ = dioxus::document::eval(&script).await;
+        });
+    });
     rsx! {
         div {
             class: "theme-scope",
@@ -102,6 +129,11 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
         }
     };
     let draft_value = draft();
+    let namespace = props.namespace.clone();
+    let namespaces = props.namespaces.clone();
+    let nav_layout = props.nav_layout;
+    let on_namespace = props.on_namespace;
+    let on_nav_layout = props.on_nav_layout;
     rsx! {
         div { class: "set-scrim", "data-settings": "scrim", onclick: move |_| dismiss(),
             aside {
@@ -129,7 +161,7 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
                         class: "btn ghost icon-only",
                         "aria-label": "Close settings",
                         onclick: move |_| dismiss(),
-                        dangerous_inner_html: icon("x"),
+                        dangerous_inner_html: icon("close"),
                     }
                 }
                 div { class: "pane-body",
@@ -146,6 +178,69 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
                                     "data-preference": "{option.as_str()}",
                                     "aria-pressed": if option == preference { "true" } else { "false" },
                                     onclick: move |_| props.on_preference.call(option),
+                                    "{option.label()}"
+                                }
+                            }
+                        }
+                    }
+
+                    section { class: "set-group set-navigation",
+                        header { class: "set-head",
+                            h3 { "Navigation" }
+                            span { class: "muted", "Namespace scope and sidebar layout" }
+                        }
+                        div { class: "set-row",
+                            div { class: "ns-pill set-ns-pill", "data-settings": "namespace",
+                                svg { class: "icon", "aria-hidden": "true", use { href: "#i-filter" } }
+                                select {
+                                    class: "set-ns-select",
+                                    "aria-label": "Namespace filter",
+                                    onchange: move |event| {
+                                        let value = event.value();
+                                        let next = if value.is_empty() { None } else { Some(value) };
+                                        if let Some(handler) = on_namespace {
+                                            handler.call(next);
+                                        }
+                                    },
+                                    option { value: "", selected: namespace.is_none(), "All namespaces" }
+                                    for name in namespaces.iter() {
+                                        option {
+                                            key: "{name}",
+                                            value: "{name}",
+                                            selected: namespace.as_deref() == Some(name.as_str()),
+                                            "{name}"
+                                        }
+                                    }
+                                }
+                                if namespace.is_some() {
+                                    button {
+                                        class: "set-ns-clear",
+                                        r#type: "button",
+                                        "aria-label": "Clear namespace filter",
+                                        title: "Clear namespace filter",
+                                        onclick: move |_| {
+                                            if let Some(handler) = on_namespace {
+                                                handler.call(None);
+                                            }
+                                        },
+                                        svg { class: "icon", "aria-hidden": "true", use { href: "#i-close" } }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "segmented", role: "group", "aria-label": "Sidebar layout",
+                            for option in [NavLayout::Nested, NavLayout::Grid] {
+                                button {
+                                    key: "{option.as_str()}",
+                                    class: if option == nav_layout { "seg on" } else { "seg" },
+                                    r#type: "button",
+                                    "data-layout": "{option.as_str()}",
+                                    "aria-pressed": if option == nav_layout { "true" } else { "false" },
+                                    onclick: move |_| {
+                                        if let Some(handler) = on_nav_layout {
+                                            handler.call(option);
+                                        }
+                                    },
                                     "{option.label()}"
                                 }
                             }
@@ -267,7 +362,7 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
                                             let path = path.clone();
                                             move |_| props.on_remove_kubeconfig.call(path.clone())
                                         },
-                                        dangerous_inner_html: icon("x"),
+                                        dangerous_inner_html: icon("close"),
                                     }
                                 }
                             }

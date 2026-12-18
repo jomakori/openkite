@@ -85,7 +85,7 @@ wasm-bindgen-futures = "=0.4.80"
 # "Request"/"Response"/"RequestInit"/"Headers" carry the inspector's `POST /api/detail`
 # fetch; "AbortController"/"AbortSignal" let a superseded or closed inspector cancel it
 # instead of letting the reply land.
-web-sys = { version = "=0.3.107", features = ["Document", "Node", "EventTarget", "Event", "Element", "HtmlElement", "Window", "Storage", "Location", "Navigator", "Clipboard", "console", "Request", "Response", "RequestInit", "Headers", "AbortController", "AbortSignal"] }
+web-sys = { version = "=0.3.107", features = ["Document", "Node", "EventTarget", "Event", "Element", "HtmlElement", "Window", "Storage", "Location", "Navigator", "Clipboard", "console", "Request", "Response", "RequestInit", "Headers", "AbortController", "AbortSignal", "MediaQueryList"] }
 # The metrics ticker waits on a `setTimeout` promise, which needs a JS `Promise` to hand the
 # resolver callback to. Pinned to the copy dioxus already pulls in through Cargo.lock.
 js-sys = "=0.3.107"

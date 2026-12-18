@@ -11,8 +11,11 @@
 use dioxus::prelude::*;
 use openkite_ui::nav::kind_path;
 use openkite_ui::search_sheet::Resource;
+#[cfg(target_arch = "wasm32")]
+use openkite_ui::settings::{Density as SettingsDensity, Preference};
 use openkite_ui::{
-    apply, AppShell, BoardAction, CatalogueKind, Outcome, Overview, OverviewData, OverviewLayout,
+    apply, AppShell, Appearance, BoardAction, CatalogueKind, NavLayout, Outcome, Overview,
+    OverviewData, OverviewLayout, Settings,
 };
 
 use crate::dock_live::{DockLive, DockTarget};
@@ -26,6 +29,10 @@ use crate::wire_table::TablePageWire;
 // warning on the native (server) build.
 #[cfg(target_arch = "wasm32")]
 const OVERVIEW_LAYOUT_KEY: &str = "openkite.overview.layout";
+#[cfg(target_arch = "wasm32")]
+const SETTINGS_KEY: &str = "openkite.settings";
+#[cfg(target_arch = "wasm32")]
+const NAV_LAYOUT_KEY: &str = "openkite.navlayout";
 
 /// Inputs for [`ShellRoot`]: the shell chrome props, the server-rendered page
 /// body (the fallback), and the raw `#openkite-table` / `#openkite-overview` JSON
@@ -161,6 +168,12 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
         pod: String::new(),
     };
 
+    let initial_settings = load_persisted_settings().unwrap_or_default();
+    let system = system_appearance();
+    let initial_nav_layout = load_persisted_nav_layout();
+    let on_settings_change = EventHandler::new(move |next: Settings| persist_settings(&next));
+    let on_nav_layout_change = EventHandler::new(move |next: NavLayout| persist_nav_layout(next));
+
     rsx! {
         AppShell {
             counts,
@@ -169,6 +182,11 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
             resources,
             cluster: props.cluster.clone(),
             connection,
+            initial_settings: Some(initial_settings),
+            system,
+            initial_nav_layout,
+            on_settings_change: Some(on_settings_change),
+            on_nav_layout_change: Some(on_nav_layout_change),
             dock: rsx! {
                 DockLive { target: dock_target }
             },
@@ -227,6 +245,136 @@ fn persist_layout(layout: &OverviewLayout) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_layout(_layout: &OverviewLayout) {}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SettingsWire {
+    preference: String,
+    theme_light: String,
+    theme_dark: String,
+    density: String,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SettingsWire {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            preference: settings.preference.as_str().to_owned(),
+            theme_light: settings.theme_light.clone(),
+            theme_dark: settings.theme_dark.clone(),
+            density: settings.density.as_str().to_owned(),
+        }
+    }
+
+    fn into_settings(self) -> Settings {
+        let mut settings = Settings::default();
+        settings.preference = match self.preference.as_str() {
+            "light" => Preference::Light,
+            "dark" => Preference::Dark,
+            "system" => Preference::System,
+            _ => settings.preference,
+        };
+        if !self.theme_light.is_empty() {
+            settings.theme_light = self.theme_light;
+        }
+        if !self.theme_dark.is_empty() {
+            settings.theme_dark = self.theme_dark;
+        }
+        settings.density = match self.density.as_str() {
+            "compact" => SettingsDensity::Compact,
+            "comfortable" => SettingsDensity::Comfortable,
+            _ => settings.density,
+        };
+        settings
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_persisted_settings() -> Option<Settings> {
+    let window = web_sys::window()?;
+    let storage = window.local_storage().ok().flatten()?;
+    let raw = storage.get_item(SETTINGS_KEY).ok().flatten()?;
+    let wire: SettingsWire = serde_json::from_str(&raw).ok()?;
+    Some(wire.into_settings())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_persisted_settings() -> Option<Settings> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn persist_settings(settings: &Settings) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string(&SettingsWire::from_settings(settings)) else {
+        return;
+    };
+    let _ = storage.set_item(SETTINGS_KEY, &json);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_settings(_settings: &Settings) {}
+
+#[cfg(target_arch = "wasm32")]
+fn load_persisted_nav_layout() -> NavLayout {
+    let Some(window) = web_sys::window() else {
+        return NavLayout::default();
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return NavLayout::default();
+    };
+    storage
+        .get_item(NAV_LAYOUT_KEY)
+        .ok()
+        .flatten()
+        .map(|raw| NavLayout::from_stored(&raw))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_persisted_nav_layout() -> NavLayout {
+    NavLayout::default()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn persist_nav_layout(layout: NavLayout) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    let _ = storage.set_item(NAV_LAYOUT_KEY, layout.as_str());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_nav_layout(_layout: NavLayout) {}
+
+#[cfg(target_arch = "wasm32")]
+fn system_appearance() -> Appearance {
+    let Some(window) = web_sys::window() else {
+        return Appearance::Dark;
+    };
+    match window
+        .match_media("(prefers-color-scheme: dark)")
+        .ok()
+        .flatten()
+    {
+        Some(query) if query.matches() => Appearance::Dark,
+        Some(_) => Appearance::Light,
+        None => Appearance::Dark,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn system_appearance() -> Appearance {
+    Appearance::Dark
+}
 
 #[cfg(target_arch = "wasm32")]
 fn navigate_to(path: &str) {
