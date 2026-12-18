@@ -1614,3 +1614,27 @@ pre.yaml .y-d{color:color-mix(in oklab,var(--terminal-fg) 55%, transparent)}
   radial-gradient(680px 400px at 96% 104%, oklch(0.94 0.045 278.6 / 0.18), transparent 74%),
   var(--bg)}
 /* ===== END OKT-269 ===== */
+
+/* Definitions: star toggle and instance drill-down popup. */
+.definitions-view .col-star{width:44px;text-align:center}
+.star-toggle{background:transparent;border:0;padding:4px;border-radius:6px;color:var(--muted);cursor:pointer;font-size:16px;line-height:1}
+.star-toggle:hover,.star-toggle:focus-visible{color:var(--warn);background:var(--fill)}
+.star-toggle.on{color:var(--warn)}
+.definitions-view tbody tr[data-crd]{cursor:pointer}
+.def-popup{position:fixed;top:0;right:0;bottom:0;width:min(560px,100vw);z-index:80;display:flex;flex-direction:column;background:var(--surface-solid);border-left:1px solid var(--border);box-shadow:var(--shadow-terminal);color:var(--fg)}
+.def-popup[hidden]{display:none}
+.def-popup-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border);min-height:0}
+.def-popup-title{display:flex;flex-direction:column;min-width:0;flex:1;line-height:1.2}
+.def-title{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.def-sub{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.def-back,.def-close{width:28px;height:28px;border:1px solid var(--border);border-radius:6px;background:var(--fill);color:var(--fg);cursor:pointer;font-size:15px;line-height:1;padding:0}
+.def-back[hidden]{display:none}
+.def-popup-body{flex:1;overflow:auto;padding:12px;font-size:13px}
+.def-instance-list{display:flex;flex-direction:column;gap:2px}
+.def-instance{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:6px;padding:8px 10px;color:var(--fg);font-family:var(--font-mono);font-size:12px;cursor:pointer}
+.def-instance:hover,.def-instance:focus-visible{background:var(--fill-hi)}
+.def-note{color:var(--muted);margin:8px 0}
+.def-detail-section{margin:0 0 14px}
+.def-detail-section .insp-eyebrow{margin-bottom:6px}
+.def-detail-section pre{white-space:pre-wrap;word-break:break-word;background:var(--terminal-bg);color:var(--terminal-fg);padding:10px;border-radius:6px;font-family:var(--font-mono);font-size:11px;margin:0}
+.def-detail-section p{margin:0;white-space:pre-wrap}
