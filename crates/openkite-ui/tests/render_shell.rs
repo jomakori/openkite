@@ -1,7 +1,7 @@
 //! Render proof for the shell: the markup a browser receives, not just a compile.
 
 use dioxus::prelude::*;
-use openkite_ui::nav::{coverage_gaps, entry_path, CATALOGUE};
+use openkite_ui::nav::{build_nav, coverage_gaps, entry_path, CATALOGUE, VIEWS};
 use openkite_ui::{AppShell, AppShellProps, Connection, Counts, SearchOrb};
 
 fn render(active: &str, counts: Counts) -> String {
@@ -127,16 +127,26 @@ fn every_bottom_tab_pairs_an_icon_with_a_label() {
 }
 
 #[test]
-fn shell_renders_one_nav_item_per_catalogue_kind() {
+fn shell_renders_one_nav_item_per_sidebar_catalogue_kind() {
     let html = render("/overview", Counts::new());
-    for kind in CATALOGUE {
+    for entry in build_nav(CATALOGUE, VIEWS)
+        .iter()
+        .flat_map(|g| g.sidebar_entries())
+    {
         assert!(
-            html.contains(&format!(
-                "class=\"nav-item\" href=\"{}\"",
-                entry_path(kind.group, kind.key.as_ref())
-            )),
+            html.contains(&format!("class=\"nav-item\" href=\"{}\"", entry.path)),
             "missing nav item for {}",
-            kind.key.as_ref()
+            entry.path
+        );
+    }
+    // Definitions kinds stay routed but collapse to the Definitions landing row in the sidebar.
+    for kind in CATALOGUE.iter().filter(|kind| kind.group == "Definitions") {
+        let path = entry_path(kind.group, kind.key.as_ref());
+        let item = format!("class=\"nav-item\" href=\"{path}\"");
+        assert_eq!(
+            html.contains(&item),
+            kind.key == "crds",
+            "unexpected sidebar visibility for {path}"
         );
     }
 }
@@ -162,19 +172,25 @@ fn badges_come_from_counts_not_from_rows() {
 
 #[test]
 fn counts_frame_alone_keeps_nav_complete() {
-    // A shell fed only counts must still show every kind and route.
+    // A shell fed only counts must still show every sidebar row and route.
     let html = render("/overview", Counts::new().with("pods", 7));
-    assert!(coverage_gaps(
-        CATALOGUE,
-        &openkite_ui::build_nav(CATALOGUE, openkite_ui::VIEWS)
-    )
-    .is_empty());
-    for kind in CATALOGUE {
+    let groups = build_nav(CATALOGUE, VIEWS);
+    assert!(coverage_gaps(CATALOGUE, &groups).is_empty());
+    for entry in groups.iter().flat_map(|g| g.sidebar_entries()) {
         assert!(
-            html.contains(kind.label.as_ref()),
+            html.contains(entry.label.as_str()),
             "missing label {}",
-            kind.label.as_ref()
+            entry.label
         );
+    }
+    // Kinds outside the sidebar rows are still routed by the nav tree.
+    let routed: std::collections::BTreeSet<&str> = groups
+        .iter()
+        .flat_map(|g| g.entries.iter())
+        .filter_map(|e| e.badge_kind.as_deref())
+        .collect();
+    for kind in CATALOGUE {
+        assert!(routed.contains(kind.key.as_ref()), "unrouted {}", kind.key);
     }
 }
 
