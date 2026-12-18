@@ -171,9 +171,9 @@ fn NavItem(entry: NavEntry, count: usize, active: bool) -> Element {
 #[component]
 fn NavTile(entry: NavEntry, count: usize, active: bool) -> Element {
     let class = if active {
-        "nav-tile active"
+        "nav-card active"
     } else {
-        "nav-tile"
+        "nav-card"
     };
     let badge_kind = entry.badge_kind.clone().unwrap_or_default();
     let title = entry.label.clone();
@@ -184,10 +184,10 @@ fn NavTile(entry: NavEntry, count: usize, active: bool) -> Element {
             title: "{title}",
             "data-swap-kind": "{badge_kind}",
             "data-swap-label": "{entry.label}",
-            "data-nav-tile": "true",
+            "data-nav-card": "true",
             aria_current: if active { "page" } else { "false" },
             Icon { name: entry.icon }
-            span { class: "nt-l", "{entry.label}" }
+            span { class: "nc-l", "{entry.label}" }
             if entry.badge_kind.is_some() && count > 0 {
                 span { class: "nav-badge", "data-count": "{badge_kind}", "{count}" }
             }
@@ -496,7 +496,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                                 Icon { name: "chevron" }
                             }
                             if layout == NavLayout::Grid {
-                                div { class: "nav-grid",
+                                div { class: "nav-cards",
                                     for entry in group.sidebar_entries() {
                                         NavTile {
                                             key: "{entry.path}",
