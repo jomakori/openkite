@@ -594,6 +594,33 @@ pub struct EventRow {
     pub age: String,
 }
 
+/// Which events the overview board lists. `all` keeps every event; `Warning`
+/// narrows the table to warning events, matching the two chips in the widget.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EventFilter {
+    #[default]
+    All,
+    Warning,
+}
+
+impl EventFilter {
+    /// The value carried by `data-evf` and the chip's active class key.
+    pub fn key(self) -> &'static str {
+        match self {
+            EventFilter::All => "all",
+            EventFilter::Warning => "Warning",
+        }
+    }
+
+    /// Whether `row` is shown while this filter is active.
+    pub fn accepts(self, row: &EventRow) -> bool {
+        match self {
+            EventFilter::All => true,
+            EventFilter::Warning => row.kind == "Warning",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CapacityGauge {
     pub label: String,
@@ -754,5 +781,28 @@ mod tests {
             "opening a metric detail moved the workload tree"
         );
         assert!(panel.is_open());
+    }
+
+    fn event(kind: &str) -> EventRow {
+        EventRow {
+            target: None,
+            kind: kind.to_owned(),
+            reason: "BackOff".to_owned(),
+            object: "pod/api-0".to_owned(),
+            message: "restarting".to_owned(),
+            age: "2m".to_owned(),
+        }
+    }
+
+    #[test]
+    fn event_filter_keeps_every_event_for_all_and_warnings_only_for_warning() {
+        let warning = event("Warning");
+        let normal = event("Normal");
+        assert_eq!(EventFilter::All.key(), "all");
+        assert_eq!(EventFilter::Warning.key(), "Warning");
+        assert!(EventFilter::All.accepts(&warning));
+        assert!(EventFilter::All.accepts(&normal));
+        assert!(EventFilter::Warning.accepts(&warning));
+        assert!(!EventFilter::Warning.accepts(&normal));
     }
 }

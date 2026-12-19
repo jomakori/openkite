@@ -9,7 +9,8 @@ use crate::chart::{WorkloadChart, WorkloadSeries};
 use crate::metrics::{MetricsView, Threshold};
 
 use crate::overview::{
-    Attention, BoardAction, Group, Lane, OverviewData, OverviewLayout, Size, UsagePanel, WidgetId,
+    Attention, BoardAction, EventFilter, EventRow, Group, Lane, OverviewData, OverviewLayout, Size,
+    UsagePanel, WidgetId,
 };
 
 #[derive(Props, Clone, PartialEq)]
@@ -767,17 +768,22 @@ fn health(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                     div { class: "inspector-eyebrow", style: "margin-top:18px", "Top namespaces by CPU" }
                     div { class: "rank-list", style: "margin-top:0",
                         for (ns, count) in data.namespaces.clone() {
-                            button {
-                                r#type: "button",
-                                class: "rank-row",
-                                "data-ns-open": "{ns}",
-                                onclick: move |_| action.call(BoardAction::OpenKind("pods")),
-                                span { class: "mono", "{ns}" }
-                                span { class: "hbar",
-                                    span { class: "track",
-                                        span {
-                                            class: "fill",
-                                            style: "width:{(count as f32 / top as f32 * 100.0).max(4.0):.0}%",
+                            {
+                                let href = namespace_pods_path(&ns);
+                                rsx! {
+                                    button {
+                                        r#type: "button",
+                                        class: "rank-row",
+                                        "data-ns-open": "{ns}",
+                                        onclick: move |_| action.call(BoardAction::Goto(href.clone())),
+                                        span { class: "mono", "{ns}" }
+                                        span { class: "hbar",
+                                            span { class: "track",
+                                                span {
+                                                    class: "fill",
+                                                    style: "width:{(count as f32 / top as f32 * 100.0).max(4.0):.0}%",
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -790,11 +796,61 @@ fn health(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
     }
 }
 
+/// Percent-encodes a query value so a namespace cannot break the URL.
+pub fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Route for a namespace card: the pods list scoped to that namespace. The shell
+/// reads `?namespace=` on load, so the destination works as a direct link too.
+fn namespace_pods_path(namespace: &str) -> String {
+    let encoded = encode_query_value(namespace);
+    format!("/workloads/pods?namespace={encoded}")
+}
+
 fn events(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
+    rsx! {
+        EventsWidget { events: data.events.clone(), action }
+    }
+}
+
+#[derive(Props, Clone, PartialEq)]
+struct EventsWidgetProps {
+    events: Vec<EventRow>,
+    action: EventHandler<BoardAction>,
+}
+
+#[component]
+fn EventsWidget(props: EventsWidgetProps) -> Element {
+    let action = props.action;
+    let mut filter = use_signal(|| EventFilter::All);
+    let current = filter();
     let head = Some(rsx! {
         div { class: "chip-row",
-            button { r#type: "button", class: "chip active", "data-evf": "all", "All" }
-            button { r#type: "button", class: "chip", "data-evf": "Warning", "Warnings" }
+            button {
+                r#type: "button",
+                class: if current == EventFilter::All { "chip active" } else { "chip" },
+                "aria-pressed": if current == EventFilter::All { "true" } else { "false" },
+                "data-evf": EventFilter::All.key(),
+                onclick: move |_| filter.set(EventFilter::All),
+                "All"
+            }
+            button {
+                r#type: "button",
+                class: if current == EventFilter::Warning { "chip active" } else { "chip" },
+                "aria-pressed": if current == EventFilter::Warning { "true" } else { "false" },
+                "data-evf": EventFilter::Warning.key(),
+                onclick: move |_| filter.set(EventFilter::Warning),
+                "Warnings"
+            }
             button {
                 r#type: "button",
                 class: "link-back",
@@ -805,8 +861,17 @@ fn events(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
             }
         }
     });
-    if data.events.is_empty() {
+    if props.events.is_empty() {
         return panel(WidgetId::Events, head, all_clear("No events yet"));
+    }
+    let visible: Vec<EventRow> = props
+        .events
+        .iter()
+        .filter(|event| current.accepts(event))
+        .cloned()
+        .collect();
+    if visible.is_empty() {
+        return panel(WidgetId::Events, head, all_clear("No warning events"));
     }
     rsx! {
         {panel(
@@ -815,22 +880,8 @@ fn events(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
             rsx! {
                 table { class: "ev-table",
                     tbody {
-                        for ev in data.events.clone() {
-                            tr {
-                                class: if ev.target.is_some() { "go" } else { "" },
-                                tabindex: "0",
-                                "data-goto": ev.target.clone().unwrap_or_default(),
-                                td { style: "width:1%",
-                                    span {
-                                        class: if ev.kind == "Warning" { "pill warn" } else { "pill success" },
-                                        "{ev.kind}"
-                                    }
-                                }
-                                td { b { "{ev.reason}" } }
-                                td { class: "col-obj obj", "{ev.object}" }
-                                td { class: "col-msg msg", "{ev.message}" }
-                                td { class: "age", "{ev.age}" }
-                            }
+                        for ev in visible {
+                            {event_row(ev, action)}
                         }
                     }
                 }
@@ -839,9 +890,93 @@ fn events(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
     }
 }
 
+fn event_row(ev: EventRow, action: EventHandler<BoardAction>) -> Element {
+    let data_goto = ev.target.clone();
+    let click_target = ev.target.clone();
+    let key_target = ev.target.clone();
+    let clickable = ev.target.is_some();
+    rsx! {
+        tr {
+            class: if clickable { "go" } else { "" },
+            tabindex: if clickable { "0" } else { "-1" },
+            "data-goto": data_goto,
+            onclick: move |_| {
+                if let Some(target) = click_target.clone() {
+                    action.call(BoardAction::Goto(target));
+                }
+            },
+            onkeydown: move |event: KeyboardEvent| {
+                let activates = match event.key() {
+                    Key::Enter => true,
+                    Key::Character(ref text) => crate::table::key_opens_row(text),
+                    _ => false,
+                };
+                if activates && key_target.is_some() {
+                    event.prevent_default();
+                    if let Some(target) = key_target.clone() {
+                        action.call(BoardAction::Goto(target));
+                    }
+                }
+            },
+            td { style: "width:1%",
+                span {
+                    class: if ev.kind == "Warning" { "pill warn" } else { "pill success" },
+                    "{ev.kind}"
+                }
+            }
+            td { b { "{ev.reason}" } }
+            td { class: "col-obj obj", "{ev.object}" }
+            td { class: "col-msg msg", "{ev.message}" }
+            td { class: "age", "{ev.age}" }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::attention_kind;
+    use super::*;
+
+    #[derive(Props, Clone, PartialEq)]
+    struct HarnessProps {
+        data: OverviewData,
+        layout: OverviewLayout,
+    }
+
+    #[allow(non_snake_case)]
+    fn Harness(props: HarnessProps) -> Element {
+        let on_action = use_callback(|_: BoardAction| {});
+        rsx! {
+            Overview {
+                layout: props.layout.clone(),
+                data: props.data.clone(),
+                namespaces: vec!["prod".to_string()],
+                on_action,
+            }
+        }
+    }
+
+    fn event(target: Option<&str>, kind: &str) -> EventRow {
+        EventRow {
+            target: target.map(str::to_owned),
+            kind: kind.to_owned(),
+            reason: "BackOff".to_owned(),
+            object: "pod/api-2".to_owned(),
+            message: "back-off restarting failed container".to_owned(),
+            age: "2m".to_owned(),
+        }
+    }
+
+    fn render(data: OverviewData) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            Harness,
+            HarnessProps {
+                data,
+                layout: OverviewLayout::default(),
+            },
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
 
     #[test]
     fn attention_tiles_open_real_catalogue_kinds() {
@@ -852,5 +987,36 @@ mod tests {
         assert_eq!(attention_kind("warnings"), Some("events"));
         assert_eq!(attention_kind("nodes"), Some("nodes"));
         assert_eq!(attention_kind("unknown-key"), None);
+    }
+
+    #[test]
+    fn namespace_cards_link_to_pods_scoped_to_that_namespace() {
+        assert_eq!(
+            namespace_pods_path("prod"),
+            "/workloads/pods?namespace=prod"
+        );
+        assert_eq!(
+            namespace_pods_path("team a"),
+            "/workloads/pods?namespace=team%20a"
+        );
+    }
+
+    #[test]
+    fn overview_markup_wires_filter_chips_event_rows_and_namespace_cards() {
+        let data = OverviewData {
+            events: vec![
+                event(Some("pod/prod/api-2"), "Warning"),
+                event(None, "Normal"),
+            ],
+            namespaces: vec![("prod".to_owned(), 2)],
+            ..OverviewData::default()
+        };
+        let html = render(data);
+        assert!(html.contains("data-evf=\"all\""), "{html}");
+        assert!(html.contains("data-evf=\"Warning\""), "{html}");
+        assert!(html.contains("aria-pressed=\"true\""), "{html}");
+        assert!(html.contains("data-goto=\"pod/prod/api-2\""), "{html}");
+        assert!(!html.contains("data-goto=\"\""), "{html}");
+        assert!(html.contains("data-ns-open=\"prod\""), "{html}");
     }
 }
