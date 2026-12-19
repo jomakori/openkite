@@ -432,8 +432,8 @@ pub fn AppShell(props: AppShellProps) -> Element {
             themes: builtin_themes(),
             import_text: import_text(),
             import_error: import_error(),
-            namespaces,
-            namespace: selected_namespace,
+            namespaces: namespaces.clone(),
+            namespace: selected_namespace.clone(),
             nav_layout: layout,
             on_theme,
             on_preference,
@@ -581,6 +581,11 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         }
                     }
                     div { class: "topbar-actions",
+                        NsPill {
+                            namespaces,
+                            selected: selected_namespace,
+                            on_namespace,
+                        }
                         SearchOrb { open: search_open, on_open: open_search }
                         button {
                             class: "icon-btn",
@@ -631,6 +636,153 @@ pub fn AppShell(props: AppShellProps) -> Element {
             {sheet_view}
             {settings_view}
         }
+        }
+    }
+}
+
+/// Global namespace filter in the topbar: the mockup's `#nsPill` and `#nsMenu`.
+///
+/// The pill is the header surface for the same `NAMESPACE_FILTER` the table chips and
+/// the settings sheet use. Options are the namespaces on this page's rows (plus a
+/// selected namespace that survived a route change), so every choice is one the current
+/// list can act on. The menu script owns open/place/dismiss and the search filter;
+/// picking a row writes the shared signal, which rerenders the list pages.
+#[component]
+fn NsPill(
+    namespaces: Vec<String>,
+    selected: Option<String>,
+    on_namespace: EventHandler<Option<String>>,
+) -> Element {
+    let active = selected.is_some();
+    let count = namespaces.len();
+    let label = selected.clone().unwrap_or_else(|| "Namespaces".to_owned());
+    let aria_label = match &selected {
+        Some(namespace) => format!("Namespace filter: {namespace}. Change"),
+        None => format!("Namespace filter: all {count} namespaces. Change"),
+    };
+    let title = match &selected {
+        Some(namespace) => format!("Namespaces: {namespace}"),
+        None => "Filter by namespace".to_owned(),
+    };
+    let pill_class = if active { "ns-pill active" } else { "ns-pill" };
+    let menu_count = if active {
+        format!("1 of {count} selected")
+    } else {
+        "All namespaces".to_owned()
+    };
+    let items: Vec<(String, bool)> = namespaces
+        .iter()
+        .map(|namespace| {
+            (
+                namespace.clone(),
+                selected.as_deref() == Some(namespace.as_str()),
+            )
+        })
+        .collect();
+    let empty = items.is_empty();
+    rsx! {
+        div { class: "{pill_class}", id: "nsPill", "data-od-id": "ns-filter",
+            button {
+                id: "nsPillBtn",
+                r#type: "button",
+                "aria-haspopup": "menu",
+                "aria-expanded": "false",
+                "aria-controls": "nsMenu",
+                "aria-label": "{aria_label}",
+                title: "{title}",
+                "data-menu-trigger": "nsMenu",
+                svg { class: "icon", "aria-hidden": "true", use { href: "#i-filter" } }
+                span { id: "nsPillText", "{label}" }
+                span { id: "nsPillBadge",
+                    if active {
+                        span { class: "cnt on sel-count", "1" }
+                    } else {
+                        span { class: "all-badge",
+                            span { class: "ab-word", "All" }
+                            span { class: "cnt", "{count}" }
+                        }
+                    }
+                }
+                svg { class: "icon dd", "aria-hidden": "true", use { href: "#i-chevron" } }
+            }
+            button {
+                id: "nsPillClear",
+                r#type: "button",
+                "aria-label": "Clear namespace filter",
+                title: "Clear namespace filter",
+                hidden: !active,
+                onclick: move |_| on_namespace.call(None),
+                svg { class: "icon", "aria-hidden": "true", use { href: "#i-close" } }
+            }
+        }
+        button {
+            class: "menu-scrim",
+            r#type: "button",
+            "aria-label": "Close menu",
+            "data-menu-scrim": "nsMenu",
+            hidden: true,
+        }
+        nav {
+            id: "nsMenu",
+            class: "menu-pop ns-menu",
+            role: "menu",
+            "aria-label": "Namespaces",
+            "data-menu-pop": "nsPillBtn",
+            hidden: true,
+            div { class: "nsm-head",
+                label { class: "search-field",
+                    svg { class: "icon", "aria-hidden": "true", use { href: "#i-search" } }
+                    input {
+                        r#type: "search",
+                        id: "nsmSearch",
+                        "data-ns-search": "",
+                        placeholder: "Search namespaces…",
+                        "aria-label": "Search namespaces",
+                        "autocomplete": "off",
+                    }
+                }
+            }
+            div { class: "nsm-actions",
+                span { class: "nsm-count", id: "nsmCount", "{menu_count}" }
+                button {
+                    class: "x-mini",
+                    r#type: "button",
+                    "data-nsnone": "",
+                    "aria-label": "Clear selection",
+                    title: "Clear selection",
+                    onclick: move |_| on_namespace.call(None),
+                    svg { class: "icon", "aria-hidden": "true", use { href: "#i-close" } }
+                }
+            }
+            div { class: "nsm-list", id: "nsmList", role: "menu", "aria-label": "Namespaces",
+                for (namespace, is_selected) in items {
+                    button {
+                        key: "{namespace}",
+                        r#type: "button",
+                        class: "rm-item nf-item",
+                        role: "menuitemcheckbox",
+                        "aria-checked": if is_selected { "true" } else { "false" },
+                        "data-nsm": "{namespace}",
+                        onclick: move |_| {
+                            let next = if is_selected {
+                                None
+                            } else {
+                                Some(namespace.clone())
+                            };
+                            on_namespace.call(next);
+                        },
+                        span { class: "nf-box", "aria-hidden": "true" }
+                        span { class: "rm-text", "{namespace}" }
+                    }
+                }
+                p {
+                    class: "muted-note nsm-empty",
+                    "data-ns-empty": "",
+                    hidden: !empty,
+                    "No namespaces on this page"
+                }
+            }
+            div { class: "nsm-foot", "Applies to every page" }
         }
     }
 }

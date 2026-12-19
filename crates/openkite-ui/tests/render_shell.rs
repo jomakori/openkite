@@ -5,6 +5,14 @@ use openkite_ui::nav::{build_nav, coverage_gaps, entry_path, CATALOGUE, VIEWS};
 use openkite_ui::{AppShell, AppShellProps, Connection, Counts, SearchOrb};
 
 fn render(active: &str, counts: Counts) -> String {
+    render_with(active, counts, Vec::new())
+}
+
+fn render_with(
+    active: &str,
+    counts: Counts,
+    resources: Vec<openkite_ui::search_sheet::Resource>,
+) -> String {
     let mut dom = VirtualDom::new_with_props(
         AppShell,
         AppShellProps {
@@ -13,7 +21,7 @@ fn render(active: &str, counts: Counts) -> String {
             cluster: "prod-east".to_string(),
             connection: Connection::Live,
             kinds: None,
-            resources: Vec::new(),
+            resources,
             on_settings: None,
             initial_settings: None,
             system: openkite_ui::Appearance::Dark,
@@ -220,7 +228,7 @@ fn the_gear_is_the_last_control_in_the_topbar() {
         .split(r#"class="topbar-actions""#)
         .nth(1)
         .expect("the topbar has an action cluster");
-    let cluster = &actions[..actions.find("</div>").unwrap_or(actions.len())];
+    let cluster = &actions[..actions.find("</header>").unwrap_or(actions.len())];
     let gear = cluster
         .find(r#"data-action="settings""#)
         .expect("a settings button");
@@ -228,6 +236,62 @@ fn the_gear_is_the_last_control_in_the_topbar() {
     assert!(gear > search, "settings sits right of search: {cluster}");
     assert!(cluster.contains(r#"aria-label="Settings""#), "{cluster}");
     assert!(cluster.contains("#i-settings"), "{cluster}");
+}
+
+#[test]
+fn the_topbar_carries_the_global_namespace_filter() {
+    use openkite_ui::search_sheet::Resource;
+
+    let resources = vec![
+        Resource::new("Pods", "prod", "api-1", "/workloads/pods"),
+        Resource::new("Pods", "default", "web-1", "/workloads/pods"),
+    ];
+    let html = render_with("/workloads/pods", Counts::new(), resources);
+    for anchor in [
+        r#"class="ns-pill""#,
+        r#"id="nsPill""#,
+        r#"data-od-id="ns-filter""#,
+        r#"id="nsPillBtn""#,
+        r#"aria-haspopup="menu""#,
+        r#"aria-controls="nsMenu""#,
+        r#"data-menu-trigger="nsMenu""#,
+        "#i-filter",
+        ">Namespaces<",
+        r#"id="nsPillClear""#,
+        r#"aria-label="Clear namespace filter""#,
+        r#"id="nsMenu""#,
+        r#"class="menu-pop ns-menu""#,
+        r#"data-menu-pop="nsPillBtn""#,
+        r#"id="nsmSearch""#,
+        "Search namespaces…",
+        r#"data-nsm="default""#,
+        r#"data-nsm="prod""#,
+        "Applies to every page",
+    ] {
+        assert!(html.contains(anchor), "namespace filter missing {anchor}");
+    }
+
+    // Pill first, then the untouched search orb, with the gear still last.
+    let actions = html
+        .split(r#"class="topbar-actions""#)
+        .nth(1)
+        .expect("the topbar has an action cluster");
+    let topbar = &actions[..actions.find("</header>").unwrap_or(actions.len())];
+    let pill = topbar.find(r#"id="nsPill""#).expect("the ns pill");
+    let orb = topbar.find(r#"id="searchOrb""#).expect("the search orb");
+    let gear = topbar
+        .find(r#"data-action="settings""#)
+        .expect("a settings button");
+    assert!(pill < orb && orb < gear, "topbar order drifted: {topbar}");
+
+    // Closed by default: trigger announced as closed, clear and menu hidden.
+    let btn = html.split(r#"id="nsPillBtn""#).nth(1).unwrap();
+    assert!(btn[..btn.find('>').unwrap()].contains(r#"aria-expanded="false""#));
+    let clear = html.split(r#"id="nsPillClear""#).nth(1).unwrap();
+    assert!(clear[..clear.find('>').unwrap()].contains("hidden"));
+    let menu = html.split(r#"id="nsMenu""#).nth(1).unwrap();
+    assert!(menu[..menu.find('>').unwrap()].contains("hidden"));
+    assert!(html.contains(r#"aria-checked="false""#));
 }
 
 #[test]
