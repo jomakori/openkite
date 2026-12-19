@@ -6,6 +6,7 @@ mod shell_root;
 pub mod table_page;
 pub mod wire;
 pub mod wire_actions;
+pub mod wire_definitions;
 pub mod wire_events;
 pub mod wire_inspector;
 pub mod wire_menu;
@@ -26,6 +27,10 @@ pub mod actions_api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod assets;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod crd_api;
+#[cfg(not(target_arch = "wasm32"))]
+mod definitions_page;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod detail_api;
 #[cfg(all(not(target_arch = "wasm32"), feature = "fixtures"))]
 pub mod fixtures;
@@ -43,6 +48,8 @@ pub mod hydrate;
 pub mod shell_api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shell_auth;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod star_api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod term_api;
 
@@ -73,6 +80,7 @@ mod server {
     };
 
     use crate::assets;
+    use crate::definitions_page::{DefinitionsPage, DefinitionsPageProps};
     use crate::dock_live::{DockLive, DockTarget};
     use crate::wire;
     use crate::wire_overview;
@@ -131,6 +139,8 @@ mod server {
             // narrower state: `table_page` asks for one object instead of the page shipping
             // every row's manifest.
             .route("/api/detail", post(crate::detail_api::detail))
+            // Definitions drill-down: list the instances one CRD defines.
+            .route("/api/crd-instances", post(crate::crd_api::instances))
             // The dock posts one command line per keystroke-run and reads back the lines the
             // pod printed; it shares the same narrow live state as the other API routes.
             .route("/api/term", post(crate::term_api::term))
@@ -149,6 +159,11 @@ mod server {
             .route(
                 "/api/settings",
                 get(crate::shell_api::settings).post(crate::shell_api::save_settings),
+            )
+            // Starred CRDs are per caller and stored server-side.
+            .route(
+                "/api/stars",
+                get(crate::star_api::get_stars).post(crate::star_api::toggle_star),
             )
             .route_layer(axum::middleware::from_fn_with_state(
                 Arc::new(crate::shell_auth::ShellAuth::from_env()),
@@ -523,6 +538,19 @@ mod server {
         let counts = counts.with(&key, rows.len());
         let connection = state.live.connection();
         let cluster = state.live.cluster();
+        if key == "crds" {
+            let page = DefinitionsPageProps {
+                rows,
+                columns,
+                degraded: found.degraded.clone(),
+                counts: counts.clone(),
+                kinds: kinds.clone(),
+                cluster: cluster.clone(),
+                connection,
+                active_path: path.clone(),
+            };
+            return Html(render_definitions_page(page)).into_response();
+        }
         let permissions = state.live.permissions_for_kind(&key).await;
         let table_state = TableState {
             columns,
@@ -546,6 +574,25 @@ mod server {
             subtitle: None,
         }))
         .into_response()
+    }
+
+    fn render_definitions_page(props: DefinitionsPageProps) -> String {
+        let props_script = wire::props_script(&wire::shell_props(
+            &props.counts,
+            &props.kinds,
+            props.active_path.clone(),
+            props.cluster.clone(),
+            props.connection,
+        ));
+        let page_script = crate::wire_definitions::definitions_script();
+        let mut dom = VirtualDom::new_with_props(DefinitionsPage, props);
+        dom.rebuild_in_place();
+        html_document(
+            "openkite · Definitions",
+            dioxus_ssr::render(&dom),
+            &props_script,
+            &page_script,
+        )
     }
 
     fn render_table_page(props: TablePageProps) -> String {
@@ -775,6 +822,10 @@ mod server {
             for kind in CATALOGUE {
                 if kind.key == "events" {
                     // Events has its own list surface at /events.
+                    continue;
+                }
+                if kind.key == "crds" {
+                    // Definitions has its own drill-down surface at /custom-resources/crds.
                     continue;
                 }
                 let path = entry_path(kind.group, &kind.key);
