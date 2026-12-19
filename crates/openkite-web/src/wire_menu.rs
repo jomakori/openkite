@@ -391,6 +391,13 @@ pub fn menu_script() -> String {
     var scrim = scrimOf(panel);
     if (scrim) scrim.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
+    if (panel.id === 'nsMenu' && window.matchMedia && window.matchMedia('(hover:hover)').matches) {
+      var search = panel.querySelector('[data-ns-search]');
+      if (search) {
+        search.focus();
+        return;
+      }
+    }
     focusFirst(panel);
   }
 
@@ -401,8 +408,13 @@ pub fn menu_script() -> String {
       closePanel(panel, true);
       return true;
     }
+    var nsItem = target.closest('[data-nsm]');
+    if (nsItem) {
+      closePanel(panel, true);
+      return true;
+    }
     var toggleItem = target.closest('[role="menuitemcheckbox"]');
-    if (toggleItem) {
+    if (toggleItem && toggleItem.hasAttribute('data-col')) {
       var id = toggleItem.getAttribute('data-col');
       setColumn(id, toggleItem.getAttribute('aria-checked') !== 'true');
       return true;
@@ -421,6 +433,30 @@ pub fn menu_script() -> String {
     if (target.closest('[role="menuitem"]')) closePanel(panel, true);
     return true;
   }
+
+  // The namespace rows are server markup; typing narrows them in place instead of
+  // rerendering, so the input keeps focus and the panel stays open while filtering.
+  function filterNamespaces(panel, value) {
+    var q = (value || '').trim().toLowerCase();
+    var shown = 0;
+    [].slice.call(panel.querySelectorAll('[data-nsm]')).forEach(function (item) {
+      var hit = !q || item.getAttribute('data-nsm').toLowerCase().indexOf(q) >= 0;
+      item.hidden = !hit;
+      if (hit) shown += 1;
+    });
+    var empty = panel.querySelector('[data-ns-empty]');
+    if (empty) {
+      empty.hidden = shown > 0;
+      if (!shown) empty.textContent = q ? 'No namespace matches “' + value.trim() + '”.' : 'No namespaces on this page';
+    }
+  }
+
+  document.addEventListener('input', function (event) {
+    var search = event.target;
+    if (!search || search.id !== 'nsmSearch') return;
+    var panel = search.closest('[data-menu-pop]');
+    if (panel && panel.id === 'nsMenu') filterNamespaces(panel, search.value);
+  });
 
   document.addEventListener('click', function (event) {
     var trigger = event.target.closest('[data-menu-trigger]');
@@ -570,6 +606,23 @@ mod tests {
             "ok:hydrated",
         ] {
             assert!(js.contains(needle), "column menu script lost {needle}");
+        }
+    }
+
+    #[test]
+    fn script_covers_the_namespace_filter_contract() {
+        let js = menu_script();
+        for needle in [
+            "data-nsm",
+            "data-ns-empty",
+            "data-ns-search",
+            "nsMenu",
+            "nsmSearch",
+            "filterNamespaces",
+            "No namespace matches",
+            "toggleItem.hasAttribute('data-col')",
+        ] {
+            assert!(js.contains(needle), "namespace filter script lost {needle}");
         }
     }
 
