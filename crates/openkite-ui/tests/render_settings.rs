@@ -6,6 +6,7 @@ use openkite_ui::settings::{
     builtin_themes, parse_zed_theme, Appearance, Density, Preference, Settings,
 };
 use openkite_ui::settings_view::{SettingsSheet, ThemeScope};
+use openkite_ui::NavLayout;
 
 #[derive(Props, Clone, PartialEq)]
 struct HarnessProps {
@@ -14,6 +15,8 @@ struct HarnessProps {
     open: bool,
     import_text: String,
     import_error: Option<String>,
+    namespace: Option<String>,
+    nav_layout: NavLayout,
 }
 
 #[component]
@@ -27,6 +30,9 @@ fn Harness(props: HarnessProps) -> Element {
                 themes: builtin_themes(),
                 import_text: props.import_text.clone(),
                 import_error: props.import_error.clone(),
+                namespaces: vec!["default".to_string(), "prod".to_string()],
+                namespace: props.namespace.clone(),
+                nav_layout: props.nav_layout,
                 on_theme: move |_id: String| {},
                 on_preference: move |_preference: Preference| {},
                 on_density: move |_density: Density| {},
@@ -34,6 +40,8 @@ fn Harness(props: HarnessProps) -> Element {
                 on_import: move |_| {},
                 on_add_kubeconfig: move |_path: String| {},
                 on_remove_kubeconfig: move |_path: String| {},
+                on_namespace: Some(EventHandler::new(|_namespace: Option<String>| {})),
+                on_nav_layout: Some(EventHandler::new(|_layout: NavLayout| {})),
                 on_close: move |_| {},
             }
         }
@@ -51,6 +59,8 @@ fn render_with(settings: Settings, system: Appearance, open: bool) -> String {
         open,
         import_text: String::new(),
         import_error: None,
+        namespace: None,
+        nav_layout: NavLayout::Nested,
     };
     let mut dom = VirtualDom::new_with_props(Harness, props);
     dom.rebuild_in_place();
@@ -132,8 +142,8 @@ fn all_twenty_four_themes_are_offered_in_one_list() {
     }
     assert_eq!(html.matches("theme-row").count(), 24, "{html}");
     assert!(!html.contains("theme-group"), "one flat list, no groups");
-    // Appearance, one theme, one density.
-    assert_eq!(html.matches(r#"aria-pressed="true""#).count(), 3, "{html}");
+    // Appearance, one theme, one density, one sidebar layout.
+    assert_eq!(html.matches(r#"aria-pressed="true""#).count(), 4, "{html}");
     assert!(html.contains(r#"class="theme-row on""#), "{html}");
 }
 
@@ -252,6 +262,8 @@ fn the_import_field_and_error_are_rendered() {
         open: true,
         import_text: "{\"themes\":[]}".to_string(),
         import_error: Some("That file carries no themes".to_string()),
+        namespace: None,
+        nav_layout: NavLayout::Nested,
     };
     let mut dom = VirtualDom::new_with_props(Harness, props);
     dom.rebuild_in_place();
@@ -430,6 +442,45 @@ fn the_shadow_tiers_stack_three_layers() {
             );
         }
     }
+}
+
+// The settings Sheet owns the third theme entry point and the navigation controls.
+#[test]
+fn navigation_section_lists_namespaces_and_renamed_layouts() {
+    let html = render(Settings::default(), true);
+    assert!(html.contains("set-navigation"), "{html}");
+    assert!(html.contains(r#"data-settings="namespace""#), "{html}");
+    assert!(html.contains("All namespaces"), "{html}");
+    assert!(html.contains(r#"value="default""#), "{html}");
+    assert!(html.contains(r#"value="prod""#), "{html}");
+    assert!(html.contains(r#"data-layout="tree""#), "{html}");
+    assert!(html.contains(r#"data-layout="grid""#), "{html}");
+    assert!(html.contains(">Nested<"), "{html}");
+    assert!(html.contains(">Grid<"), "{html}");
+    assert!(!html.contains("Tree-grid"), "{html}");
+    assert!(!html.contains(">Tree<"), "{html}");
+}
+
+#[test]
+fn selected_namespace_shows_clear_and_grid_is_pressed() {
+    let props = HarnessProps {
+        settings: Settings::default(),
+        system: Appearance::Dark,
+        open: true,
+        import_text: String::new(),
+        import_error: None,
+        namespace: Some("prod".to_string()),
+        nav_layout: NavLayout::Grid,
+    };
+    let mut dom = VirtualDom::new_with_props(Harness, props);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    assert!(html.contains("Clear namespace filter"), "{html}");
+    assert!(html.contains(r#"value="prod" selected"#), "{html}");
+    let grid_at = html.find(r#"data-layout="grid""#).expect("grid button");
+    let tag_end = html[grid_at..].find('>').expect("grid tag close");
+    let grid_tag = &html[grid_at..grid_at + tag_end];
+    assert!(grid_tag.contains(r#"aria-pressed="true""#), "{grid_tag}");
 }
 
 // A card's edge is --border; the dividers inside it are hairlines.

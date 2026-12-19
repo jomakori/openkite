@@ -1342,6 +1342,11 @@ pre.yaml .y-d{color:color-mix(in oklab,var(--terminal-fg) 55%, transparent)}
 .theme-row .theme-slot{flex:0 0 auto;font-size:9px;font-weight:600;letter-spacing:.06em;color:var(--accent);border:1px solid color-mix(in oklab,var(--accent) 45%, transparent);border-radius:3px;padding:0 3px;line-height:13px}
 .theme-name{font-size:11.5px;color:var(--fg)}
 .set-row{display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap}
+.set-ns-pill{width:100%;margin:0;min-height:44px;background:var(--surface);border-color:var(--border)}
+.set-ns-pill .icon:first-child{margin-left:12px}
+.set-ns-select{flex:1;min-width:0;min-height:44px;border:0;background:transparent;color:var(--fg);font-family:var(--font-mono);font-size:12px;padding:0 12px 0 8px;appearance:none;cursor:pointer}
+.set-ns-select:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:var(--r-sm)}
+.set-ns-pill .set-ns-clear{display:inline-grid;place-items:center;width:40px;min-width:40px;padding:0;border:0;background:transparent;color:var(--muted);cursor:pointer}
 .set-label{flex:0 0 100%;font-size:11.5px;color:var(--muted)}
 .set-import{flex:1;min-width:0;resize:vertical;padding:8px 10px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface);color:var(--fg)}
 .set-error{margin:0;font-size:11.5px;color:var(--danger)}

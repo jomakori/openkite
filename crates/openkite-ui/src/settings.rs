@@ -4,7 +4,7 @@
 //! so every surface keeps reading `var(--…)` and a switch is a repaint, not a
 //! reload.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Every custom property a theme is allowed to set.
 pub const TOKENS: [&str; 12] = [
@@ -24,7 +24,7 @@ pub const TOKENS: [&str; 12] = [
 ];
 
 /// Whether a theme paints light or dark, so the platform scrollbars match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Appearance {
     Light,
     Dark,
@@ -110,7 +110,7 @@ impl Density {
 }
 
 /// A set of token overrides, plus the name it shows up as in the picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Theme {
     pub id: String,
     pub name: String,
