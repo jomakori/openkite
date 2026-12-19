@@ -462,7 +462,7 @@ fn events_panel(data: &InspectorData) -> Element {
         }
     } else if data.events.is_empty() {
         rsx! {
-            p { class: "empty-hint", "data-events": "empty", "No events in the last 15 minutes." }
+            p { class: "empty-hint", "data-events": "empty", "No events for this object." }
         }
     } else {
         rsx! {}
@@ -905,6 +905,22 @@ mod tests {
         dioxus_ssr::render(&dom)
     }
 
+    #[derive(Props, Clone, PartialEq)]
+    struct EventsHarnessProps {
+        data: InspectorData,
+    }
+
+    #[allow(non_snake_case)]
+    fn EventsHarness(props: EventsHarnessProps) -> Element {
+        events_panel(&props.data)
+    }
+
+    fn render_events(data: InspectorData) -> String {
+        let mut dom = VirtualDom::new_with_props(EventsHarness, EventsHarnessProps { data });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
     fn card(label: &str, value: &str, samples: &[u8]) -> MetricCard {
         MetricCard {
             label: label.to_string(),
@@ -1029,6 +1045,29 @@ mod tests {
             panel.contains(&row),
             "the card draws its own samples: {panel}"
         );
+    }
+
+    #[test]
+    fn events_empty_hint_does_not_claim_a_time_window() {
+        let empty = render_events(InspectorData {
+            detail_state: DetailState::Loaded,
+            ..InspectorData::default()
+        });
+        assert!(empty.contains("No events for this object."), "{empty}");
+        assert!(!empty.contains("15 minutes"), "{empty}");
+
+        let pending = render_events(InspectorData {
+            detail_state: DetailState::Loading,
+            ..InspectorData::default()
+        });
+        assert!(pending.contains("Fetching events"), "{pending}");
+
+        let failed = render_events(InspectorData {
+            detail_state: DetailState::Failed,
+            detail_error: Some("events could not be read".to_owned()),
+            ..InspectorData::default()
+        });
+        assert!(failed.contains("events could not be read"), "{failed}");
     }
 
     #[test]

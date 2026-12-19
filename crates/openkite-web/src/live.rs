@@ -185,10 +185,13 @@ impl Live {
             .map(|container| container.name.clone())
     }
 
-    /// Aggregated events for `/events`, optionally scoped to one involved object.
+    /// Events for `/events`, optionally scoped to one involved object, collapsed inside the
+    /// 15-minute aggregation window.
     ///
     /// The object scope is a field selector on the apiserver (`involvedObject.uid=<uid>`), so
-    /// a per-object tab lists exactly the events the server attributes to that object.
+    /// a per-object query lists exactly the events the server attributes to that object.
+    /// The inspector sidebar does not call this: it uses `POST /api/detail`, which keeps the
+    /// object's full event history without the window.
     pub async fn events(&self, object_uid: Option<&str>) -> Vec<openkite_ui::inspector::Event> {
         let Live::Connected(engine) = self else {
             return Vec::new();
@@ -598,8 +601,9 @@ impl Live {
             }
         };
 
-        // Events are the same aggregation `/events` renders, scoped by the apiserver to the
-        // object's own uid so a per-object tab lists exactly what the cluster attributes to it.
+        // Events are scoped by the apiserver to the object's own uid so the inspector's Events
+        // tab lists exactly what the cluster attributes to it. Unlike `/events`, this is the
+        // object's full history: no 15-minute window drops older Events.
         let uid = raw
             .pointer("/metadata/uid")
             .and_then(serde_json::Value::as_str)
@@ -644,20 +648,7 @@ impl Live {
             )
         };
 
-        let yaml = manifest_yaml(&raw);
-
-        Ok(ObjectDetail {
-            containers: containers_from(&raw),
-            // An empty render is a failed render: the pane says "pending" rather than
-            // claiming a manifest it cannot show.
-            yaml: (!yaml.is_empty()).then_some(yaml),
-            events: aggregated_event_rows(&events)
-                .iter()
-                .map(DetailEvent::from_event)
-                .collect(),
-            metrics,
-            note,
-        })
+        Ok(object_detail_from(&raw, &events, metrics, note))
     }
 
     pub async fn table(&self, trends: bool) -> Vec<Row> {
@@ -1684,11 +1675,51 @@ fn units(seconds: i64) -> String {
     openkite_ui::format_age(Some(seconds))
 }
 
-/// Collapses raw events into the rows the events view renders: one row per cause inside the
-/// aggregation window, newest first, carrying its occurrence count and observed span.
+/// The object detail the inspector renders: containers and manifest off the raw object,
+/// plus every Event the apiserver listed for its uid.
+///
+/// The Events list uses full-history aggregation (`without_window`), not the 15-minute
+/// aggregation `/events` renders. The sidebar's Events tab belongs to one object and must
+/// keep Events of any age; the `/events` table keeps the live recent window.
+fn object_detail_from(
+    raw: &serde_json::Value,
+    events: &[Event],
+    metrics: Option<DetailMetrics>,
+    note: Option<String>,
+) -> ObjectDetail {
+    let yaml = manifest_yaml(raw);
+    ObjectDetail {
+        containers: containers_from(raw),
+        // An empty render is a failed render: the pane says "pending" rather than
+        // claiming a manifest it cannot show.
+        yaml: (!yaml.is_empty()).then_some(yaml),
+        events: detail_events(events),
+        metrics,
+        note,
+    }
+}
+
+/// Maps raw Events into the wire detail's Events list, retaining all history.
+fn detail_events(events: &[Event]) -> Vec<DetailEvent> {
+    let now = openkite_engine::events::now_millis();
+    inspector_event_rows(openkite_engine::events::aggregate_all_rows(events, now))
+        .iter()
+        .map(DetailEvent::from_event)
+        .collect()
+}
+
+/// Collapses raw events into the rows the `/events` view renders: one row per cause inside
+/// the 15-minute aggregation window, newest first, carrying its occurrence count and
+/// observed span.
 fn aggregated_event_rows(events: &[Event]) -> Vec<openkite_ui::inspector::Event> {
-    aggregated_events(events)
-        .into_iter()
+    inspector_event_rows(aggregated_events(events))
+}
+
+/// Flattens engine event rows into the inspector's event shape.
+fn inspector_event_rows(
+    rows: Vec<openkite_engine::projection::Row>,
+) -> Vec<openkite_ui::inspector::Event> {
+    rows.into_iter()
         .filter_map(|row| {
             let openkite_engine::projection::RowStatus::Event(status) = row.status else {
                 return None;
@@ -1708,8 +1739,10 @@ fn aggregated_event_rows(events: &[Event]) -> Vec<openkite_ui::inspector::Event>
         .collect()
 }
 
-/// The same aggregation as [`aggregated_event_rows`], still in its engine shape: `/events`
-/// needs the involved object's kind, name and namespace, which the UI `Event` drops.
+/// The 15-minute aggregation `/events` renders, still in its engine shape: `/events` needs
+/// the involved object's kind, name and namespace, which the UI `Event` drops. The object
+/// detail sidebar deliberately does not use this path; it calls
+/// [`openkite_engine::events::aggregate_all_rows`] so older Events stay visible.
 fn aggregated_events(events: &[Event]) -> Vec<openkite_engine::projection::Row> {
     let now = openkite_engine::events::now_millis();
     let mut aggregator = openkite_engine::events::EventAggregator::new();
@@ -2383,6 +2416,87 @@ mod tests {
         let rows = aggregated_event_rows(&events);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "Error");
+    }
+
+    fn event_at(uid: &str, reason: &str, message: &str, count: i32, at: u64) -> Event {
+        let stamp =
+            Time(k8s_openapi::jiff::Timestamp::from_millisecond(at as i64).expect("timestamp"));
+        Event {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some(format!("cache-2f1a-uvwxy.{uid}")),
+                namespace: Some("demo".to_owned()),
+                uid: Some(uid.to_owned()),
+                ..Default::default()
+            },
+            type_: Some("Warning".to_owned()),
+            reason: Some(reason.to_owned()),
+            message: Some(message.to_owned()),
+            count: Some(count),
+            involved_object: k8s_openapi::api::core::v1::ObjectReference {
+                kind: Some("Pod".to_owned()),
+                name: Some("cache-2f1a-uvwxy".to_owned()),
+                namespace: Some("demo".to_owned()),
+                uid: Some("pod-uid".to_owned()),
+                ..Default::default()
+            },
+            first_timestamp: Some(stamp.clone()),
+            last_timestamp: Some(stamp),
+            ..Event::default()
+        }
+    }
+
+    #[test]
+    fn old_events_reach_the_object_detail_events_list() {
+        let old_at = openkite_engine::events::now_millis().saturating_sub(2 * 60 * 60 * 1_000);
+        let events = vec![event_at(
+            "ev-old",
+            "BackOff",
+            "Back-off restarting failed container app",
+            3,
+            old_at,
+        )];
+
+        let detail = object_detail_from(
+            &serde_json::json!({
+                "metadata": { "name": "cache-2f1a-uvwxy", "namespace": "demo", "uid": "pod-uid" }
+            }),
+            &events,
+            None,
+            None,
+        );
+
+        assert_eq!(
+            detail.events.len(),
+            1,
+            "old event stays: {:?}",
+            detail.events
+        );
+        let event = &detail.events[0];
+        assert_eq!(event.reason, "BackOff");
+        assert_eq!(event.count, 3);
+        assert_eq!(event.kind, "Warning");
+        assert!(event.warning);
+        assert_eq!(event.age, "2h");
+        let wire = serde_json::to_value(&detail).expect("detail serializes");
+        assert_eq!(wire["events"][0]["reason"], "BackOff");
+        assert_eq!(wire["events"][0]["count"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn the_events_table_window_still_drops_old_events() {
+        let old_at = openkite_engine::events::now_millis().saturating_sub(2 * 60 * 60 * 1_000);
+        let events = vec![event_at(
+            "ev-old",
+            "BackOff",
+            "Back-off restarting failed container app",
+            3,
+            old_at,
+        )];
+        let rows = aggregated_event_rows(&events);
+        assert!(
+            rows.is_empty(),
+            "/events keeps its 15-minute window: {rows:?}"
+        );
     }
 
     #[test]

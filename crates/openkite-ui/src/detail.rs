@@ -19,7 +19,8 @@ pub struct ObjectDetail {
     /// apiserver keeps for its own bookkeeping.
     #[serde(default)]
     pub yaml: Option<String>,
-    /// Recent events whose `involvedObject` is this object, newest first.
+    /// Every event whose `involvedObject` is this object, newest first (full history,
+    /// not limited to the `/events` 15-minute window).
     #[serde(default)]
     pub events: Vec<DetailEvent>,
     /// Live usage, when the cluster reports it for this object at all.
