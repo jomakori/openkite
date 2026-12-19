@@ -575,3 +575,154 @@ fn the_sheet_carries_a_grip_that_closes_it() {
         "the orb lets the browser cancel the pull as a scroll: {css}"
     );
 }
+
+/// The pull grip is real, visible markup rendered by the sheet itself: a named button with
+/// the mockup's `.pull-grip` styling, placed after the sheet and backdrop so the sibling
+/// rules can hide it while the sheet is open, and kept out of the tab order on the way.
+#[test]
+fn the_pull_grip_is_mounted_by_the_sheet_and_hidden_when_inactive() {
+    let html = render(Seed::closed());
+    let grip_at = html
+        .find(r#"id="pullGrip""#)
+        .expect("the visible pull grip");
+    let tail = &html[grip_at..];
+    let button = &tail[..tail.find("</button>").expect("the grip closes")];
+    assert!(button.contains(r#"type="button""#), "{button}");
+    assert!(button.contains(r#"class="pull-grip""#), "{button}");
+    assert!(
+        button.contains(r#"aria-controls="searchSheet""#),
+        "{button}"
+    );
+    assert!(button.contains(r#"aria-label="Search""#), "{button}");
+    assert!(button.contains("pg-label"), "the visible label: {button}");
+    assert!(button.contains("pg-chev"), "the pull chevron: {button}");
+    assert!(button.contains(r##"href="#i-search""##), "{button}");
+    assert!(button.contains(r##"href="#i-chevron""##), "{button}");
+
+    // After the backdrop: `.search-sheet.open + .sheet-backdrop` stays adjacent, and the
+    // `~` sibling rule can hide the grip while the sheet is showing.
+    let backdrop_at = html.find(r#"class="sheet-backdrop""#).expect("backdrop");
+    let zone_at = html.find(r#"id="pullZone""#).expect("pull zone");
+    assert!(
+        backdrop_at < grip_at && grip_at < zone_at,
+        "the grip sits beside the sheet, not inside its result list"
+    );
+
+    let css = include_str!("../src/search_sheet.css");
+    assert!(
+        css.contains(".pull-grip.away"),
+        "the script's away class is unstyled: {css}"
+    );
+    assert!(
+        css.contains(".search-sheet.open ~ .pull-grip"),
+        "the grip is not hidden from CSS alone while the sheet is open: {css}"
+    );
+    assert!(
+        css.contains("visibility:hidden") && css.contains("pointer-events:none"),
+        "a transparent grip would still take pointers or tab focus: {css}"
+    );
+    assert!(
+        css.contains("@media (prefers-reduced-motion:reduce)"),
+        "the grip's own motion ignores the reduced-motion preference: {css}"
+    );
+}
+
+/// The pull answers at the scroller's top only. `.main` is the console's scroll box rather
+/// than the page, and the grip lives beside the sheet, so the lookup is the live tree's
+/// `.main`; scrolling it hides the grip until it returns, and the class observer catches
+/// the sheet opening without a scroll.
+#[test]
+fn the_pull_grip_answers_only_while_the_main_scroller_is_at_the_top() {
+    let drag = scripts()
+        .into_iter()
+        .find(|script| script.contains("__okSheetDrag"))
+        .expect("the drag gesture installs a listener");
+    assert!(
+        drag.contains("live('.main')"),
+        "the scroller is not the live tree's .main: {drag}"
+    );
+    assert!(
+        drag.contains("if (main) return main.scrollTop;"),
+        "the scroll top is not read from the real scroller: {drag}"
+    );
+    assert!(
+        drag.contains("if (mainScrollTop() > 0) return;"),
+        "a scrolled page can still start a pull: {drag}"
+    );
+    assert!(
+        drag.contains(
+            "document.addEventListener('scroll', updateGrip, { capture: true, passive: true })"
+        ),
+        "the grip never re-checks on scroll: {drag}"
+    );
+    assert!(
+        drag.contains("new MutationObserver(updateGrip)")
+            && drag.contains("attributeFilter: ['class']"),
+        "opening/closing the sheet does not update the grip: {drag}"
+    );
+    assert!(
+        drag.contains("event.isPrimary === false"),
+        "a secondary touch can hijack an active drag: {drag}"
+    );
+    assert!(
+        drag.contains("drag.pullZone && !drag.pulling")
+            && drag.contains("Math.abs(raw) < SLOP && Math.abs(dx) < SLOP")
+            && drag.contains("travel <= 0 || travel <= Math.abs(dx)"),
+        "the top strip does not wait out a slop and reject sideways/upward drags: {drag}"
+    );
+}
+
+/// The gesture arithmetic: down follows the sheet from -100% to 0 and opens past the same
+/// fraction of its height; the sheet grip drags up from 0 to -100% to close; a release or
+/// cancel below the threshold clears every inline trace so CSS snaps it back.
+#[test]
+fn pull_gesture_opens_down_closes_up_and_resets_below_the_threshold() {
+    let drag = scripts()
+        .into_iter()
+        .find(|script| script.contains("__okSheetDrag"))
+        .expect("the drag gesture installs a listener");
+    assert!(drag.contains("const PASS = 0.38;"), "{drag}");
+    assert!(
+        drag.contains("const travel = drag.mode === 'close' ? -raw : raw;"),
+        "the close drag is not the upward direction: {drag}"
+    );
+    assert!(
+        drag.contains("const pct = (mode === 'close' ? -progress : progress - 1) * 100;"),
+        "a closed drag must reveal downward and an open close drag must leave upward: {drag}"
+    );
+    assert!(
+        drag.contains("const passed = state.pulling && state.progress > PASS;"),
+        "release does not commit on the per-height threshold: {drag}"
+    );
+    assert!(
+        drag.contains("const tapped = state.abs < TWITCH && (state.mode === 'close' || state.orb || state.pullGrip);"),
+        "taps and short drags are confused: {drag}"
+    );
+    assert!(
+        drag.contains("drag.abs = Math.max(Math.abs(raw), Math.abs(dx));"),
+        "opposite-direction movement can still count as a tap: {drag}"
+    );
+    let settle_at = drag
+        .find("sheet.style.transform = '';")
+        .expect("inline transform");
+    let cancel_at = drag.find("if (cancelled) {").expect("cancel path");
+    assert!(
+        settle_at < cancel_at,
+        "cancel leaves the sheet displaced: {drag}"
+    );
+    assert!(
+        drag[cancel_at..].starts_with("if (cancelled) {\n      settle();\n      return;\n    }"),
+        "cancel does not settle before returning: {drag}"
+    );
+    assert!(
+        drag.contains("sheet.classList.remove('pulling')")
+            && drag.contains("handle.style.removeProperty('--pull')"),
+        "settling leaves the pulling class or chevron rotation behind: {drag}"
+    );
+    assert!(
+        drag.contains(
+            "event.detail > 0 || !event.target.closest || !event.target.closest('#pullGrip')"
+        ),
+        "a pointer tap can double-fire the pull grip's keyboard click path: {drag}"
+    );
+}
