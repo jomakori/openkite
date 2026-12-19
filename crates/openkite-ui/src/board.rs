@@ -141,7 +141,7 @@ mod tests {
     use crate::overview::Size;
 
     // Default order is [Attention(F), Usage(F), Problems(H), Restarts(H),
-    // Capacity(H), Nodes(H), Health(H), Argo(H), Events(F)].
+    // Capacity(H), Nodes(H), Health(H), Events(F)].
 
     #[test]
     fn toggle_edit_round_trips() {
@@ -204,7 +204,6 @@ mod tests {
                 WidgetId::Nodes,
                 WidgetId::Problems,
                 WidgetId::Health,
-                WidgetId::Argo,
                 WidgetId::Events,
             ]
         );
@@ -220,8 +219,8 @@ mod tests {
     fn move_refuses_to_cross_a_full_boundary_but_passes_compatible_neighbours() {
         let mut layout = OverviewLayout::default();
 
-        // Problems is Half; a run of five Half widgets (Restarts, Capacity,
-        // Nodes, Health, Argo) separates it from the Full Events widget.
+        // Problems is Half; a run of four Half widgets (Restarts, Capacity,
+        // Nodes, Health) separates it from the Full Events widget.
         // Asking for 10 steps should walk past every compatible neighbour
         // and then stop dead at the Full boundary instead of crossing it.
         apply(
@@ -241,7 +240,6 @@ mod tests {
                 WidgetId::Capacity,
                 WidgetId::Nodes,
                 WidgetId::Health,
-                WidgetId::Argo,
                 WidgetId::Problems,
                 WidgetId::Events,
             ],

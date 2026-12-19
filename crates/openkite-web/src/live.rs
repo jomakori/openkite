@@ -22,9 +22,7 @@ use openkite_engine::Engine;
 use openkite_ui::detail::{DetailEvent, DetailMetrics, ObjectDetail};
 use openkite_ui::inspector::{Container, MetricCard, Range};
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
-use openkite_ui::overview::{
-    ArgoRow, CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout,
-};
+use openkite_ui::overview::{CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout};
 use openkite_ui::shell::{Connection, Counts};
 use openkite_ui::table::{ColumnView, Row};
 use openkite_ui::{CatalogueKind, CATALOGUE};
@@ -283,15 +281,14 @@ impl Live {
         };
         let client = engine.client();
 
-        // One round-trip window for all six lists: `join!` keeps a slow kind from
+        // One round-trip window for all seven lists: `join!` keeps a slow kind from
         // stacking its timeout on top of the others.
-        let (pods, nodes_raw, namespaces_raw, events_raw, deployments, argo, pod_usage, node_usage) = tokio::join!(
+        let (pods, nodes_raw, namespaces_raw, events_raw, deployments, pod_usage, node_usage) = tokio::join!(
             timed(list_all::<Pod>(client.clone())),
             timed(list_all::<Node>(client.clone())),
             timed(list_all::<Namespace>(client.clone())),
             timed(list_all::<Event>(client.clone())),
             timed(list_all::<Deployment>(client.clone())),
-            timed(fetch_argo_apps(client.clone())),
             timed(fetch_pod_usage(client.clone())),
             timed(fetch_node_usage(client.clone())),
         );
@@ -300,7 +297,6 @@ impl Live {
         let namespaces_raw = namespaces_raw.unwrap_or_default();
         let events_raw = events_raw.unwrap_or_default();
         let deployments = deployments.unwrap_or_default();
-        let argo = argo.unwrap_or_default();
         let pod_usage_answered = pod_usage.is_some();
         let node_usage_answered = node_usage.is_some();
         let pod_usage = pod_usage.unwrap_or_default();
@@ -327,7 +323,6 @@ impl Live {
                 pod_usage_answered || node_usage_answered,
             ));
         data.nodes = node_rows(&nodes_raw, &pods);
-        data.argo = argo;
         data.events = event_rows(&events_raw);
         data.namespaces = namespace_counts(&namespaces_raw, &pods);
         data.capacity = pressure.gauges(pods.len());
@@ -781,8 +776,8 @@ impl Live {
     }
 
     /// The raw objects of `plural`, resolved through discovery exactly as [`Self::rows_for`]
-    /// does. Surfaces that project more of an object than a table row (the Argo CD grid reads
-    /// `spec.project` and `status.resources`) take the objects themselves instead of rows.
+    /// does. Surfaces that project more of an object than a table row take the objects
+    /// themselves instead of rows.
     /// Failures degrade to no objects plus a reason, never to an error page.
     pub async fn objects_for(&self, plural: &str, namespace: Option<&str>) -> ObjectsFound {
         let Live::Connected(engine) = self else {
@@ -1338,35 +1333,6 @@ where
     Ok(list.items)
 }
 
-/// Argo CD `Application` CRs in the `argocd` namespace, best-effort (CRD may not be installed).
-async fn fetch_argo_apps(client: kube::Client) -> Result<Vec<ArgoRow>, kube::Error> {
-    let gvk = GroupVersionKind {
-        group: "argoproj.io".to_owned(),
-        version: "v1alpha1".to_owned(),
-        kind: "Application".to_owned(),
-    };
-    let resource = ApiResource::from_gvk(&gvk);
-    let api: Api<DynamicObject> = Api::namespaced_with(client, "argocd", &resource);
-    let list = api.list(&ListParams::default()).await?;
-    Ok(list
-        .items
-        .iter()
-        .map(|item| {
-            let name = item.metadata.name.clone().unwrap_or_default();
-            let sync = dynamic_str(item, &["status", "sync", "status"])
-                .unwrap_or_else(|| "Unknown".to_owned());
-            let health = dynamic_str(item, &["status", "health", "status"])
-                .unwrap_or_else(|| "Unknown".to_owned());
-            ArgoRow {
-                id: format!("argo/{name}"),
-                name,
-                sync,
-                health,
-            }
-        })
-        .collect())
-}
-
 /// Walks a dotted path into a `DynamicObject`'s free-form data and reads a string leaf.
 /// Where a trend column keeps its history: one feed per row id, so a row's line survives
 /// page loads for as long as the process lives. A feed that was told its surface is
@@ -1489,14 +1455,6 @@ fn usage_pct(used: f64, reserved: f64) -> Option<u8> {
         return None;
     }
     Some(((used / reserved) * 100.0).round().clamp(0.0, 999.0) as u8)
-}
-
-fn dynamic_str(item: &DynamicObject, path: &[&str]) -> Option<String> {
-    let mut value = &item.data;
-    for key in path {
-        value = value.get(key)?;
-    }
-    value.as_str().map(str::to_owned)
 }
 
 /// Pod rows for both the overview board and the pods table. Columns mirror

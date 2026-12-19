@@ -250,8 +250,8 @@ async fn every_page_carries_the_mobile_drawer_and_tab_bar() {
 async fn the_phone_tab_bar_marks_the_open_view() {
     let live = Arc::new(fixtures::connect().await);
     let (_, overview) = fetch(live.clone(), "/").await;
-    // The third tab is the dock switch, not the overview route (the mockup's bottom bar carries
-    // Workloads, Argo CD and Console only), so no tab is marked on the overview page.
+    // The second tab is the dock switch, not the overview route (the mockup's bottom bar carries
+    // Workloads and Console only), so no tab is marked on the overview page.
     assert!(
         !overview.contains("class=\"bottom-tab active\""),
         "a tab is marked on the overview page, which has no tab of its own"
@@ -266,13 +266,9 @@ async fn the_phone_tab_bar_marks_the_open_view() {
         table.contains("class=\"bottom-tab active\" href=\"/table\""),
         "the workloads tab is not marked while a workload table is open"
     );
-    let (_, argo) = fetch(live, "/custom-resources/applications").await;
+    let (_, applications) = fetch(live, "/custom-resources/applications").await;
     assert!(
-        argo.contains("href=\"/custom-resources/applications\""),
-        "the applications tab does not point at the applications surface"
-    );
-    assert!(
-        argo.contains("bottom-tab active"),
-        "the applications tab is not marked on its own surface"
+        !applications.contains("bottom-tab active"),
+        "Applications is an ordinary custom resource, not a bottom-nav tab"
     );
 }

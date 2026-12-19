@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 use openkite_ui::overview::{
-    ArgoRow, BoardAction, CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout, WidgetId,
+    BoardAction, CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout, WidgetId,
 };
 use openkite_ui::overview_view::{MetricDetail, Overview, UsageGauges, UsagePanelShell};
 use openkite_ui::shell::{AppShell, Connection, Counts};
@@ -63,26 +63,6 @@ fn data() -> OverviewData {
             mem_pct: 97,
             note: "MemoryPressure".into(),
             degraded: true,
-        },
-    ];
-    d.argo = vec![
-        ArgoRow {
-            id: "argo/openkite".into(),
-            name: "openkite".into(),
-            sync: "Synced".into(),
-            health: "Healthy".into(),
-        },
-        ArgoRow {
-            id: "argo/monitoring".into(),
-            name: "monitoring".into(),
-            sync: "OutOfSync".into(),
-            health: "Degraded".into(),
-        },
-        ArgoRow {
-            id: "argo/ingress".into(),
-            name: "ingress".into(),
-            sync: "Synced".into(),
-            health: "Healthy".into(),
         },
     ];
     d.events = vec![
@@ -260,7 +240,7 @@ fn main() {
     let mut layout = OverviewLayout::default();
     if mode == "editing" {
         layout.editing = true;
-        layout.hide(WidgetId::Argo);
+        layout.hide(WidgetId::Health);
     }
 
     let (body, theme, title) = if mode.starts_with("usage") {

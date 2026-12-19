@@ -22,8 +22,9 @@ at `/` (plus `/table`, `/events` and `/styles/console.css`) over the engine's de
 fixtures, exposes `/healthz`, and honours `PORT`. The console is the real thing:
 workload table with selection and bulk actions, log dock, resource inspector, nav
 tree, command palette, overview with capacity meters and the usage drill-down, and
-the settings pane with 24 presets, plus the YAML manifest editor. The Argo CD
-application view is specified and styled ahead of the live cluster wiring.
+the settings pane with 24 presets, plus the YAML manifest editor. Argo CD
+Applications are ordinary custom resources under Definitions, with no dedicated
+console surface.
 
 The engine holds the cluster side: informer caches, refcounted interest, coalesced
 update batches, pod exec, port-forward and log streaming, plus the workload actions.

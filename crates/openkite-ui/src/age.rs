@@ -1,5 +1,5 @@
 //! The one place the whole console computes an age. Every surface that shows "how long
-//! ago" — the Argo CD grid, the resource tables, the events panel — renders through
+//! ago" — the resource tables and the events panel — renders through
 //! [`format_age`], so there is exactly one kubectl-style duration format in the codebase
 //! instead of three slightly different copies of it.
 //!

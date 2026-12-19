@@ -262,7 +262,6 @@ mod tests {
             "problems-all",
             "degraded",
             "warnings",
-            "argo",
             "gadgets",
         ] {
             assert_eq!(kind_path(key), None, "{key}");
@@ -296,7 +295,6 @@ mod tests {
             "degraded",
             "warnings",
             "nodes",
-            "argo",
         ] {
             assert!(!html.contains(&format!("href=\"/{key}\"")), "{key}: {html}");
         }
