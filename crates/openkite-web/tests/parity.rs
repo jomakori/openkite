@@ -22,6 +22,8 @@ async fn surfaces(live: &Live) -> Vec<String> {
         .into_iter()
         .flat_map(|group| group.entries)
         .map(|entry| entry.path)
+        // Definitions has its own drill-down page, not a table surface.
+        .filter(|path| path != "/custom-resources/crds")
         .collect()
 }
 
