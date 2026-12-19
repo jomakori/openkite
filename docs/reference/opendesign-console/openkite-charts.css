@@ -369,15 +369,15 @@ a.nav-item{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;te
 .nav-items[hidden]{display:none}
 
 
-.ns-pill{display:inline-flex;align-items:center;flex:0 0 auto;margin-left:auto;margin-right:4px;border:1px solid color-mix(in oklab,var(--accent) 55%, var(--border));border-radius:99px;background:color-mix(in oklab,var(--accent) 12%, var(--mix));overflow:hidden}
+.ns-pill{display:inline-flex;align-items:center;flex:0 0 auto;margin-left:auto;margin-right:4px;border:1px solid color-mix(in oklab,var(--accent) 55%, var(--border));border-radius:99px;background:color-mix(in oklab,var(--accent) 12%, var(--surface-solid));overflow:hidden}
 .ns-pill[hidden]{display:none}
 .ns-pill button{min-height:44px;gap:6px;font-size:12px;color:var(--fg);border-radius:0}
 #nsPillBtn{padding:0 6px 0 12px;font-family:var(--font-mono);max-width:200px}
 #nsPillBtn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #nsPillClear{width:40px;min-width:40px;padding:0}
-.ns-pill button:hover{background:color-mix(in oklab,var(--accent) 18%, var(--mix))}
+.ns-pill button:hover{background:color-mix(in oklab,var(--accent) 18%, var(--surface-solid))}
 .ns-pill .icon{width:13px;height:13px;color:var(--accent)}
-.ns-menu{z-index:130;width:min(280px,calc(100vw - 16px));max-height:min(420px,70vh);overflow-y:auto}
+.ns-menu{z-index:130;width:min(280px,calc(100vw - 16px));max-height:min(420px,70vh);overflow-y:auto;background:var(--surface-solid);border-color:var(--border)}
 .ns-menu .rm-item small{margin-left:auto;font-family:var(--font-mono);font-size:10.5px;color:var(--muted)}
 .ov-ns-note{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;padding:6px 6px 6px 14px;border:1px solid color-mix(in oklab,var(--accent) 45%, var(--border));border-radius:var(--r-md);background:color-mix(in oklab,var(--accent) 9%, var(--mix));font-size:12.5px}
 @media (max-width:767px){ .ns-pill{margin-left:0} #nsPillBtn{max-width:110px;padding-left:10px} }
@@ -1041,8 +1041,8 @@ html,body{overscroll-behavior-y:contain}
 .insp-nav{display:none !important}
 
 
-.topbar-actions .ns-pill{margin:0 6px 0 0;border-color:var(--border);background:var(--surface)}
-.topbar-actions .ns-pill.active{border-color:color-mix(in oklab,var(--accent) 55%, var(--border));background:color-mix(in oklab,var(--accent) 10%, var(--surface))}
+.topbar-actions .ns-pill{margin:0 6px 0 0;border-color:var(--border);background:var(--surface-solid)}
+.topbar-actions .ns-pill.active{border-color:color-mix(in oklab,var(--accent) 55%, var(--border));background:color-mix(in oklab,var(--accent) 10%, var(--surface-solid))}
 .topbar-actions .ns-pill:not(.active) #nsPillBtn{padding-right:10px}
 #nsPillBtn{padding:0 10px 0 12px;font-family:var(--font-sans)}
 .ns-pill.active #nsPillBtn{font-family:var(--font-mono);padding-right:6px}
@@ -1343,7 +1343,7 @@ pre.yaml .y-d{color:color-mix(in oklab,var(--terminal-fg) 55%, transparent)}
 .theme-row .theme-slot{flex:0 0 auto;font-size:9px;font-weight:600;letter-spacing:.06em;color:var(--accent);border:1px solid color-mix(in oklab,var(--accent) 45%, transparent);border-radius:3px;padding:0 3px;line-height:13px}
 .theme-name{font-size:11.5px;color:var(--fg)}
 .set-row{display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap}
-.set-ns-pill{width:100%;margin:0;min-height:44px;background:var(--surface);border-color:var(--border)}
+.set-ns-pill{width:100%;margin:0;min-height:44px;background:var(--surface-solid);border-color:var(--border)}
 .set-ns-pill .icon:first-child{margin-left:12px}
 .set-ns-select{flex:1;min-width:0;min-height:44px;border:0;background:transparent;color:var(--fg);font-family:var(--font-mono);font-size:12px;padding:0 12px 0 8px;appearance:none;cursor:pointer}
 .set-ns-select:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:var(--r-sm)}
