@@ -824,6 +824,10 @@ mod server {
                     // Events has its own list surface at /events.
                     continue;
                 }
+                if kind.key == "crds" {
+                    // Definitions has its own drill-down surface at /custom-resources/crds.
+                    continue;
+                }
                 let path = entry_path(kind.group, &kind.key);
                 let (status, html) = body_of(&path).await;
                 assert_eq!(status, StatusCode::OK, "{path} did not resolve");
