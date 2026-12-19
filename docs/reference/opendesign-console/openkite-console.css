@@ -723,7 +723,7 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{
 }
 .bottom-tabs{
   display:grid;
-  grid-template-columns:repeat(3,1fr);
+  grid-template-columns:repeat(2,1fr);
   height:100%;
 }
 .bottom-tab{
