@@ -196,6 +196,58 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{
   padding:2px 6px;
   border-radius:999px;
 }
+/* Settings > Navigation > Grid: compact two-column tiles for each category. */
+.nav-cards{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:2px;
+  margin-top:2px;
+}
+.nav-cards[hidden]{display:none}
+.nav-card{
+  position:relative;
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  justify-content:center;
+  gap:6px;
+  min-width:0;
+  min-height:56px;
+  padding:8px 9px;
+  border-radius:var(--r-sm);
+  color:var(--muted);
+  font-size:11px;
+  line-height:1.15;
+  text-decoration:none;
+}
+.nav-card:hover{background:oklch(var(--glass) / 0.62);color:var(--fg)}
+.nav-card:active{background:oklch(var(--glass) / 0.85)}
+.nav-card.active{
+  background:var(--surface-solid);
+  color:var(--fg);
+  box-shadow:var(--shadow-rest);
+}
+.nav-card .icon{width:15px;height:15px;color:var(--muted)}
+.nav-card.active .icon{color:var(--accent)}
+.nav-card .nc-l{
+  width:100%;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  font-weight:500;
+}
+.nav-card .nav-badge{
+  position:absolute;
+  top:6px;
+  right:6px;
+  font-family:var(--font-mono);
+  font-size:9px;
+  color:var(--muted);
+  background:var(--bg);
+  border:1px solid var(--border);
+  padding:1px 5px;
+  border-radius:999px;
+}
 .sidebar-footer{
   padding:12px 14px;
   border-top:1px solid var(--border);

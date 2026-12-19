@@ -26,6 +26,9 @@ const fn curated(
     }
 }
 
+/// Title of the top-level section reserved for plugin-provided console surfaces.
+pub const PLUGINS_GROUP: &str = "Plugins";
+
 /// Groups in their curated order; the reference prototype's, minus the Argo CD category —
 /// those kinds are ordinary custom resources now.
 pub const GROUP_ORDER: &[&str] = &[
@@ -35,7 +38,8 @@ pub const GROUP_ORDER: &[&str] = &[
     "Network",
     "Storage",
     "Access Control",
-    "Custom Resources",
+    "Definitions",
+    PLUGINS_GROUP,
 ];
 
 /// Sprite symbol the fallback icon lookup uses when no curated kind matches.
@@ -71,22 +75,17 @@ pub const CATALOGUE: &[CatalogueKind] = &[
     curated("roles", "Roles", "Access Control", "projects"),
     curated("clusterroles", "ClusterRoles", "Access Control", "projects"),
     curated("rolebindings", "RoleBindings", "Access Control", "projects"),
-    curated("crds", "Definitions", "Custom Resources", "projects"),
-    curated("certificates", "Certificates", "Custom Resources", "check"),
+    curated("crds", "Definitions", "Definitions", "projects"),
+    curated("certificates", "Certificates", "Definitions", "check"),
     curated(
         "servicemonitors",
         "ServiceMonitors",
-        "Custom Resources",
+        "Definitions",
         "network",
     ),
-    curated("applications", "Applications", "Custom Resources", "argo"),
-    curated(
-        "applicationsets",
-        "ApplicationSets",
-        "Custom Resources",
-        "argo",
-    ),
-    curated("appprojects", "Projects", "Custom Resources", "projects"),
+    curated("applications", "Applications", "Definitions", "argo"),
+    curated("applicationsets", "ApplicationSets", "Definitions", "argo"),
+    curated("appprojects", "Projects", "Definitions", "projects"),
 ];
 
 /// The GVKs curation knows by name: served group, served kind, and the row key it maps to.
@@ -186,6 +185,8 @@ pub struct NavEntry {
     /// Set for resource kinds; the key a counts frame is looked up by.
     pub badge_kind: Option<String>,
     pub enabled: bool,
+    /// False for curated kinds routed by URL but not listed as sidebar rows.
+    pub sidebar: bool,
 }
 
 /// A titled group of rows.
@@ -193,6 +194,13 @@ pub struct NavEntry {
 pub struct NavGroup {
     pub title: &'static str,
     pub entries: Vec<NavEntry>,
+}
+
+impl NavGroup {
+    /// The rows the sidebar lists for this group.
+    pub fn sidebar_entries(&self) -> impl Iterator<Item = &NavEntry> {
+        self.entries.iter().filter(|entry| entry.sidebar)
+    }
 }
 
 /// Sprite symbol id for a catalogue kind, falling back to the generic resource icon.
@@ -206,6 +214,10 @@ pub fn icon_for(key: &str) -> &'static str {
 
 /// Lower-case, dash-separated form of a group title, used as the first path segment.
 pub fn group_slug(group: &str) -> String {
+    // Definitions keeps the existing custom-resources routes.
+    if group == "Definitions" {
+        return "custom-resources".to_owned();
+    }
     let slug: String = group
         .chars()
         .map(|c| {
@@ -246,6 +258,7 @@ pub fn build_nav(kinds: &[CatalogueKind], views: &[CatalogueView]) -> Vec<NavGro
                 path: v.path.to_string(),
                 badge_kind: None,
                 enabled: v.enabled,
+                sidebar: v.enabled,
             })
             .collect();
         entries.extend(
@@ -263,9 +276,10 @@ pub fn build_nav(kinds: &[CatalogueKind], views: &[CatalogueView]) -> Vec<NavGro
                     path: entry_path(title, kind.key.as_ref()),
                     badge_kind: Some(kind.key.to_string()),
                     enabled: true,
+                    sidebar: kind.group != "Definitions" || kind.key == "crds",
                 }),
         );
-        if !entries.is_empty() {
+        if !entries.is_empty() || *title == PLUGINS_GROUP {
             groups.push(NavGroup { title, entries });
         }
     }
@@ -459,7 +473,7 @@ mod tests {
     #[test]
     fn argo_kinds_are_plain_custom_resources() {
         // The Argo CD kinds are registered exactly like Certificates and ServiceMonitors:
-        // curated rows in the Custom Resources group, routed by their plural like every
+        // curated rows in the Definitions group, routed by their plural like every
         // other kind, and no category of their own left in the tree.
         let served = [
             ("argoproj.io", "Application", "applications"),
@@ -478,8 +492,8 @@ mod tests {
         );
         let custom = groups
             .iter()
-            .find(|g| g.title == "Custom Resources")
-            .expect("argo kinds are missing from Custom Resources");
+            .find(|g| g.title == "Definitions")
+            .expect("argo kinds are missing from Definitions");
         let labels: Vec<&str> = custom.entries.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(labels, ["Applications", "ApplicationSets", "Projects"]);
         let paths: Vec<&str> = custom.entries.iter().map(|e| e.path.as_str()).collect();
@@ -497,7 +511,36 @@ mod tests {
     #[test]
     fn group_slug_is_path_safe() {
         assert_eq!(group_slug("Access Control"), "access-control");
-        assert_eq!(group_slug("Custom Resources"), "custom-resources");
+        assert_eq!(group_slug("Definitions"), "custom-resources");
+    }
+
+    #[test]
+    fn plugins_section_is_empty_and_unrouted() {
+        let groups = build_nav(CATALOGUE, VIEWS);
+        let plugins = groups
+            .iter()
+            .find(|g| g.title == PLUGINS_GROUP)
+            .expect("plugins section");
+        assert!(plugins.entries.is_empty());
+        assert!(entry_for_path(&groups, "/plugins").is_none());
+    }
+
+    #[test]
+    fn definitions_group_lists_the_definitions_page() {
+        let groups = build_nav(CATALOGUE, VIEWS);
+        let definitions = groups
+            .iter()
+            .find(|g| g.title == "Definitions")
+            .expect("definitions group");
+        let sidebar: Vec<&str> = definitions
+            .sidebar_entries()
+            .map(|e| e.label.as_str())
+            .collect();
+        assert_eq!(sidebar, ["Definitions"]);
+        assert_eq!(
+            definitions.entries.first().map(|e| e.path.as_str()),
+            Some("/custom-resources/crds")
+        );
     }
 
     #[test]

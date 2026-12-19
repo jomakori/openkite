@@ -26,6 +26,7 @@ struct Kinds {
     applications: ResourceDef,
     projects: ResourceDef,
     applicationsets: ResourceDef,
+    crds: ResourceDef,
     gadgets: ResourceDef,
 }
 
@@ -60,6 +61,13 @@ impl Kinds {
                 "applicationsets",
                 true,
             ),
+            crds: ResourceDef::new(
+                "apiextensions.k8s.io",
+                "v1",
+                "CustomResourceDefinition",
+                "customresourcedefinitions",
+                false,
+            ),
             gadgets: {
                 let mut def = ResourceDef::new(
                     GADGET_GROUP,
@@ -93,6 +101,7 @@ pub fn scenario() -> Scenario {
         .with_resource(kinds.applications.clone())
         .with_resource(kinds.projects.clone())
         .with_resource(kinds.applicationsets.clone())
+        .with_resource(kinds.crds.clone())
         .with_resource(kinds.gadgets.clone());
 
     for name in ["demo", "kube-system", "argocd"] {
@@ -331,6 +340,28 @@ pub fn scenario() -> Scenario {
     ] {
         scenario = scenario.add(&kinds.applicationsets, applicationset(name, url, repo_type));
     }
+
+    scenario = scenario.add(
+        &kinds.crds,
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {
+                "name": "gadgets.example.com",
+                "creationTimestamp": "2026-01-04T09:10:00Z",
+            },
+            "spec": {
+                "group": GADGET_GROUP,
+                "scope": "Namespaced",
+                "names": {
+                    "kind": GADGET_KIND,
+                    "plural": GADGET_PLURAL,
+                    "singular": "gadget",
+                },
+                "versions": [{"name": GADGET_VERSION, "served": true, "storage": true}],
+            },
+        }),
+    );
 
     for (name, phase, capacity) in [("rack-a", "Ready", "3"), ("rack-b", "Draining", "8")] {
         scenario = scenario.add(

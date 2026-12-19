@@ -3,9 +3,12 @@
 use dioxus::prelude::*;
 
 use crate::menu::PopupMenu;
+use crate::namespace_filter::{namespace_filter, set_namespace_filter};
 use crate::nav::{build_nav, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS};
 use crate::search_sheet::{self, Key as SheetKey, Scope};
 use crate::search_sheet_view::{SearchSheet, SearchSheetProps};
+use crate::settings::{builtin_themes, parse_zed_theme, Appearance, Settings};
+use crate::settings_view::{SettingsSheet, ThemeScope};
 
 /// Per-kind row counts behind the nav badges; filled from the cluster, never guessed.
 ///
@@ -63,6 +66,42 @@ impl Connection {
             Connection::Live => "ok",
             Connection::Degraded => "warn",
             Connection::Offline => "err",
+        }
+    }
+}
+
+/// How the sidebar lays out a category's entries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum NavLayout {
+    /// One full-width row per resource.
+    #[default]
+    Nested,
+    /// Compact two-column tiles.
+    Grid,
+}
+
+impl NavLayout {
+    /// Persisted and DOM value; `tree` is kept for existing saved layouts.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nested => "tree",
+            Self::Grid => "grid",
+        }
+    }
+
+    /// Visible label in the settings selector.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nested => "Nested",
+            Self::Grid => "Grid",
+        }
+    }
+
+    /// Reads a stored value, mapping older names onto the current choices.
+    pub fn from_stored(value: &str) -> Self {
+        match value {
+            "grid" | "tree-grid" | "grid-tiles" => Self::Grid,
+            _ => Self::Nested,
         }
     }
 }
@@ -128,6 +167,34 @@ fn NavItem(entry: NavEntry, count: usize, active: bool) -> Element {
     }
 }
 
+/// One compact grid tile for the `Grid` sidebar layout.
+#[component]
+fn NavTile(entry: NavEntry, count: usize, active: bool) -> Element {
+    let class = if active {
+        "nav-card active"
+    } else {
+        "nav-card"
+    };
+    let badge_kind = entry.badge_kind.clone().unwrap_or_default();
+    let title = entry.label.clone();
+    rsx! {
+        a {
+            class: "{class}",
+            href: "{entry.path}",
+            title: "{title}",
+            "data-swap-kind": "{badge_kind}",
+            "data-swap-label": "{entry.label}",
+            "data-nav-card": "true",
+            aria_current: if active { "page" } else { "false" },
+            Icon { name: entry.icon }
+            span { class: "nc-l", "{entry.label}" }
+            if entry.badge_kind.is_some() && count > 0 {
+                span { class: "nav-badge", "data-count": "{badge_kind}", "{count}" }
+            }
+        }
+    }
+}
+
 /// Up to two initials from the connected context, for the footer avatar.
 ///
 /// The console has no signed-in person, so the avatar names the cluster instead: segments
@@ -161,6 +228,21 @@ pub struct AppShellProps {
     /// Opens the settings pane; the shell owns whether it is showing.
     #[props(default)]
     pub on_settings: Option<EventHandler<()>>,
+    /// Settings loaded from persistence; defaults when none were saved.
+    #[props(default)]
+    pub initial_settings: Option<Settings>,
+    /// The platform appearance, used when the preference is `System`.
+    #[props(default = Appearance::Dark)]
+    pub system: Appearance,
+    /// Layout loaded from persistence; the nested rows by default.
+    #[props(default)]
+    pub initial_nav_layout: NavLayout,
+    /// Called with the full settings object after any settings change, so the host persists it.
+    #[props(default)]
+    pub on_settings_change: Option<EventHandler<Settings>>,
+    /// Called with the selected sidebar layout after a change, so the host persists it.
+    #[props(default)]
+    pub on_nav_layout_change: Option<EventHandler<NavLayout>>,
     /// Log/terminal dock, rendered as a sibling of `#page-body` so hydration's
     /// `#page-body` innerHTML copy never duplicates it.
     pub dock: Element,
@@ -180,13 +262,99 @@ pub fn AppShell(props: AppShellProps) -> Element {
         dock,
         ..
     } = props;
-    let open_settings = props.on_settings;
     let kinds = props.kinds.unwrap_or_else(|| CATALOGUE.to_vec());
     let groups: Vec<NavGroup> = build_nav(&kinds, VIEWS);
     let trail: Vec<String> = match entry_for_path(&groups, &active_path) {
         Some((group, entry)) => vec![group.title.to_owned(), entry.label.clone()],
         None => vec!["Overview".to_owned()],
     };
+
+    let notify_settings = props.on_settings;
+    let mut settings_open = use_signal(|| false);
+    let open_settings = EventHandler::new(move |_: ()| {
+        settings_open.set(true);
+        if let Some(handler) = notify_settings {
+            handler.call(());
+        }
+    });
+    let close_settings = EventHandler::new(move |_: ()| settings_open.set(false));
+    let mut settings = use_signal(|| props.initial_settings.clone().unwrap_or_default());
+    let system = props.system;
+    let persist_settings = props.on_settings_change;
+    let commit_settings = EventHandler::new(move |next: Settings| {
+        settings.set(next.clone());
+        if let Some(handler) = persist_settings {
+            handler.call(next);
+        }
+    });
+    let on_theme = EventHandler::new(move |id: String| {
+        let mut next = settings.read().clone();
+        next.set_theme(&id);
+        commit_settings.call(next);
+    });
+    let on_preference = EventHandler::new(move |preference: crate::settings::Preference| {
+        let mut next = settings.read().clone();
+        next.preference = preference;
+        commit_settings.call(next);
+    });
+    let on_density = EventHandler::new(move |density: crate::settings::Density| {
+        let mut next = settings.read().clone();
+        next.density = density;
+        commit_settings.call(next);
+    });
+    let on_add_kubeconfig = EventHandler::new(move |path: String| {
+        let mut next = settings.read().clone();
+        next.add_kubeconfig(&path);
+        commit_settings.call(next);
+    });
+    let on_remove_kubeconfig = EventHandler::new(move |path: String| {
+        let mut next = settings.read().clone();
+        next.remove_kubeconfig(&path);
+        commit_settings.call(next);
+    });
+    let mut import_text = use_signal(String::new);
+    let mut import_error = use_signal(|| None::<String>);
+    let on_import_text = EventHandler::new(move |text: String| import_text.set(text));
+    let on_import = EventHandler::new(move |_: ()| {
+        let text = import_text.read().clone();
+        match parse_zed_theme(&text) {
+            Ok(theme) => {
+                let mut next = settings.read().clone();
+                next.use_theme(theme);
+                commit_settings.call(next);
+                import_error.set(None);
+            }
+            Err(error) => import_error.set(Some(error.message())),
+        }
+    });
+
+    let mut nav_layout = use_signal(|| props.initial_nav_layout);
+    let persist_layout = props.on_nav_layout_change;
+    let on_nav_layout = EventHandler::new(move |layout: NavLayout| {
+        nav_layout.set(layout);
+        if let Some(handler) = persist_layout {
+            handler.call(layout);
+        }
+    });
+    let on_namespace = EventHandler::new(move |namespace: Option<String>| {
+        set_namespace_filter(namespace);
+    });
+    let selected_namespace = namespace_filter();
+    let mut namespaces: Vec<String> = resources
+        .iter()
+        .map(|resource| resource.namespace.trim())
+        .filter(|namespace| !namespace.is_empty())
+        .map(str::to_owned)
+        .collect();
+    namespaces.sort();
+    namespaces.dedup();
+    if let Some(namespace) = &selected_namespace {
+        if !namespaces.contains(namespace) {
+            namespaces.push(namespace.clone());
+            namespaces.sort();
+        }
+    }
+    let layout = nav_layout();
 
     // The sheet indexes the shell's own destinations, so it is built from the same nav tree
     // the sidebar renders: one catalogue, one search index.
@@ -256,7 +424,32 @@ pub fn AppShell(props: AppShellProps) -> Element {
         rsx! { SearchSheet { ..props } }
     };
 
+    let settings_view = rsx! {
+        SettingsSheet {
+            open: settings_open(),
+            settings: settings(),
+            system,
+            themes: builtin_themes(),
+            import_text: import_text(),
+            import_error: import_error(),
+            namespaces,
+            namespace: selected_namespace,
+            nav_layout: layout,
+            on_theme,
+            on_preference,
+            on_density,
+            on_import_text,
+            on_import,
+            on_add_kubeconfig,
+            on_remove_kubeconfig,
+            on_namespace: Some(on_namespace),
+            on_nav_layout: Some(on_nav_layout),
+            on_close: close_settings,
+        }
+    };
+
     rsx! {
+        ThemeScope { settings: settings(), system,
         div { class: "app",
             aside { class: "sidebar",
                 div { class: "brand",
@@ -290,7 +483,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                                 role: "menuitem",
                                 "data-nav-group": "{group.title}",
                                 span { "{group.title}" }
-                                small { "{group.entries.len()}" }
+                                small { "{group.sidebar_entries().count()}" }
                             }
                         }
                     }
@@ -302,13 +495,26 @@ pub fn AppShell(props: AppShellProps) -> Element {
                                 span { "{group.title}" }
                                 Icon { name: "chevron" }
                             }
-                            div { class: "nav-items",
-                                for entry in group.entries.iter() {
-                                    NavItem {
-                                        key: "{entry.path}",
-                                        entry: entry.clone(),
-                                        count: entry.badge_kind.as_deref().map(|kind| counts.get(kind)).unwrap_or(0),
-                                        active: entry.path == active_path,
+                            if layout == NavLayout::Grid {
+                                div { class: "nav-cards",
+                                    for entry in group.sidebar_entries() {
+                                        NavTile {
+                                            key: "{entry.path}",
+                                            entry: entry.clone(),
+                                            count: entry.badge_kind.as_deref().map(|kind| counts.get(kind)).unwrap_or(0),
+                                            active: entry.path == active_path,
+                                        }
+                                    }
+                                }
+                            } else {
+                                div { class: "nav-items",
+                                    for entry in group.sidebar_entries() {
+                                        NavItem {
+                                            key: "{entry.path}",
+                                            entry: entry.clone(),
+                                            count: entry.badge_kind.as_deref().map(|kind| counts.get(kind)).unwrap_or(0),
+                                            active: entry.path == active_path,
+                                        }
                                     }
                                 }
                             }
@@ -330,11 +536,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                             r#type: "button",
                             aria_label: "Settings",
                             "data-action": "settings",
-                            onclick: move |_| {
-                                if let Some(handler) = open_settings {
-                                    handler.call(());
-                                }
-                            },
+                            onclick: move |_| open_settings.call(()),
                             Icon { name: "settings" }
                         }
                     }
@@ -396,11 +598,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                             r#type: "button",
                             aria_label: "Settings",
                             "data-action": "settings",
-                            onclick: move |_| {
-                                if let Some(handler) = open_settings {
-                                    handler.call(());
-                                }
-                            },
+                            onclick: move |_| open_settings.call(()),
                             Icon { name: "settings" }
                         }
                     }
@@ -431,6 +629,8 @@ pub fn AppShell(props: AppShellProps) -> Element {
                 }
             }
             {sheet_view}
+            {settings_view}
+        }
         }
     }
 }

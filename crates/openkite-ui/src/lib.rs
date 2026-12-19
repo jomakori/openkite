@@ -11,7 +11,11 @@ pub use board::{apply, Outcome};
 pub use nav::{
     build_nav, coverage_gaps, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS,
 };
-pub use shell::{AppShell, AppShellProps, Connection, Counts, SearchOrb, SearchOrbProps};
+pub use shell::{
+    AppShell, AppShellProps, Connection, Counts, NavLayout, SearchOrb, SearchOrbProps,
+};
+pub mod namespace_filter;
+pub use namespace_filter::{namespace_filter, set_namespace_filter, NAMESPACE_FILTER};
 
 pub mod age;
 pub use age::format_age;

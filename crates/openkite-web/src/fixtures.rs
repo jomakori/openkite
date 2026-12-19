@@ -82,6 +82,7 @@ async fn apiserver() -> &'static FakeApiserver {
                         ("argoproj.io", "applications"),
                         ("argoproj.io", "applicationsets"),
                         ("argoproj.io", "appprojects"),
+                        ("apiextensions.k8s.io", "customresourcedefinitions"),
                         (demo::GADGET_GROUP, demo::GADGET_PLURAL),
                     ] {
                         for verb in ["list", "get", "watch"] {
