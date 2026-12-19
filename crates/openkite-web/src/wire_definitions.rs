@@ -13,7 +13,7 @@ pub fn definitions_script() -> String {
   var observer = null;
 
   function qsa(sel) { return [].slice.call(document.querySelectorAll(sel)); }
-  function isDefinitions() { return !!document.getElementById('definitions-table'); }
+  function isDefinitions() { return !!document.querySelector('#definitions-table'); }
 
   function sidebarSections() {
     return qsa('.nav-section[data-nav-group="Definitions"]');
@@ -128,7 +128,7 @@ pub fn definitions_script() -> String {
   }
 
   function popup() {
-    var node = document.getElementById(POPUP_ID);
+    var node = document.querySelector('#' + POPUP_ID);
     if (node) return node;
     node = document.createElement('aside');
     node.id = POPUP_ID;
@@ -367,7 +367,7 @@ pub fn definitions_script() -> String {
 
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape') {
-      var node = document.getElementById(POPUP_ID);
+      var node = document.querySelector('#' + POPUP_ID);
       if (node && !node.hidden) closePopup();
       return;
     }
