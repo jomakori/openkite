@@ -187,9 +187,15 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         }
     });
 
-    // Publish the state the Console tab renders from (`aria-pressed`, active style).
+    // Publish the state the Console tab renders from (`aria-pressed`, active style), and mirror
+    // it onto `<body>` for the stylesheet's `body.dock-open .main` padding rules.
+    let dock_open = use_memo(move || dock.read().open);
     use_effect(move || {
-        DOCK_OPEN.signal().set(dock.read().open);
+        let open = dock_open();
+        DOCK_OPEN.signal().set(open);
+        let _ = document::eval(&format!(
+            "document.body.classList.toggle('dock-open', {open})"
+        ));
     });
 
     let on_action = use_callback({

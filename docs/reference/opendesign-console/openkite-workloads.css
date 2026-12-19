@@ -204,7 +204,7 @@ body.tab-dragging{user-select:none;-webkit-user-select:none;cursor:grabbing}
 
 @media (max-width:767px){
   :root{--dock-h:min(62vh,500px)}
-  .dock{height:var(--dock-h);left:12px;bottom:12px}
+  .dock{height:var(--dock-h);left:8px;right:8px;bottom:74px}
   .dock-bar{flex-wrap:nowrap}
   .dock-tabs{flex:1 1 0}
   .dock-actions{margin-left:0}
