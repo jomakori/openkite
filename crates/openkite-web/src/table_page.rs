@@ -41,6 +41,36 @@ async fn poll_pause(ms: u32) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
+/// Which dock tab an inspector quick action asks for.
+///
+/// The dock lives in the shell root while these buttons live in the page body, so the request
+/// travels through the shared counters in `dock_target` instead of a prop. The inspector stays
+/// open: the dock opens over it, so the reader keeps the object's details behind the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockRequest {
+    Logs,
+    Terminal,
+}
+
+impl DockRequest {
+    fn for_action(action: &str) -> Option<Self> {
+        match action {
+            "logs" => Some(Self::Logs),
+            "shell" => Some(Self::Terminal),
+            _ => None,
+        }
+    }
+
+    fn bump(self) {
+        match self {
+            Self::Logs => DOCK_LOGS_REQUEST.signal().set(DOCK_LOGS_REQUEST() + 1),
+            Self::Terminal => DOCK_TERMINAL_REQUEST
+                .signal()
+                .set(DOCK_TERMINAL_REQUEST() + 1),
+        }
+    }
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub struct TableViewProps {
     /// Catalogue kind, e.g. `pods`.
@@ -328,19 +358,13 @@ pub fn TableView(props: TableViewProps) -> Element {
                     copy_name(&id);
                 }
             }
-            // Logs and Shell act on the shell root's dock, which the mobile inspector covers.
-            // Close the panel so the dock is visible, and bump the dock's request counter so it
-            // opens on the asked tab (Shell also starts a session, like the dock's own button).
-            "logs" => {
-                DOCK_LOGS_REQUEST.signal().set(DOCK_LOGS_REQUEST() + 1);
-                close_inspector(inspector);
-                return;
-            }
-            "shell" => {
-                DOCK_TERMINAL_REQUEST
-                    .signal()
-                    .set(DOCK_TERMINAL_REQUEST() + 1);
-                close_inspector(inspector);
+            // Logs and Shell act on the shell root's dock. Ask its request counter for the tab;
+            // the inspector stays open so on mobile the dock overlays it and the reader does not
+            // lose the panel they came from.
+            "logs" | "shell" => {
+                if let Some(request) = DockRequest::for_action(&action) {
+                    request.bump();
+                }
                 return;
             }
             _ => {}
@@ -867,5 +891,21 @@ mod tests {
                 "api-0".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn logs_and_shell_actions_route_to_the_dock_requests() {
+        assert_eq!(DockRequest::for_action("logs"), Some(DockRequest::Logs));
+        assert_eq!(
+            DockRequest::for_action("shell"),
+            Some(DockRequest::Terminal)
+        );
+        for other in ["more", "delete", "copy-name", "edit", ""] {
+            assert_eq!(
+                DockRequest::for_action(other),
+                None,
+                "{other} is not a dock quick action"
+            );
+        }
     }
 }

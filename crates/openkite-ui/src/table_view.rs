@@ -9,6 +9,7 @@ use dioxus::prelude::*;
 use crate::access::{DeniedPanel, Permissions};
 use crate::chart::Sparkline;
 use crate::metrics::Threshold;
+use crate::namespace_filter::{namespace_filter, set_namespace_filter};
 
 use crate::menu::PopupMenu;
 use crate::nav::icon_for;
@@ -71,6 +72,23 @@ fn empty_hint(kind: &str, query: &str) -> &'static str {
     }
 }
 
+/// The shared namespace selection after clicking a row's namespace cell.
+///
+/// Clicking the namespace already applied clears the filter; clicking any other one focuses it.
+/// Empty cell text never becomes a filter (cluster-scoped rows leave the cell blank).
+fn toggled_namespace_filter(current: Option<&str>, clicked: &str) -> Option<String> {
+    if clicked.is_empty() || current == Some(clicked) {
+        None
+    } else {
+        Some(clicked.to_string())
+    }
+}
+
+fn toggle_namespace_filter(clicked: &str) {
+    let current = namespace_filter();
+    set_namespace_filter(toggled_namespace_filter(current.as_deref(), clicked));
+}
+
 /// Direction glyph for a column, empty when it is not the active sort column.
 pub fn sort_mark(sort: &Sort, column: &str) -> &'static str {
     if sort.column == column {
@@ -91,23 +109,49 @@ fn cell_body(row: &Row, column: &str, threshold: Threshold) -> Element {
                 label: "Trend",
             }
         },
-        "ns" => rsx! {
-            span { class: "cell-value",
-                span { class: "namespace",
-                    button {
-                        r#type: "button",
-                        class: "ns-link",
-                        "data-ns-filter": "{value}",
-                        "data-part": "ns-link",
-                        title: "Filter everything by namespace {value}",
-                        onclick: move |event| {
-                            event.stop_propagation();
-                        },
-                        "{value}"
+        "ns" => {
+            let active = namespace_filter().as_deref() == Some(value);
+            let title = if active {
+                format!("Clear the namespace filter for {value}")
+            } else {
+                format!("Filter everything by namespace {value}")
+            };
+            let next = value.to_string();
+            rsx! {
+                span { class: "cell-value",
+                    span { class: "namespace",
+                        button {
+                            r#type: "button",
+                            class: if active { "ns-link active" } else { "ns-link" },
+                            "data-ns-filter": "{value}",
+                            "data-part": "ns-link",
+                            "aria-pressed": if active { "true" } else { "false" },
+                            "aria-label": "{title}",
+                            title: "{title}",
+                            onclick: move |event| {
+                                // The row opens the inspector on click; the namespace control only
+                                // changes the shared filter and must not navigate.
+                                event.stop_propagation();
+                                toggle_namespace_filter(&next);
+                            },
+                            onkeydown: move |event| {
+                                // Enter/Space activate the button; stop the row's key handler from
+                                // also treating them as a row-open gesture. Tab still moves on.
+                                let activates = match event.key() {
+                                    Key::Enter => true,
+                                    Key::Character(ref text) => key_opens_row(text),
+                                    _ => false,
+                                };
+                                if activates {
+                                    event.stop_propagation();
+                                }
+                            },
+                            "{value}"
+                        }
                     }
                 }
             }
-        },
+        }
         "health" => rsx! {
             span { class: "cell-value",
                 span { class: "health-dots",
@@ -769,5 +813,34 @@ fn RowView(props: RowViewProps) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toggled_namespace_filter;
+
+    #[test]
+    fn namespace_cell_click_sets_and_clears_the_shared_filter() {
+        assert_eq!(
+            toggled_namespace_filter(None, "prod"),
+            Some("prod".to_string()),
+            "a click with no filter selects that namespace"
+        );
+        assert_eq!(
+            toggled_namespace_filter(Some("prod"), "prod"),
+            None,
+            "clicking the active namespace again clears it"
+        );
+        assert_eq!(
+            toggled_namespace_filter(Some("prod"), "staging"),
+            Some("staging".to_string()),
+            "clicking another namespace switches the filter"
+        );
+        assert_eq!(
+            toggled_namespace_filter(Some("prod"), ""),
+            None,
+            "an empty namespace cell never installs an empty filter"
+        );
     }
 }
