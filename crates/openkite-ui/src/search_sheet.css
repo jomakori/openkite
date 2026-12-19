@@ -2,3 +2,7 @@
    The prototype shows its backdrop from `body.searching`; the app renders the dialog always
    and opens it with `.open`, so the backdrop follows the dialog's own class instead. */
 .search-sheet.open + .sheet-backdrop{display:block}
+
+/* The header orb is the visible pull handle on a phone: the pull has to stay a pointer
+   stream, not become a page scroll that fires pointercancel and drops the drag. */
+#searchOrb{touch-action:none}

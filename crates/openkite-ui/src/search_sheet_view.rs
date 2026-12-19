@@ -130,7 +130,8 @@ const SHORTCUT: &str = "(() => {
   });
 })()";
 
-/// The sheet's grip drags it down to close; the top strip drags it down to open.
+/// The sheet's grip drags it down to close; the header's search orb and the top strip drag it
+/// down to open.
 ///
 /// One pointer pipeline for both, because the gesture is the same shape in either direction:
 /// a pointer starts on a handle, the sheet tracks the drag, and the release decides. The
@@ -160,11 +161,14 @@ const SHEET_DRAG: &str = "(() => {
     if (!sheet) return;
     const open = sheet.classList.contains('open');
     const grip = !!event.target.closest('#sheetGrip');
+    const orb = !!event.target.closest('[data-search-open]');
     const zone = !!event.target.closest('#pullZone');
-    // Open: only the grip drags it down again. Closed: only the top strip drags it in.
-    if (open ? !grip : !zone) return;
+    // Open: only the grip drags it down again. Closed: the orb and the top strip drag it in:
+    // the strip is a 10px edge that the system swipe already owns on a phone, so the visible
+    // orb has to accept the pull too, as it does in the mockup.
+    if (open ? !grip : !(orb || zone)) return;
     event.preventDefault();
-    drag = { mode: grip ? 'close' : 'open', id: event.pointerId, y: event.clientY, height: Math.max(sheet.offsetHeight, 320), dy: 0 };
+    drag = { mode: grip ? 'close' : 'open', orb: orb && !zone, id: event.pointerId, y: event.clientY, height: Math.max(sheet.offsetHeight, 320), dy: 0 };
     sheet.classList.add('pulling');
     try { event.target.setPointerCapture(event.pointerId); } catch (error) {}
   }, { passive: false });
@@ -184,9 +188,11 @@ const SHEET_DRAG: &str = "(() => {
     settle(sheet);
     if (cancelled) return;
     const passed = state.dy / state.height > PASS;
-    // A tap on the grip is a close: the drag listener takes the pointer, so the button's own
-    // click never arrives after a real gesture and the release has to carry that case.
-    if (state.mode === 'close' ? state.dy < TWITCH || passed : passed) {
+    // A tap on the grip is a close and a tap on the orb is an open: the drag listener takes
+    // the pointer, so the button's own click never arrives after a real gesture and the
+    // release has to carry that case. The strip is not a tap target: it only pulls.
+    const tapped = state.dy < TWITCH && (state.mode === 'close' || state.orb);
+    if (tapped || passed) {
       const control = window.__okSheet.live(state.mode === 'close' ? '[data-search-close]' : '[data-search-open]');
       if (control) control.click();
     }
