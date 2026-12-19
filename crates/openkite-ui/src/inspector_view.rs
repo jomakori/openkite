@@ -8,6 +8,7 @@
 use dioxus::prelude::*;
 
 use crate::access::{verb_for_action, Permissions};
+use crate::dock_target::DOCK_OPEN;
 use crate::inspector::{
     action_bar, default_schema, ActionBar, DetailState, EventLink, EventSummary, InspectorData,
     InspectorState, MetricCard, QuickAction, Range, SchemaNode, Tab,
@@ -646,11 +647,24 @@ fn event_panel(
     }
 }
 
+/// Inline display override for the inspector scrim. `wire_inspector` shows the scrim only on
+/// narrow screens, and the dock's open state is reactive here so it can step aside under it.
+fn scrim_style(dock_open: bool) -> &'static str {
+    if dock_open {
+        "display:none"
+    } else {
+        ""
+    }
+}
+
 #[allow(non_snake_case)]
 pub fn Inspector(props: InspectorProps) -> Element {
     let tabs = crate::inspector::tabs_for(&props.kind);
     let active = props.state.tab;
     let open = props.state.is_open();
+    // The dock layers over the inspector on narrow screens. Its own backdrop would cover the
+    // dock with the full-bleed sheet behind it, so the scrim yields while the dock is open.
+    let scrim_style = scrim_style(DOCK_OPEN());
     let offered = action_bar(&props.kind);
     let allowed = |action: &QuickAction| props.permissions.allows(verb_for_action(action.id));
     let bar = ActionBar {
@@ -690,7 +704,9 @@ pub fn Inspector(props: InspectorProps) -> Element {
             r#type: "button",
             id: "inspectorScrim",
             class: "inspector-scrim",
+            style: scrim_style,
             "data-part": "scrim",
+            aria_hidden: if scrim_style.is_empty() { "false" } else { "true" },
             aria_label: "Close the inspector",
             onclick: move |_| on_close.call(()),
         }
@@ -930,6 +946,12 @@ mod tests {
             reported: 1,
             wanted: 1,
         }
+    }
+
+    #[test]
+    fn the_inspector_scrim_yields_to_the_open_dock() {
+        assert_eq!(scrim_style(false), "");
+        assert_eq!(scrim_style(true), "display:none");
     }
 
     #[test]

@@ -10,9 +10,9 @@
 
 use dioxus::prelude::*;
 use openkite_ui::dock_target::{
-    DOCK_LOGS_REQUEST, DOCK_OPEN, DOCK_REQUEST, DOCK_TERMINAL_REQUEST, SELECTED_ROW,
+    SelectedRow, DOCK_LOGS_REQUEST, DOCK_OPEN, DOCK_REQUEST, DOCK_TERMINAL_REQUEST, SELECTED_ROW,
 };
-use openkite_ui::logs::{DockAction, DockTab, LogDock, ShellCall};
+use openkite_ui::logs::{DockAction, DockTab, LogDock, PodChoice, ShellCall};
 use openkite_ui::logs_view::Dock;
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::term::TermKind;
@@ -42,7 +42,8 @@ pub struct DockLiveProps {
 const FOCUS: &str = r"(function () {
   var tries = 0;
   function focus() {
-    var input = document.querySelector('#ok-shell-root .term-prompt input');
+    var input = document.querySelector('#ok-shell-root .terminal-input')
+      || document.querySelector('#ok-shell-root .term-prompt input');
     if (input && !input.disabled) { input.focus(); return; }
     if (tries++ < 40) requestAnimationFrame(focus);
   }
@@ -54,6 +55,40 @@ fn keep_focus() {
     spawn(async move {
         let _ = document::eval(FOCUS).await;
     });
+}
+
+/// Shows the Logs tab and points its pane at the pod the inspector is showing.
+///
+/// Without this the tab opens on an empty body: the dock starts with no panes, so `ShowLogs`
+/// only switches tabs and a reader coming from a pod inspector sees no pod at all. Re-clicking
+/// for the same pod focuses the existing pane instead of retargeting it, so buffered lines are
+/// not thrown away.
+fn open_logs_for(dock: &mut LogDock, selected: Option<&SelectedRow>) {
+    if let Some(selected) = selected.filter(|row| !row.namespace.is_empty() && !row.name.is_empty())
+    {
+        if let Some(at) = dock.panes.iter().position(|pane| {
+            pane.pod.namespace == selected.namespace && pane.pod.name == selected.name
+        }) {
+            let _ = dock.apply(DockAction::Focus(at));
+        } else {
+            let id = format!("{}/{}", selected.namespace, selected.name);
+            let pod = PodChoice::new(&id, &selected.name, &selected.namespace);
+            if !dock.choices.iter().any(|choice| {
+                choice.namespace == selected.namespace && choice.name == selected.name
+            }) {
+                dock.choices.push(pod.clone());
+            }
+            dock.open_pod(pod);
+        }
+    }
+    dock.open = true;
+    dock.apply(DockAction::ShowLogs);
+}
+
+/// Opens the terminal tab and reports whether the effect still has to start a session.
+fn open_terminal_for(dock: &mut LogDock) -> bool {
+    dock.apply(DockAction::ShowTerminal);
+    wants_new_shell(dock.open, dock.tab, dock.shell.is_some(), true)
 }
 
 #[allow(non_snake_case)]
@@ -106,6 +141,9 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         let namespace = shell_namespace.clone();
         spawn(async move {
             dock.write().shell = Some(TerminalSession::new(&namespace, "", 80, 24));
+            // The connecting frame already renders the shell input, so put the caret in it
+            // before the pod-ready request returns.
+            keep_focus();
             match create_shell().await {
                 Ok(start) => {
                     let session = TerminalSession::new(&start.namespace, &start.id, 80, 24)
@@ -114,6 +152,7 @@ pub fn DockLive(props: DockLiveProps) -> Element {
                     let mut state = dock.write();
                     state.start_shell(id.clone(), session);
                     drop(state);
+                    keep_focus();
                     stream_shell(dock, id);
                 }
                 Err(reason) => {
@@ -126,9 +165,9 @@ pub fn DockLive(props: DockLiveProps) -> Element {
     });
 
     // The inspector's Logs and Shell quick actions ask the dock for a tab through counters:
-    // they live in the page body, the dock in the shell root. Logs opens on that tab without
-    // starting a shell; Shell opens the terminal tab and requests a session like the dock's own
-    // terminal button does.
+    // they live in the page body, the dock in the shell root. Logs opens on that tab with the
+    // selected pod's pane; Shell opens the terminal tab and requests a session like the dock's
+    // own terminal button does.
     let mut seen_logs_request = use_signal(|| *DOCK_LOGS_REQUEST.peek());
     use_effect(move || {
         let request = DOCK_LOGS_REQUEST();
@@ -136,10 +175,10 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             return;
         }
         seen_logs_request.set(request);
+        let selected = SELECTED_ROW();
         let mut dock = dock;
         let mut state = dock.write();
-        state.open = true;
-        state.apply(DockAction::ShowLogs);
+        open_logs_for(&mut state, selected.as_ref());
     });
     let mut seen_terminal_request = use_signal(|| *DOCK_TERMINAL_REQUEST.peek());
     use_effect(move || {
@@ -148,8 +187,15 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             return;
         }
         seen_terminal_request.set(request);
-        dock.write().apply(DockAction::ShowTerminal);
-        shell_request.set(true);
+        let mut dock = dock;
+        let wants_shell = {
+            let mut state = dock.write();
+            open_terminal_for(&mut state)
+        };
+        if wants_shell {
+            shell_request.set(true);
+        }
+        keep_focus();
     });
 
     // Closing the dock or leaving the terminal tab ends the session: a shell pod running with no
@@ -221,13 +267,13 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             }
             let DockAction::Term(TermAction::Submit) = &action else {
                 let cancelled = matches!(action, DockAction::Term(TermAction::Cancel));
-                let wants_shell =
-                    matches!(action, DockAction::ShowTerminal) && dock.read().shell.is_none();
+                let terminal_tab = matches!(action, DockAction::ShowTerminal);
+                let wants_shell = terminal_tab && dock.read().shell.is_none();
                 dock.write().apply(action);
                 if wants_shell {
                     shell_request.set(true);
                 }
-                if cancelled {
+                if cancelled || terminal_tab {
                     keep_focus();
                 }
                 return;
@@ -617,5 +663,68 @@ mod tests {
         // A closed dock or the logs tab never starts a shell.
         assert!(!wants_new_shell(false, DockTab::Terminal, false, true));
         assert!(!wants_new_shell(true, DockTab::Logs, false, true));
+    }
+
+    #[test]
+    fn logs_request_opens_the_tab_with_the_selected_pods_pane() {
+        let selected = SelectedRow {
+            namespace: "prod".to_owned(),
+            name: "api-7d9".to_owned(),
+        };
+        let mut dock = LogDock::default();
+        open_logs_for(&mut dock, Some(&selected));
+
+        assert!(dock.open, "Logs must open the dock");
+        assert_eq!(dock.tab, DockTab::Logs);
+        assert_eq!(dock.panes.len(), 1, "the selected pod gets a log pane");
+        assert_eq!(dock.panes[0].pod.namespace, "prod");
+        assert_eq!(dock.panes[0].pod.name, "api-7d9");
+        assert_eq!(dock.choices.len(), 1, "the picker names the pod too");
+    }
+
+    #[test]
+    fn logs_request_reuses_the_pane_for_the_same_pod_and_keeps_lines() {
+        let selected = SelectedRow {
+            namespace: "prod".to_owned(),
+            name: "api-7d9".to_owned(),
+        };
+        let mut dock = LogDock::default();
+        open_logs_for(&mut dock, Some(&selected));
+        dock.panes[0].ingest(&["ready".to_owned()]);
+        open_logs_for(&mut dock, Some(&selected));
+
+        assert_eq!(dock.panes.len(), 1);
+        assert_eq!(
+            dock.panes[0].lines.len(),
+            1,
+            "reopening the same pod must not retarget and clear its lines"
+        );
+    }
+
+    #[test]
+    fn terminal_request_opens_the_terminal_tab_and_asks_for_a_shell() {
+        let mut dock = LogDock::default();
+        let wants_shell = open_terminal_for(&mut dock);
+
+        assert!(dock.open, "Shell must open the dock");
+        assert_eq!(dock.tab, DockTab::Terminal);
+        assert!(wants_shell, "with no session the effect must start one");
+        dock.shell = Some(TerminalSession::new("prod", "", 80, 24));
+        assert!(
+            !open_terminal_for(&mut dock),
+            "an existing session is reused instead of starting another"
+        );
+    }
+
+    #[test]
+    fn shell_focus_targets_the_pod_shell_input_inside_the_live_root() {
+        assert!(
+            FOCUS.contains("#ok-shell-root .terminal-input"),
+            "the dock renders TerminalSession's .terminal-input, not the old command prompt"
+        );
+        assert!(
+            FOCUS.contains(".term-prompt input"),
+            "the legacy command prompt remains a fallback"
+        );
     }
 }
