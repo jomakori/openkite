@@ -130,75 +130,176 @@ const SHORTCUT: &str = "(() => {
   });
 })()";
 
-/// The sheet's grip drags it down to close; the header's search orb and the top strip drag it
-/// down to open.
+/// The sheet's grip drags it up to close; the header's search orb, the visible pull grip and
+/// the top strip drag it down to open.
 ///
-/// One pointer pipeline for both, because the gesture is the same shape in either direction:
-/// a pointer starts on a handle, the sheet tracks the drag, and the release decides. The
-/// threshold is a fraction of the sheet's own height (`offsetHeight`, floored so a shrunken
-/// sheet cannot be dismissed by a twitch), measured from the pointer origin rather than from
-/// the last move, so a slow drift and a flick need the same distance.
+/// One pointer pipeline for every direction, because the gesture is the same shape throughout:
+/// a pointer starts on a handle, the sheet tracks the drag, and the release decides. A drag
+/// down reveals the top-anchored sheet (`-100%` to `0`); a drag up on the sheet's own grip
+/// dismisses it back above the viewport (`0` to `-100%`). The threshold is a fraction of the
+/// sheet's own height (`offsetHeight`, floored so a shrunken sheet cannot be dismissed by a
+/// twitch), measured from the pointer origin rather than from the last move, so a slow drift
+/// and a flick need the same distance.
+///
+/// The pull grip and the top strip additionally answer only while the real content scroller
+/// (console.css's `.main`) is at its own top — otherwise a downward drag belongs to whatever
+/// the user is scrolled into, exactly as a native pull-to-refresh would expect. The strip also
+/// waits out a slop and a direction before it commits (the grip and the orb are small,
+/// deliberate handles and may track from the first pixel, as before): a sideways or upward
+/// finger on the full-width strip must stay the page's, not this gesture's.
 const SHEET_DRAG: &str = "(() => {
   if (window.__okSheetDrag) return;
   window.__okSheetDrag = 1;
   const PASS = 0.38;
   const TWITCH = 5;
+  const SLOP = 10;
   let drag = null;
   const sheetOf = () => (window.__okSheet ? window.__okSheet.sheet() : null);
-  const settle = (sheet) => {
+  const grip = () => (window.__okSheet ? window.__okSheet.live('#pullGrip') : null);
+  // The scroller the app actually scrolls (console.css's `.main`); looked up by selector,
+  // not walked by ancestry, because the sheet and its grip are mounted beside it, not inside
+  // it. Falls back to the document's own scrolling element so a layout without `.main` still
+  // answers something sane instead of always reporting the top.
+  const mainScrollTop = () => {
+    const main = window.__okSheet ? window.__okSheet.live('.main') : document.querySelector('.main');
+    if (main) return main.scrollTop;
+    const root = document.scrollingElement;
+    return root ? root.scrollTop : 0;
+  };
+  const updateGrip = () => {
+    const handle = grip();
+    if (!handle) return;
+    const sheet = sheetOf();
+    const open = sheet ? sheet.classList.contains('open') : false;
+    handle.classList.toggle('away', open || mainScrollTop() > 0);
+  };
+  document.addEventListener('scroll', updateGrip, { capture: true, passive: true });
+  // Opening or closing changes the sheet class without scrolling; follow it so the grip
+  // stays hidden while the sheet is up and comes back the moment it closes.
+  const observed = sheetOf();
+  if (observed && window.MutationObserver) {
+    new MutationObserver(updateGrip).observe(observed, { attributes: true, attributeFilter: ['class'] });
+  }
+  updateGrip();
+  const settle = () => {
+    const sheet = sheetOf();
+    if (!sheet) return;
     sheet.style.transition = '';
     sheet.style.transform = '';
     sheet.classList.remove('pulling');
+    const handle = grip();
+    if (handle) handle.style.removeProperty('--pull');
+    updateGrip();
   };
   const follow = (sheet, progress, mode) => {
-    const pct = (mode === 'close' ? progress : progress - 1) * 100;
+    const pct = (mode === 'close' ? -progress : progress - 1) * 100;
     sheet.style.transition = 'none';
     sheet.style.transform = 'translateY(' + pct + '%)';
   };
   document.addEventListener('pointerdown', (event) => {
-    if (event.button > 0 || !event.target.closest) return;
+    if (event.button > 0 || event.isPrimary === false || !event.target.closest) return;
     const sheet = sheetOf();
     if (!sheet) return;
     const open = sheet.classList.contains('open');
-    const grip = !!event.target.closest('#sheetGrip');
+    const sheetGrip = !!event.target.closest('#sheetGrip');
     const orb = !!event.target.closest('[data-search-open]');
-    const zone = !!event.target.closest('#pullZone');
-    // Open: only the grip drags it down again. Closed: the orb and the top strip drag it in:
-    // the strip is a 10px edge that the system swipe already owns on a phone, so the visible
-    // orb has to accept the pull too, as it does in the mockup.
-    if (open ? !grip : !(orb || zone)) return;
+    const pullGrip = !!event.target.closest('#pullGrip');
+    const pullZone = !!event.target.closest('#pullZone');
+    // Open: only the sheet's own grip drags it shut. Closed: the orb, the visible pull grip
+    // and the top strip drag it in — the strip is a 10px edge a visible grip may still be
+    // missed on, so both answer the same gesture.
+    if (open ? !sheetGrip : !(orb || pullGrip || pullZone)) return;
+    if (pullGrip || pullZone) {
+      // The pull only answers at the scroller's top, same as a native pull-to-refresh would
+      // expect; the full-width strip additionally stays out of a mouse's way, since a mouse
+      // drag across the page is a selection, not a pull, and the strip has no visible shape
+      // to tell a mouse user that is not true here.
+      if (mainScrollTop() > 0) return;
+      if (pullZone && event.pointerType === 'mouse') return;
+    }
     event.preventDefault();
-    drag = { mode: grip ? 'close' : 'open', orb: orb && !zone, id: event.pointerId, y: event.clientY, height: Math.max(sheet.offsetHeight, 320), dy: 0 };
-    sheet.classList.add('pulling');
+    drag = {
+      mode: sheetGrip ? 'close' : 'open',
+      orb,
+      pullGrip,
+      pullZone,
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      height: Math.max(sheet.offsetHeight, 320),
+      abs: 0,
+      progress: 0,
+      // The strip needs a slop and a direction before it commits; the sheet's own grip, the
+      // orb and the visible pull grip are deliberate handles and track from the first pixel.
+      pulling: !pullZone,
+    };
+    if (drag.pulling) sheet.classList.add('pulling');
     try { event.target.setPointerCapture(event.pointerId); } catch (error) {}
   }, { passive: false });
   document.addEventListener('pointermove', (event) => {
     if (!drag || event.pointerId !== drag.id) return;
     const sheet = sheetOf();
     if (!sheet) return;
-    drag.dy = Math.max(0, event.clientY - drag.y);
-    follow(sheet, Math.min(drag.dy / drag.height, 1), drag.mode);
+    const dx = event.clientX - drag.x;
+    const raw = event.clientY - drag.y;
+    // Upward travel closes the open sheet; downward travel opens the closed one.
+    const travel = drag.mode === 'close' ? -raw : raw;
+    drag.abs = Math.max(Math.abs(raw), Math.abs(dx));
+    if (drag.pullZone && !drag.pulling) {
+      if (Math.abs(raw) < SLOP && Math.abs(dx) < SLOP) return;
+      // The other direction belongs to the page, and sideways is not a pull: give up on this
+      // drag entirely rather than keep checking, so the rest of the gesture is the page's.
+      if (travel <= 0 || travel <= Math.abs(dx)) {
+        drag = null;
+        return;
+      }
+      drag.pulling = true;
+      sheet.classList.add('pulling');
+    }
+    drag.progress = Math.min(Math.max(0, travel) / drag.height, 1);
+    follow(sheet, drag.progress, drag.mode);
+    if (drag.pullGrip || drag.pullZone) {
+      const handle = grip();
+      if (handle) handle.style.setProperty('--pull', String(drag.progress));
+    }
   });
   const release = (event, cancelled) => {
     if (!drag || event.pointerId !== drag.id) return;
     const state = drag;
     drag = null;
-    const sheet = sheetOf();
-    if (!sheet) return;
-    settle(sheet);
-    if (cancelled) return;
-    const passed = state.dy / state.height > PASS;
-    // A tap on the grip is a close and a tap on the orb is an open: the drag listener takes
-    // the pointer, so the button's own click never arrives after a real gesture and the
-    // release has to carry that case. The strip is not a tap target: it only pulls.
-    const tapped = state.dy < TWITCH && (state.mode === 'close' || state.orb);
+    if (cancelled) {
+      settle();
+      return;
+    }
+    const passed = state.pulling && state.progress > PASS;
+    // A tap on the sheet's own grip is a close, and a tap on the orb or the visible pull grip
+    // is an open: the drag listener takes the pointer, so the button's own click never
+    // arrives after a real gesture and the release has to carry that case. The strip is not a
+    // tap target: it only pulls.
+    const tapped = state.abs < TWITCH && (state.mode === 'close' || state.orb || state.pullGrip);
     if (tapped || passed) {
       const control = window.__okSheet.live(state.mode === 'close' ? '[data-search-close]' : '[data-search-open]');
       if (control) control.click();
     }
+    // After the click, so a committed drag transitions from the finger's last position
+    // straight into the new state instead of flashing back through the old one.
+    settle();
   };
   document.addEventListener('pointerup', (event) => release(event, false));
   document.addEventListener('pointercancel', (event) => release(event, true));
+  // Keyboard and assistive activation dispatch a click with no pointer travel (detail 0);
+  // mouse and touch taps already came through the pointer pipeline above, so ignore those
+  // clicks and keep the pull grip from opening the sheet twice.
+  document.addEventListener('click', (event) => {
+    if (event.detail > 0 || !event.target.closest || !event.target.closest('#pullGrip')) return;
+    const sheet = sheetOf();
+    if (sheet && sheet.classList.contains('open')) return;
+    const orb = window.__okSheet && window.__okSheet.live('[data-search-open]');
+    if (orb) {
+      event.preventDefault();
+      orb.click();
+    }
+  });
 })()";
 
 /// Every script the view evaluates, for the tests that pin the resolver contract.
@@ -437,6 +538,20 @@ pub fn SearchSheet(props: SearchSheetProps) -> Element {
             }
         }
         div { class: "sheet-backdrop", onclick: move |_| close.call(()) }
+        // The visible pull handle at the top edge: a tap opens the sheet, a downward drag
+        // follows the finger and opens past the threshold. Hidden by the stylesheet while
+        // the sheet is open or the content scroller is away from its top.
+        button {
+            id: "pullGrip",
+            class: "pull-grip",
+            r#type: "button",
+            aria_label: "Search",
+            aria_controls: "searchSheet",
+            title: "Search  ( / )",
+            svg { class: "icon", "aria-hidden": "true", use { href: "#i-search" } }
+            span { class: "pg-label", "Search" }
+            svg { class: "icon pg-chev", "aria-hidden": "true", use { href: "#i-chevron" } }
+        }
         // The top strip only exists on touch pointers (the stylesheet hides it elsewhere); the
         // drag listener opens the sheet once it is pulled past the same threshold.
         div { id: "pullZone", class: "pull-zone", "aria-hidden": "true" }
