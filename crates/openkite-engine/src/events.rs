@@ -9,6 +9,11 @@
 //! so an Event Kubernetes correlates and increments is never counted twice. Aggregates are
 //! held in memory only: a raw Event object's deletion does not retract its count, the
 //! window expires the whole row instead.
+//!
+//! [`EventAggregator::without_window`] is the explicit full-history variant for finite
+//! per-object detail lists: it never expires or evicts aggregates, so older Events stay
+//! visible instead of disappearing after [`AGGREGATION_WINDOW`]. Streams and `/events`
+//! keep the default windowed aggregator.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -25,7 +30,8 @@ use crate::projection::{EventStatusRow, Row, RowMeta, RowStatus};
 /// Sliding window an aggregate stays open; a cause not seen for this long starts a new row.
 pub const AGGREGATION_WINDOW: Duration = Duration::from_secs(15 * 60);
 
-/// Upper bound on distinct aggregates held at once; the oldest last-seen entry is evicted.
+/// Upper bound on distinct aggregates held at once by a windowed aggregator; the oldest
+/// last-seen entry is evicted. The no-window history aggregator keeps every cause.
 pub const MAX_AGGREGATES: usize = 2_048;
 
 /// Upper bound on source Event objects tracked per aggregate before their counts are folded.
@@ -64,10 +70,11 @@ impl Aggregate {
     }
 }
 
-/// Aggregates raw Events into at most one row per cause, per [`AGGREGATION_WINDOW`].
+/// Aggregates raw Events into at most one row per cause, per [`AGGREGATION_WINDOW`]. A
+/// no-window aggregator (`window_millis: None`) keeps every aggregate for full history.
 #[derive(Debug, Clone)]
 pub struct EventAggregator {
-    window_millis: u64,
+    window_millis: Option<u64>,
     entries: HashMap<AggregateKey, Aggregate>,
 }
 
@@ -86,7 +93,17 @@ impl EventAggregator {
     /// An aggregator with an explicit window; tests use it to step across the boundary.
     pub fn with_window(window: Duration) -> Self {
         Self {
-            window_millis: window.as_millis() as u64,
+            window_millis: Some(window.as_millis() as u64),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// An aggregator with no age window: every observed Event stays in its cause's
+    /// aggregate, and `expire` never closes a row. For finite per-object history lists
+    /// (the inspector sidebar), not for unbounded streams.
+    pub fn without_window() -> Self {
+        Self {
+            window_millis: None,
             entries: HashMap::new(),
         }
     }
@@ -98,10 +115,11 @@ impl EventAggregator {
         let observed_count = event_count(event);
         let source = source_id(event);
         let (first, last) = observed_span(event, now);
-        let stale = self
-            .entries
-            .get(&key)
-            .is_some_and(|entry| now.saturating_sub(entry.last_seen) > self.window_millis);
+        let stale = self.window_millis.is_some_and(|window| {
+            self.entries
+                .get(&key)
+                .is_some_and(|entry| now.saturating_sub(entry.last_seen) > window)
+        });
         if stale {
             self.entries.remove(&key);
         }
@@ -159,9 +177,12 @@ impl EventAggregator {
         }
     }
 
-    /// Closes aggregates past the window and returns the row ids that closed.
+    /// Closes aggregates past the window and returns the row ids that closed. A no-window
+    /// aggregator never closes anything.
     pub fn expire(&mut self, now: u64) -> Vec<String> {
-        let window = self.window_millis;
+        let Some(window) = self.window_millis else {
+            return Vec::new();
+        };
         let mut closed = Vec::new();
         self.entries.retain(|_, entry| {
             let open = now.saturating_sub(entry.last_seen) <= window;
@@ -195,8 +216,12 @@ impl EventAggregator {
     }
 
     /// Drops the oldest aggregate once the cap is reached, so a hostile cluster cannot grow
-    /// the list without bound.
+    /// the list without bound. A no-window aggregator holds one finite object's full
+    /// history (already bounded by the list it observed), so it keeps every aggregate.
     fn enforce_bound(&mut self, _now: u64) {
+        if self.window_millis.is_none() {
+            return;
+        }
         while self.entries.len() > MAX_AGGREGATES {
             let Some(oldest) = self
                 .entries
@@ -214,6 +239,17 @@ impl EventAggregator {
 /// Collapses a list of Events into aggregated rows, newest first.
 pub fn aggregate_rows(events: &[Event], now: u64) -> Vec<Row> {
     let mut aggregator = EventAggregator::new();
+    for event in events {
+        aggregator.observe(event, now);
+    }
+    aggregator.rows()
+}
+
+/// Collapses every Event in a finite list into aggregated rows, newest first, with no age
+/// window and no expiration. Per-object detail uses this so an Event older than
+/// [`AGGREGATION_WINDOW`] is still shown; `/events` keeps [`aggregate_rows`]/expiry.
+pub fn aggregate_all_rows(events: &[Event], now: u64) -> Vec<Row> {
+    let mut aggregator = EventAggregator::without_window();
     for event in events {
         aggregator.observe(event, now);
     }
@@ -356,4 +392,120 @@ pub fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    const OLD_AT: i64 = 1_767_520_320_000;
+    const TWO_HOURS: i64 = 2 * 60 * 60 * 1_000;
+    const MESSAGE: &str = "Back-off restarting failed container app";
+
+    fn event(uid: &str, reason: &str, count: i32, at: i64) -> Event {
+        Event {
+            metadata: ObjectMeta {
+                name: Some(format!("cache-2f1a-uvwxy.{uid}")),
+                namespace: Some("demo".to_owned()),
+                uid: Some(uid.to_owned()),
+                ..ObjectMeta::default()
+            },
+            involved_object: ObjectReference {
+                kind: Some("Pod".to_owned()),
+                name: Some("cache-2f1a-uvwxy".to_owned()),
+                namespace: Some("demo".to_owned()),
+                uid: Some("pod-uid".to_owned()),
+                ..ObjectReference::default()
+            },
+            type_: Some("Warning".to_owned()),
+            reason: Some(reason.to_owned()),
+            message: Some(MESSAGE.to_owned()),
+            count: Some(count),
+            first_timestamp: Some(Time(
+                Timestamp::from_millisecond(at).expect("valid timestamp"),
+            )),
+            last_timestamp: Some(Time(
+                Timestamp::from_millisecond(at).expect("valid timestamp"),
+            )),
+            ..Event::default()
+        }
+    }
+
+    fn event_status(row: &Row) -> &EventStatusRow {
+        match &row.status {
+            RowStatus::Event(status) => status,
+            other => panic!("expected an event row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_window_expires_an_old_event() {
+        let now = (OLD_AT + TWO_HOURS) as u64;
+        let mut aggregator = EventAggregator::new();
+        aggregator.observe(&event("ev-old", "BackOff", 2, OLD_AT), now);
+        assert_eq!(aggregator.rows().len(), 1, "observed before expiry");
+
+        assert_eq!(
+            aggregator.expire(now).len(),
+            1,
+            "an event last seen two hours ago is outside the default 15-minute window"
+        );
+        assert!(aggregator.rows().is_empty());
+    }
+
+    #[test]
+    fn without_window_retains_an_old_event() {
+        let now = (OLD_AT + TWO_HOURS) as u64;
+        let mut aggregator = EventAggregator::without_window();
+        aggregator.observe(&event("ev-old", "BackOff", 2, OLD_AT), now);
+
+        assert!(
+            aggregator.expire(now).is_empty(),
+            "the no-window path never closes an old event"
+        );
+        let rows = aggregator.rows();
+        assert_eq!(rows.len(), 1);
+        let status = event_status(&rows[0]);
+        assert_eq!(status.reason.as_deref(), Some("BackOff"));
+        assert_eq!(status.count, Some(2));
+        assert_eq!(status.first_seen, Some(OLD_AT as u64));
+        assert_eq!(status.last_seen, Some(OLD_AT as u64));
+    }
+
+    #[test]
+    fn aggregate_all_rows_keeps_old_history_with_counts_span_and_order() {
+        let now = (OLD_AT + TWO_HOURS) as u64;
+        let recent = (now as i64) - 60_000;
+        let events = vec![
+            event("ev-old", "BackOff", 2, OLD_AT),
+            event("ev-recent", "BackOff", 1, recent),
+            event("ev-newer", "Failed", 1, recent + 30_000),
+        ];
+
+        let rows = aggregate_all_rows(&events, now);
+        assert_eq!(rows.len(), 2, "two causes across all history");
+        let newest = event_status(&rows[0]);
+        assert_eq!(newest.reason.as_deref(), Some("Failed"));
+        assert_eq!(newest.last_seen, Some((recent + 30_000) as u64));
+        let backoff = event_status(&rows[1]);
+        assert_eq!(backoff.reason.as_deref(), Some("BackOff"));
+        assert_eq!(backoff.count, Some(3), "old and recent occurrences counted");
+        assert_eq!(backoff.first_seen, Some(OLD_AT as u64));
+        assert_eq!(backoff.last_seen, Some(recent as u64));
+    }
+
+    #[test]
+    fn without_window_does_not_evict_old_causes_at_the_windowed_cap() {
+        let now = OLD_AT as u64;
+        let events: Vec<Event> = (0..=MAX_AGGREGATES)
+            .map(|index| event(&format!("ev-{index}"), &format!("Cause{index}"), 1, OLD_AT))
+            .collect();
+        let rows = aggregate_all_rows(&events, now);
+        assert_eq!(
+            rows.len(),
+            MAX_AGGREGATES + 1,
+            "old history causes are retained rather than evicted"
+        );
+    }
 }
