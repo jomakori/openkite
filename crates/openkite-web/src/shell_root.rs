@@ -9,13 +9,16 @@
 //! it just keeps the markup the server sent.
 
 use dioxus::prelude::*;
-use openkite_ui::nav::kind_path;
+use openkite_ui::nav::{curated_gvk, kind_path, CATALOGUE};
+#[cfg(any(target_arch = "wasm32", test))]
+use openkite_ui::overview_view::encode_query_value;
 use openkite_ui::search_sheet::Resource;
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::settings::{Density as SettingsDensity, Preference, Theme};
+use openkite_ui::shell::select_href;
 use openkite_ui::{
-    apply, AppShell, Appearance, BoardAction, CatalogueKind, NavLayout, Outcome, Overview,
-    OverviewData, OverviewLayout, Settings,
+    apply, namespace_filter, set_namespace_filter, AppShell, Appearance, BoardAction,
+    CatalogueKind, NavLayout, Outcome, Overview, OverviewData, OverviewLayout, Settings,
 };
 
 use crate::dock_live::{DockLive, DockTarget};
@@ -81,19 +84,45 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
     let mut layout = use_signal(move || {
         load_persisted_layout().unwrap_or_else(|| OverviewLayout::from(seed_layout))
     });
+    #[cfg(target_arch = "wasm32")]
+    let mut namespace_from_url = use_signal(|| false);
+    #[cfg(target_arch = "wasm32")]
+    use_effect(move || {
+        if namespace_from_url() {
+            return;
+        }
+        namespace_from_url.set(true);
+        apply_namespace_query();
+    });
+    #[cfg(target_arch = "wasm32")]
+    let mut namespace_sync_ready = use_signal(|| false);
+    #[cfg(target_arch = "wasm32")]
+    use_effect(move || {
+        let selected = namespace_filter();
+        if !namespace_sync_ready() {
+            namespace_sync_ready.set(true);
+            return;
+        }
+        sync_namespace_query(selected.as_deref());
+    });
 
+    let selected_namespaces: Vec<String> = namespace_filter().into_iter().collect();
     let served_kinds = kinds.clone();
     let on_action = use_callback(move |action: BoardAction| {
         let outcome = apply(&mut layout.write(), action);
         match outcome {
             Outcome::None => persist_layout(&layout.read()),
-            Outcome::Navigate(path) => navigate_to(&path),
+            Outcome::Navigate(path) => {
+                if let Some(destination) = board_goto_path(&served_kinds, &path) {
+                    navigate_to(&destination);
+                }
+            }
             Outcome::OpenKind(key) => {
                 if let Some(path) = kind_path_for(&served_kinds, key) {
                     navigate_to(&path);
                 }
             }
-            Outcome::ClearNamespaces => {}
+            Outcome::ClearNamespaces => clear_namespaces(),
         }
     });
 
@@ -152,7 +181,7 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
                 Overview {
                     layout: layout.read().clone(),
                     data,
-                    namespaces: Vec::<String>::new(),
+                    namespaces: selected_namespaces,
                     on_action,
                 }
             },
@@ -358,6 +387,167 @@ fn persist_nav_layout(layout: NavLayout) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_nav_layout(_layout: NavLayout) {}
+
+/// The curated kind key a board object id uses: events name lower-case singular
+/// kinds (`pod`), while table ids may already use the key or its served kind.
+fn curated_key_for_object_kind(kind: &str) -> Option<String> {
+    CATALOGUE.iter().find_map(|entry| {
+        let key = entry.key.as_ref();
+        let matches = key.eq_ignore_ascii_case(kind)
+            || curated_gvk(key).is_some_and(|(_, served)| served.eq_ignore_ascii_case(kind));
+        matches.then(|| key.to_owned())
+    })
+}
+
+/// Resolves the board's `Goto` value to an in-app URL. Board object rows emit
+/// `kind/namespace/name` (or `kind/name` for cluster-scoped kinds); those are
+/// not routes, so they become the served kind's table plus `?select=`.
+fn board_goto_path(kinds: &[CatalogueKind], target: &str) -> Option<String> {
+    if target.starts_with('/') {
+        return (!target.starts_with("//")).then(|| target.to_owned());
+    }
+    let mut parts = target.splitn(3, '/');
+    let kind = parts.next()?;
+    let key = curated_key_for_object_kind(kind)?;
+    let path = kind_path_for(kinds, &key)?;
+    match parts.collect::<Vec<_>>().as_slice() {
+        [name] if !name.is_empty() && !name.contains('/') => Some(select_href(&path, "", name)),
+        [namespace, name] if !namespace.is_empty() && !name.is_empty() && !name.contains('/') => {
+            Some(select_href(&path, namespace, name))
+        }
+        _ => None,
+    }
+}
+
+/// Clears the shared namespace selection and the URL that carries it.
+fn clear_namespaces() {
+    set_namespace_filter(None);
+    clear_namespace_query();
+}
+
+/// Reads a percent-encoded query value without panicking on malformed input.
+#[cfg(any(target_arch = "wasm32", test))]
+fn decode_query_value(value: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        if bytes[index] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[index]);
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn namespace_query_value(search: &str) -> Option<String> {
+    search.trim_start_matches('?').split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "namespace" && !value.is_empty()).then(|| decode_query_value(value))
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn query_with_namespace(search: &str, namespace: Option<&str>) -> String {
+    let kept: Vec<&str> = search
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("namespace"))
+        .collect();
+    let mut query = kept.join("&");
+    if let Some(namespace) = namespace.filter(|value| !value.is_empty()) {
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str("namespace=");
+        query.push_str(&encode_query_value(namespace));
+    }
+    if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_namespace_query() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(search) = window.location().search() else {
+        return;
+    };
+    if let Some(namespace) = namespace_query_value(&search) {
+        if namespace_filter().as_deref() != Some(namespace.as_str()) {
+            set_namespace_filter(Some(namespace));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_namespace_query(namespace: Option<&str>) {
+    replace_query(|search| query_with_namespace(search, namespace));
+}
+
+#[cfg(target_arch = "wasm32")]
+fn clear_namespace_query() {
+    replace_query(|search| query_with_namespace(search, None));
+}
+
+#[cfg(target_arch = "wasm32")]
+fn replace_query(build: impl FnOnce(&str) -> String) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let location = window.location();
+    let (Ok(path), Ok(search)) = (location.pathname(), location.search()) else {
+        return;
+    };
+    let next = build(&search);
+    if next == search {
+        return;
+    }
+    let url = format!("{path}{next}");
+    // `History` is not a web-sys feature here, so call replaceState through the
+    // window object without pulling in a new Cargo feature.
+    use wasm_bindgen::{JsCast, JsValue};
+    let Ok(history) = js_sys::Reflect::get(&window, &JsValue::from_str("history")) else {
+        return;
+    };
+    let Ok(replace) = js_sys::Reflect::get(&history, &JsValue::from_str("replaceState")) else {
+        return;
+    };
+    let Ok(replace) = replace.dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    let _ = replace.call3(
+        &history,
+        &JsValue::NULL,
+        &JsValue::from_str(""),
+        &JsValue::from_str(&url),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_namespace_query() {}
 
 #[cfg(target_arch = "wasm32")]
 fn system_appearance() -> Appearance {
@@ -592,6 +782,68 @@ mod tests {
         let html = render_shell(Some("not json".to_owned()));
         assert!(html.contains("page-body-stub"));
         assert!(!html.contains("inspectorScrim"));
+    }
+
+    #[test]
+    fn board_goto_paths_resolve_object_rows_to_served_kind_tables() {
+        let kinds = openkite_ui::CATALOGUE;
+        assert_eq!(
+            board_goto_path(kinds, "pod/prod/api-2").as_deref(),
+            Some("/workloads/pods?select=prod/api-2")
+        );
+        assert_eq!(
+            board_goto_path(kinds, "deployment/prod/web").as_deref(),
+            Some("/workloads/deployments?select=prod/web")
+        );
+        assert_eq!(
+            board_goto_path(kinds, "node/node-1").as_deref(),
+            Some("/cluster/nodes?select=node-1")
+        );
+        assert_eq!(
+            board_goto_path(kinds, "namespace/prod").as_deref(),
+            Some("/cluster/namespaces?select=prod")
+        );
+        assert_eq!(
+            board_goto_path(kinds, "/workloads/pods?namespace=prod").as_deref(),
+            Some("/workloads/pods?namespace=prod")
+        );
+        assert_eq!(board_goto_path(kinds, "//evil.example/x"), None);
+        assert_eq!(board_goto_path(kinds, "gadget/prod/x"), None);
+        assert_eq!(board_goto_path(kinds, "pod/prod/api-2/extra"), None);
+        assert_eq!(board_goto_path(kinds, "pod/"), None);
+        assert_eq!(
+            board_goto_path(&[], "pod/prod/api-2"),
+            None,
+            "unserved kind must not navigate"
+        );
+    }
+
+    #[test]
+    fn namespace_query_round_trips_and_clears_only_the_namespace_param() {
+        assert_eq!(
+            namespace_query_value("?namespace=prod").as_deref(),
+            Some("prod")
+        );
+        assert_eq!(
+            namespace_query_value("?select=prod%2Fapi-0&namespace=team%20a").as_deref(),
+            Some("team a")
+        );
+        assert_eq!(namespace_query_value("?namespace="), None);
+        assert_eq!(namespace_query_value("?select=prod%2Fapi-0"), None);
+        assert_eq!(
+            query_with_namespace("?select=prod%2Fapi-0", Some("prod")),
+            "?select=prod%2Fapi-0&namespace=prod"
+        );
+        assert_eq!(
+            query_with_namespace("?namespace=prod&select=prod%2Fapi-0", Some("team a")),
+            "?select=prod%2Fapi-0&namespace=team%20a"
+        );
+        assert_eq!(
+            query_with_namespace("?select=prod%2Fapi-0&namespace=prod", None),
+            "?select=prod%2Fapi-0"
+        );
+        assert_eq!(query_with_namespace("?namespace=prod", None), "");
+        assert_eq!(encode_query_value("team a"), "team%20a");
     }
 
     /// The hydrated page must carry one of every control: the SSR table is replaced by the
