@@ -1258,9 +1258,10 @@ pre.yaml .y-d{color:color-mix(in oklab,var(--terminal-fg) 55%, transparent)}
 }
 
 /* Inspector panels and the overflow menu. */
-.insp-title{display:flex;flex-direction:column;gap:2px;min-width:0}
+.insp-title{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
 .insp-title h2{margin:0;font-size:14px;font-weight:600;overflow-wrap:anywhere}
 .insp-tools{display:flex;align-items:center;gap:4px;margin-left:auto}
+.insp-head-more{display:none}
 .insp-eyebrow{margin:14px 0 6px;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 .insp-panel{display:flex;flex-direction:column;padding:12px;min-height:0;overflow:auto}
 .insp-panel>.kv-list+.insp-eyebrow{margin-top:14px}
@@ -1638,3 +1639,25 @@ pre.yaml .y-d{color:color-mix(in oklab,var(--terminal-fg) 55%, transparent)}
 .def-detail-section .insp-eyebrow{margin-bottom:6px}
 .def-detail-section pre{white-space:pre-wrap;word-break:break-word;background:var(--terminal-bg);color:var(--terminal-fg);padding:10px;border-radius:6px;font-family:var(--font-mono);font-size:11px;margin:0}
 .def-detail-section p{margin:0;white-space:pre-wrap}
+
+/* Mobile inspector header: wrap the title and fold Copy/Delete into an overflow menu. */
+@media (max-width:767px){
+  .inspector-header{gap:8px;padding-right:12px;align-items:flex-start}
+  .insp-title{flex:1 1 auto;min-width:0}
+  .insp-title h2{font-size:13px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+  #inspectorKind{font-size:11px}
+  .insp-tools{gap:2px;flex:0 0 auto;align-items:flex-start}
+  .insp-tools>[data-part="copy-name"],.insp-tools>[data-part="delete"]{display:none}
+  .insp-tools>[data-part="close"]{min-width:44px;min-height:44px;padding:0}
+  .insp-head-more{display:block;position:relative}
+  .insp-head-more>summary{list-style:none;min-width:44px;min-height:44px;padding:0;display:inline-flex;align-items:center;justify-content:center}
+  .insp-head-more>summary::-webkit-details-marker{display:none}
+  .insp-head-more>summary::marker{content:""}
+  .insp-head-more:not([open]) .insp-head-menu{display:none}
+  .insp-head-more[open] .insp-head-menu{display:flex;flex-direction:column}
+  .insp-head-menu{position:absolute;right:0;top:calc(100% + 4px);z-index:40;min-width:168px;padding:4px;border:1px solid var(--glass-hair);border-radius:var(--r-md);background:oklch(var(--glass) / calc(var(--glass-alpha) + .08));backdrop-filter:var(--glass-blur);-webkit-backdrop-filter:var(--glass-blur);box-shadow:inset 0 1px 0 var(--glass-edge),var(--glass-shade)}
+  .insp-head-item{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:0 8px;border:0;border-radius:var(--r-sm);background:transparent;color:var(--fg);font:inherit;font-size:12px;text-align:left;cursor:pointer}
+  .insp-head-item:hover{background:color-mix(in oklab,var(--fg) 7%, transparent)}
+  .insp-head-item.danger{color:var(--danger)}
+  .insp-head-item .icon{width:15px;height:15px}
+}

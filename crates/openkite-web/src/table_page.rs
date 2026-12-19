@@ -8,6 +8,9 @@ use dioxus::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::detail::DetailReply;
 use openkite_ui::detail::ObjectDetail;
+use openkite_ui::dock_target::{
+    SelectedRow, DOCK_LOGS_REQUEST, DOCK_TERMINAL_REQUEST, SELECTED_ROW,
+};
 use openkite_ui::inspector::{
     Detail, DetailState, EventLink, EventSummary, InspectorData, InspectorState, Range, Tab,
 };
@@ -113,12 +116,26 @@ pub fn TableView(props: TableViewProps) -> Element {
     // A row click moves the panel to that object. Re-activating the row already on screen
     // is a no-op, as in the prototype (`openkite-console.js:1070`): it must not close the
     // panel, and it must not write the state either — one write is one detail request.
+    // Opening a pod row also publishes the terminal target so the document's Logs/Shell quick
+    // actions have a row to run against even when the panel was opened by landing, not a click.
+    let open_kind = props.kind.clone();
+    let open_rows = props.rows.clone();
     let on_open = use_callback(move |id: String| {
         let mut next = inspector();
-        if !next.open(id) {
+        if !next.open(id.clone()) {
             return;
         }
         inspector.set(next);
+        if open_kind == "pods" {
+            if let Some(row) = open_rows.iter().find(|row| row.id == id) {
+                if let Some(namespace) = row.namespace.clone().filter(|ns| !ns.is_empty()) {
+                    SELECTED_ROW.signal().set(Some(SelectedRow {
+                        namespace,
+                        name: row.name.clone(),
+                    }));
+                }
+            }
+        }
     });
 
     let on_close = use_callback(move |_: ()| close_inspector(inspector));
@@ -126,6 +143,7 @@ pub fn TableView(props: TableViewProps) -> Element {
     // A sheet row for an object this page does not have mounted lands here with `?select=`,
     // so the table opens it on arrival instead of showing a table with nothing selected.
     let landing_rows = props.rows.clone();
+    let landing_kind = props.kind.clone();
     use_effect(move || {
         let Some((namespace, name)) = landed_selection() else {
             return;
@@ -138,6 +156,14 @@ pub fn TableView(props: TableViewProps) -> Element {
         let mut next = inspector();
         if next.open(row.id.clone()) {
             inspector.set(next);
+            if landing_kind == "pods" {
+                if let Some(namespace) = row.namespace.clone().filter(|ns| !ns.is_empty()) {
+                    SELECTED_ROW.signal().set(Some(SelectedRow {
+                        namespace,
+                        name: row.name.clone(),
+                    }));
+                }
+            }
             // The keyboard goes to the row, as a click leaves it, so Escape keeps working.
             focus_row(&row.id);
         }
@@ -301,6 +327,21 @@ pub fn TableView(props: TableViewProps) -> Element {
                 if let Some(id) = next.open.clone() {
                     copy_name(&id);
                 }
+            }
+            // Logs and Shell act on the shell root's dock, which the mobile inspector covers.
+            // Close the panel so the dock is visible, and bump the dock's request counter so it
+            // opens on the asked tab (Shell also starts a session, like the dock's own button).
+            "logs" => {
+                DOCK_LOGS_REQUEST.signal().set(DOCK_LOGS_REQUEST() + 1);
+                close_inspector(inspector);
+                return;
+            }
+            "shell" => {
+                DOCK_TERMINAL_REQUEST
+                    .signal()
+                    .set(DOCK_TERMINAL_REQUEST() + 1);
+                close_inspector(inspector);
+                return;
             }
             _ => {}
         }
