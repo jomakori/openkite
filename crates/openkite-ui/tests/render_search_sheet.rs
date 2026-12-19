@@ -562,4 +562,16 @@ fn the_sheet_carries_a_grip_that_closes_it() {
     let html = render(Seed::closed());
     assert!(html.contains(r#"id="pullZone""#), "{html}");
     assert!(html.contains(r#"class="pull-zone""#), "{html}");
+
+    // The visible orb is a pull handle as well: on a phone the 10px strip sits in the system
+    // edge swipe, and the mockup drags the sheet open from the orb itself.
+    assert!(
+        drag.contains("closest('[data-search-open]')"),
+        "the orb does not pull the sheet open: {drag}"
+    );
+    let css = include_str!("../src/search_sheet.css");
+    assert!(
+        css.contains("#searchOrb{touch-action:none}"),
+        "the orb lets the browser cancel the pull as a scroll: {css}"
+    );
 }
