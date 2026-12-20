@@ -30,15 +30,19 @@ jobs:
     outputs:
       token: ${{ steps.resolve.outputs.token }}
       sha7: ${{ steps.resolve.outputs.sha7 }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
-      - name: Resolve the token and short sha
+      - name: Resolve the token, short sha and build version
         id: resolve
         env:
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
+          sha7="${HEAD_SHA:0:7}"
           echo "token=pr-${PR}" >> "$GITHUB_OUTPUT"
-          echo "sha7=${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "sha7=${sha7}" >> "$GITHUB_OUTPUT"
+          echo "version=0.0.0-pr.${PR}+${sha7}" >> "$GITHUB_OUTPUT"
 
   build-image:
     name: Build Image
@@ -67,7 +71,7 @@ jobs:
           context: .
           push: true
           build-args: |
-            OPENKITE_VERSION=${{ needs.resolve-version.outputs.token }}
+            OPENKITE_VERSION=${{ needs.resolve-version.outputs.version }}
           tags: |
             ghcr.io/jomakori/openkite:${{ env.IMAGE_TAG }}
             ghcr.io/jomakori/openkite:${{ env.IMAGE_SHA_TAG }}

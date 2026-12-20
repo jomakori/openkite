@@ -333,7 +333,16 @@ jobs:
           tar -xzf "$RUNNER_TEMP"/svu/*.tar.gz -C /usr/local/bin svu
       - name: Read the version this binary will ship as
         id: version
-        run: echo "version=$(svu next | sed 's/^v//')" >> "$GITHUB_OUTPUT"
+        env:
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          version="$(svu next | sed 's/^v//')"
+          if [ "$EVENT" = 'pull_request' ]; then
+            version="${version}-pr.${PR}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Compute the binary build matrix
         id: matrix
         env:

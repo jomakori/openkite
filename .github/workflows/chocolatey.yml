@@ -97,10 +97,13 @@ jobs:
             --password $env:GITHUB_TOKEN
 
           $shim = Join-Path $env:ChocolateyInstall 'bin\openkite.exe'
-          $output = & $shim --version
+          $output = (& $shim --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "openkite --version exited with $LASTEXITCODE"
+          }
           Write-Host $output
 
-          $expected = $env:TAG.TrimStart('v')
-          if ($output -notmatch [regex]::Escape($expected)) {
-            throw "openkite --version printed '$output', expected it to contain '$expected'"
+          $expected = "openkite-web v$($env:TAG.TrimStart('v'))"
+          if ($output -ne $expected) {
+            throw "openkite --version printed '$output', expected '$expected'"
           }

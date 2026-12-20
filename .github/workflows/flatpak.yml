@@ -98,6 +98,7 @@ jobs:
           set -euo pipefail
           sed -e "s#@OPENKITE_SOURCE_URL@#${{ steps.source.outputs.url }}#" \
               -e "s/@OPENKITE_SOURCE_SHA256@/${{ steps.source.outputs.sha256 }}/" \
+              -e "s/@OPENKITE_VERSION@/${{ steps.version.outputs.version }}/" \
               "$MANIFEST" > "$RUNNER_TEMP/manifest.yml"
       - name: Build the Flatpak repo
         run: |
@@ -111,7 +112,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          file="openkite_${VERSION}_${ARCH}.flatpak"
+          file="openkite_v${VERSION}_${ARCH}.flatpak"
           flatpak build-bundle "$RUNNER_TEMP/repo" "$file" "$APP_ID"
           echo "file=$file" >> "$GITHUB_OUTPUT"
       - name: Install the bundle to verify it

@@ -25,6 +25,7 @@ if pr != '':
             image + ':' + tag,
             '.',
             dockerfile='Dockerfile.dev',
+            build_args={'OPENKITE_VERSION': '0.0.0-dev'},
             entrypoint='/src/target/release/openkite-web',
             live_update=[
                 sync('./crates', '/src/crates'),

@@ -1,10 +1,17 @@
 # syntax=docker/dockerfile:1
 
+# Semver stamped into the server binary and the hydrated UI; override with
+# --build-arg OPENKITE_VERSION=<semver>. Redefine (without a value) in each
+# stage that compiles so no stage silently falls back to the Cargo placeholder.
+ARG OPENKITE_VERSION=0.0.0-dev
+
 # Hydration bundle: a wasm32 release build of openkite-web plus the
 # wasm-bindgen glue, pinned to the version crates/openkite-web/Cargo.toml
 # pins for its wasm32 dependency table. Lives in its own stage so the
 # native build stage below never needs the wasm32 target or toolchain.
 FROM rust:1.100-bookworm AS hydrate-assets
+ARG OPENKITE_VERSION
+ENV OPENKITE_VERSION=${OPENKITE_VERSION}
 WORKDIR /src
 COPY . .
 RUN rustup target add wasm32-unknown-unknown \
@@ -15,7 +22,7 @@ RUN rustup target add wasm32-unknown-unknown \
         target/wasm32-unknown-unknown/release/openkite_web.wasm
 
 FROM rust:1.100-bookworm AS build
-ARG OPENKITE_VERSION=dev
+ARG OPENKITE_VERSION
 ENV OPENKITE_VERSION=${OPENKITE_VERSION}
 WORKDIR /src
 COPY . .
