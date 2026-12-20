@@ -14,13 +14,14 @@ mod version;
 fn main() {
     println!("cargo:rerun-if-env-changed=OPENKITE_VERSION");
 
-    let stamped = match env::var("OPENKITE_VERSION").ok().as_deref().map(str::trim) {
-        None | Some("") => "0.0.0-dev".to_owned(),
-        Some(raw) => version::normalize(raw).unwrap_or_else(|| {
+    let stamped = match env::var("OPENKITE_VERSION") {
+        Ok(raw) => version::normalize(&raw).unwrap_or_else(|| {
             panic!(
                 "OPENKITE_VERSION={raw:?} is not semver (expected MAJOR.MINOR.PATCH[-pre][+build])"
             )
         }),
+        Err(env::VarError::NotPresent) => "0.0.0-dev".to_owned(),
+        Err(env::VarError::NotUnicode(_)) => panic!("OPENKITE_VERSION is not valid UTF-8"),
     };
 
     println!("cargo:rustc-env=OPENKITE_VERSION={stamped}");

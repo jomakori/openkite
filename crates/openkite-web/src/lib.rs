@@ -203,7 +203,7 @@ mod server {
 
     /// Line printed for `--version`; the `v` prefix matches the sidebar footer.
     pub fn version_line() -> String {
-        format!("openkite-web v{}", version())
+        format!("openkite-web {}", openkite_ui::version_label())
     }
 
     async fn healthz() -> &'static str {

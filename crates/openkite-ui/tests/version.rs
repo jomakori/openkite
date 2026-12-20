@@ -49,7 +49,7 @@ fn validator_rejects_non_semver_build_stamps() {
     ] {
         assert!(!version::is_semver(bad), "{bad:?} accepted as semver");
     }
-    for bad in ["dev", "vdev", "pr-12", "vpr-12"] {
+    for bad in ["", "   ", "dev", "vdev", "pr-12", "vpr-12", "v"] {
         assert!(version::normalize(bad).is_none(), "{bad:?} normalized");
     }
 }
