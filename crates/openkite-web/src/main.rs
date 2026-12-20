@@ -13,7 +13,7 @@ use openkite_web::serve;
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("openkite-web {}", openkite_web::version());
+        println!("{}", openkite_web::version_line());
         return Ok(());
     }
 

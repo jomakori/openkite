@@ -59,7 +59,7 @@ pub mod term_api;
 // implementation lives in one native-only inner module instead of being gated
 // item-by-item.
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{router, serve, version};
+pub use server::{router, serve, version, version_line};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod server {
@@ -85,12 +85,6 @@ mod server {
     use crate::wire;
     use crate::wire_overview;
     use crate::Live;
-
-    /// Version baked in at build time; the release workflow passes the git tag.
-    const BUILD_VERSION: &str = match option_env!("OPENKITE_VERSION") {
-        Some(version) => version,
-        None => env!("CARGO_PKG_VERSION"),
-    };
 
     /// Console stylesheet, served verbatim at `/styles/console.css`.
     const CONSOLE_CSS: &str = include_str!("../../openkite-ui/assets/console.css");
@@ -192,7 +186,7 @@ mod server {
         if let Some(client) = live.client() {
             crate::shell_api::spawn_janitor(client);
         }
-        tracing::info!(%address, version = version(), "openkite-web listening");
+        tracing::info!(%address, version = %openkite_ui::version_label(), "openkite-web listening");
 
         axum::serve(
             listener,
@@ -202,9 +196,14 @@ mod server {
         .await
     }
 
-    /// Release tag from the environment, falling back to the build-time value.
-    pub fn version() -> String {
-        std::env::var("OPENKITE_VERSION").unwrap_or_else(|_| BUILD_VERSION.to_owned())
+    /// Release version baked in at build time, bare semver (no leading `v`).
+    pub fn version() -> &'static str {
+        openkite_ui::VERSION
+    }
+
+    /// Line printed for `--version`; the `v` prefix matches the sidebar footer.
+    pub fn version_line() -> String {
+        format!("openkite-web {}", openkite_ui::version_label())
     }
 
     async fn healthz() -> &'static str {

@@ -1,5 +1,13 @@
 //! OpenKite console UI: shell, navigation and the page surfaces rendered inside it.
 
+/// Release version stamped at build time, bare semver (no leading `v`).
+pub const VERSION: &str = env!("OPENKITE_VERSION");
+
+/// Human-facing version label; the `v` is added at display time only.
+pub fn version_label() -> String {
+    format!("v{VERSION}")
+}
+
 pub mod access;
 pub mod actions_view;
 pub mod board;

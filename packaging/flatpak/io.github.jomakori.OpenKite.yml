@@ -57,6 +57,8 @@ modules:
       env:
         CARGO_HOME: /run/build/openkite/cargo
         RUSTUP_HOME: /run/build/openkite/rustup
+        # Replaced by the workflow with the release's bare semver.
+        OPENKITE_VERSION: "@OPENKITE_VERSION@"
         # libxdo-sys's build script is one line — `cargo:rustc-link-lib=xdo` —
         # with no pkg-config and no link search path, so ld looks for libxdo in
         # the default dirs and never sees /app/lib where the module above

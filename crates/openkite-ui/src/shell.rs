@@ -8,6 +8,7 @@ use crate::search_sheet::{self, Key as SheetKey, Scope};
 use crate::search_sheet_view::{SearchSheet, SearchSheetProps};
 use crate::settings::{builtin_themes, parse_zed_theme, Appearance, Settings};
 use crate::settings_view::{SettingsSheet, ThemeScope};
+use crate::version_label;
 
 /// Per-kind row counts behind the nav badges; filled from the cluster, never guessed.
 ///
@@ -513,7 +514,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         }
                     }
                     div { class: "foot-meta",
-                        span { class: "version", "v{env!(\"OPENKITE_VERSION\")}" }
+                        span { class: "version", "{version_label()}" }
                         span { class: "status-line",
                             span { class: "dot {connection.tone()}" }
                             span { "{connection.label()}" }

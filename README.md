@@ -48,9 +48,10 @@ image serves the demo cluster without needing a kubeconfig.
 ## Releases
 
 Releases are dispatched, not tagged by hand: `Release` derives the next version
-with `svu`, pushes the tag, and retags the image the pull request's `Staging` run
-already built rather than rebuilding it. `Flatpak` and `Chocolatey` are queued from
-the same dispatch. Every pull request also gets a `Preview` deployment on the dev
+with `svu`, pushes the tag, and builds the binaries and the container image from
+the tagged commit through `build-artifacts`, stamping that version into both the
+server and the hydrated console. `Flatpak` and `Chocolatey` are queued from the
+same dispatch. Every pull request also gets a `Preview` deployment on the dev
 cluster.
 
 ## Documentation

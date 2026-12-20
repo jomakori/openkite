@@ -152,3 +152,32 @@ jobs:
             echo "image=$IMAGE@$DIGEST"
             echo "commit=$revision"
           } >> "$GITHUB_OUTPUT"
+      - name: Verify the image reports the stamped version
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ inputs.version }}
+        run: |-
+          set -euo pipefail
+          image="$IMAGE@$DIGEST"
+          reported="$(docker run --rm "$image" --version)"
+          expected="openkite-web v$VERSION"
+          if [ "$reported" != "$expected" ]; then
+            echo "::error::image --version printed '$reported', expected '$expected'"
+            exit 1
+          fi
+          container="$(docker run -d --rm -e OPENKITE_DATA_MODE=fixtures -p 127.0.0.1:18080:8080 "$image")"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/healthz >/dev/null
+          wasm="$(mktemp)"
+          curl -fsS http://127.0.0.1:18080/assets/openkite_bg.wasm -o "$wasm"
+          if ! grep -a -F -q "$VERSION" "$wasm"; then
+            echo "::error::served wasm does not contain the stamped version $VERSION"
+            exit 1
+          fi

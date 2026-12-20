@@ -7,6 +7,9 @@ use http_body_util::BodyExt;
 use openkite_web::{router, Live};
 use tower::ServiceExt;
 
+#[path = "../../openkite-ui/build/version.rs"]
+mod version;
+
 fn test_router() -> axum::Router {
     router(Arc::new(Live::unavailable()))
 }
@@ -295,8 +298,30 @@ async fn served_pages_reference_icons_by_fragment_only() {
         html.contains("href=\"#i-kite\""),
         "brand mark is not the kite glyph"
     );
+
+    let label = openkite_ui::version_label();
     assert!(
-        html.contains("class=\"version\">v"),
-        "footer does not report a version at all"
+        version::is_semver(openkite_ui::VERSION),
+        "footer is stamped with non-semver version {:?}",
+        openkite_ui::VERSION
     );
+    assert_ne!(label, "v0.1.0", "footer shows the Cargo placeholder");
+    assert_eq!(
+        version::normalize(openkite_ui::VERSION).as_deref(),
+        Some(openkite_ui::VERSION),
+        "VERSION must already be bare, normalized semver"
+    );
+    assert!(
+        html.contains(&format!("class=\"version\">{label}<")),
+        "footer does not show the build version {label}"
+    );
+}
+
+#[test]
+fn cli_version_line_matches_the_footer_label() {
+    assert_eq!(
+        openkite_web::version_line(),
+        format!("openkite-web {}", openkite_ui::version_label())
+    );
+    assert_eq!(openkite_web::version(), openkite_ui::VERSION);
 }

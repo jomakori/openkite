@@ -34,13 +34,3 @@ Move-Item -Path $binary.FullName -Destination (Join-Path $toolsDir 'openkite.exe
 if ($binary.DirectoryName -ne $toolsDir) {
   Remove-Item -Path $binary.DirectoryName -Recurse -Force
 }
-
-# openkite-web reads OPENKITE_VERSION at runtime before falling back to its build-time
-# constant, so the shim's version comes from here rather than a rebuild per release.
-Install-ChocolateyEnvironmentVariable -VariableName 'OPENKITE_VERSION' -VariableValue $env:ChocolateyPackageVersion -VariableType 'User'
-
-# Same-job CI steps run as separate processes and do not pick up the registry change
-# above until a new session; GITHUB_ENV lets the verification step see it immediately.
-if ($env:GITHUB_ENV) {
-  Add-Content -Path $env:GITHUB_ENV -Value "OPENKITE_VERSION=$env:ChocolateyPackageVersion"
-}
