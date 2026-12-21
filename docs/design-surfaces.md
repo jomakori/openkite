@@ -32,7 +32,7 @@ class names are the stable part.
 | 7 | Mobile bottom navigation | .bottom-nav .bottom-tabs .bottom-tab | surface-solid, border, muted, fg, accent, argo | deferred — touch and mobile parity, spec §3 row 16 |
 | 8 | Resource detail side pane | .inspector .inspector-header .inspector-title .inspector-eyebrow .insp-tabs .insp-tab .inspector-body .kv-list .kv-row .inspector-actions .inspector-scrim | surface, border, fg, muted, subtle, accent, shadow-hover, r-md | shipped |
 | 9 | Toast (cross-cutting) | .toast .toast.show | fg, shadow-hover, r-md | shipped |
-| 10 | Pull-to-refresh indicator | .pull-indicator .pull-indicator.show .pull-grip | surface-solid, border, fg, shadow-hover, r-pill | deferred — touch and mobile parity |
+| 10 | Pull-to-refresh indicator | .pull-indicator .pull-indicator.show | surface-solid, border, fg, shadow-hover, r-pill | deferred — touch and mobile parity |
 | 11 | Cluster overview: capacity meters + event feed | .overview-head .overview-meta .stat-card .stat-grid .stat-label .stat-value .overview-cols .ov-grid .ov-widgets .meter-track .meter-fill .event-list .event-text .event-age | surface, border, muted, accent, success, shadow-rest, r-md | shipped |
 | 12 | Charts: line/area, sparklines, gauges, trend cells | .chart-card .chart-svg .spark .gauge .gauge-row .trend-cell | accent, success, warn, danger, border, muted | shipped |
 | 13 | Metric ranking + metric detail pane | .rank-list .rank-row .topn-list .topn-row .metric-detail .metric-back | surface-solid, border, muted, accent, fg | shipped |
@@ -85,6 +85,7 @@ the shipped selector beside it. Re-introducing one is a regression, not a style 
 | .log-panel | .dock (chrome) — the dock is smoked glass, not an opaque panel |
 | .log-header .log-actions .log-handle | .dock-bar .dock-actions .dock-toggle |
 | .log-title .log-pod .log-paused | .dock-tab .dock-note |
+| .pull-grip | .pull-indicator · sheet drag from content |
 | .term-line | .term-out |
 | .palette .palette-input .palette-row .palette-scope | .search-sheet .cm-input .cm-item .sheet-scopes |
 | .stat-tile .overview-grid | .stat-card .ov-grid |

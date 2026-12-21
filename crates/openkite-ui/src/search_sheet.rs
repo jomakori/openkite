@@ -474,6 +474,16 @@ impl Sheet {
         self.commit_if(&draft)
     }
 
+    /// Empties the field and reruns the query as empty, staying open on the same scope.
+    ///
+    /// The field's X is a clear, not a close: the sheet has to stay up and the view
+    /// refocuses the input after this so the next keystroke lands in the field.
+    pub fn clear_query(&mut self) {
+        self.draft.clear();
+        self.query.clear();
+        self.active = 0;
+    }
+
     /// Applies a scope filter and rewinds the active row.
     pub fn set_scope(&mut self, scope: Scope) {
         self.scope = scope;
@@ -870,6 +880,25 @@ mod tests {
         assert_eq!(sheet.query(), "po");
         assert!(sheet.commit());
         assert_eq!(sheet.query(), "pods");
+    }
+
+    #[test]
+    fn clearing_the_query_keeps_the_sheet_open_on_its_scope() {
+        let mut sheet = searched("pods");
+        sheet.open();
+        sheet.set_scope(Scope::Menu);
+        sheet.clear_query();
+
+        assert!(sheet.is_open(), "clear must not close the sheet");
+        assert_eq!(sheet.draft(), "");
+        assert_eq!(sheet.query(), "");
+        assert_eq!(sheet.scope(), Scope::Menu);
+        assert_eq!(sheet.active_index(), 0);
+        // The query was rerun as empty, so the scope lists its resting rows again.
+        assert!(!sheet.rows().is_empty());
+        // A debounce timer from before the clear is stale and cannot restore the query.
+        assert!(!sheet.commit_if("pods"));
+        assert_eq!(sheet.query(), "");
     }
 
     #[test]

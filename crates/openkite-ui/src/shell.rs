@@ -624,6 +624,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
 
     let open_search = EventHandler::new(move |_: ()| sheet.write().open());
     let close_search = EventHandler::new(move |_: ()| sheet.write().close());
+    let clear_search = EventHandler::new(move |_: ()| sheet.write().clear_query());
     // The orb reports the sheet's state, so the header re-renders with it: one signal drives
     // `aria-expanded` on the button and `aria-hidden` on the dialog, and they cannot drift.
     let search_open = sheet.read().is_open();
@@ -666,6 +667,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
             on_scope,
             on_key,
             on_accept,
+            on_clear: clear_search,
             on_close: close_search,
         };
         drop(state);

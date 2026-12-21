@@ -862,7 +862,14 @@ pub fn Dock(props: DockProps) -> Element {
                             }
                         }
                     }
-                } else if dock.tab == crate::logs::DockTab::Terminal {
+                } else {
+                    if dock.tab == crate::logs::DockTab::Logs {
+                        for (at, pane) in dock.panes.iter().enumerate() {
+                            Pane { key: "{pane.pod.id}-{at}", pane: pane.clone(), id: DockTabRef::Log(at), focused: split && at == dock.focused, split, on_action: action }
+                        }
+                    }
+                    // Keep the terminal mounted in the DOM while the dock is closed so the
+                    // served page already carries it before hydration.
                     if !can_terminal {
                         {terminal_unavailable(terminal)}
                     } else {
@@ -873,10 +880,6 @@ pub fn Dock(props: DockProps) -> Element {
                                 action.call(DockAction::CloseTerminal);
                             })),
                         }
-                    }
-                } else {
-                    for (at, pane) in dock.panes.iter().enumerate() {
-                        Pane { key: "{pane.pod.id}-{at}", pane: pane.clone(), id: DockTabRef::Log(at), focused: split && at == dock.focused, split, on_action: action }
                     }
                 }
             }

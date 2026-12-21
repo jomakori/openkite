@@ -6,14 +6,3 @@
 /* The header orb is the visible pull handle on a phone: the pull has to stay a pointer
    stream, not become a page scroll that fires pointercancel and drops the drag. */
 #searchOrb{touch-action:none}
-
-/* The pull grip is only a handle at the top of an unsearched console: once the sheet is
-   open (or the scroller is away from its top and the script marks it `.away`) it must not
-   paint or take a pointer; visibility also keeps it out of the tab order. */
-.pull-grip.away,
-.search-sheet.open ~ .pull-grip{opacity:0;visibility:hidden;pointer-events:none}
-
-@media (prefers-reduced-motion:reduce){
-  .pull-grip{animation:none;transition:none}
-  .pull-grip .pg-chev{transition:none}
-}

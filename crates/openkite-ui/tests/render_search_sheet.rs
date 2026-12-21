@@ -4,7 +4,9 @@ use dioxus::prelude::*;
 use openkite_ui::search_sheet::{
     Act, Key, Row, Scope, Sheet, Target, EMPTY_QUERY, JUMP_TO, NO_MATCH, QUICK_ACTIONS, RELOAD,
 };
-use openkite_ui::search_sheet_view::{scripts, SearchSheet, CLOSE_FOCUS, OPEN_FOCUS, PRELUDE};
+use openkite_ui::search_sheet_view::{
+    scripts, SearchSheet, CLEAR_FOCUS, CLOSE_FOCUS, OPEN_FOCUS, PRELUDE,
+};
 use openkite_ui::shell::row_selector;
 
 fn targets() -> Vec<Target> {
@@ -120,6 +122,7 @@ fn Harness(props: Seed) -> Element {
             on_scope: move |_: Scope| {},
             on_key: move |_: Key| {},
             on_accept: move |_: Row| {},
+            on_clear: move |_: ()| {},
             on_close: move |_: ()| {},
         }
     }
@@ -413,7 +416,7 @@ fn the_shortcut_resolves_the_live_sheet_not_the_ssr_copy() {
 
     // Every script the view evaluates carries the resolver, so none can skip it.
     let scripts = scripts();
-    assert_eq!(scripts.len(), 5, "a new sheet script needs a look here");
+    assert_eq!(scripts.len(), 6, "a new sheet script needs a look here");
     for script in &scripts {
         assert!(
             script.starts_with(PRELUDE),
@@ -458,9 +461,9 @@ fn opening_hands_focus_to_the_field_after_the_state_flip() {
     assert!(OPEN_FOCUS.contains("sheet.open()"), "{OPEN_FOCUS}");
 }
 
-/// Escape closes through the model like every other close path (backdrop click, route
-/// change, the X button), so one effect returns focus to the control that opened the sheet
-/// and clears the field the browser kept.
+/// Escape closes through the model like every other close path (backdrop click, the grip,
+/// route change), so one effect returns focus to the control that opened the sheet and
+/// clears the field the browser kept.
 #[test]
 fn closing_returns_focus_to_the_control_that_opened_the_sheet() {
     let mut sheet = Seed::opened("").sheet();
@@ -522,6 +525,10 @@ fn the_sheet_carries_a_grip_that_closes_it() {
             "{button}"
         );
         assert!(
+            button.contains(r#"data-search-close="true""#),
+            "the grip is the sheet's close control: {button}"
+        );
+        assert!(
             button.contains(r#"<span aria-hidden="true"></span>"#),
             "the drag bar is decorative: {button}"
         );
@@ -576,63 +583,46 @@ fn the_sheet_carries_a_grip_that_closes_it() {
     );
 }
 
-/// The pull grip is real, visible markup rendered by the sheet itself: a named button with
-/// the mockup's `.pull-grip` styling, placed after the sheet and backdrop so the sibling
-/// rules can hide it while the sheet is open, and kept out of the tab order on the way.
+/// The app-only visible `#pullGrip` bar is gone in every state: no button, no click target,
+/// no breathing animation, and no styling left behind in either the component sheet or the
+/// generated console sheet. The orb and the top strip remain the real pull handles.
 #[test]
-fn the_pull_grip_is_mounted_by_the_sheet_and_hidden_when_inactive() {
-    let html = render(Seed::closed());
-    let grip_at = html
-        .find(r#"id="pullGrip""#)
-        .expect("the visible pull grip");
-    let tail = &html[grip_at..];
-    let button = &tail[..tail.find("</button>").expect("the grip closes")];
-    assert!(button.contains(r#"type="button""#), "{button}");
-    assert!(button.contains(r#"class="pull-grip""#), "{button}");
-    assert!(
-        button.contains(r#"aria-controls="searchSheet""#),
-        "{button}"
-    );
-    assert!(button.contains(r#"aria-label="Search""#), "{button}");
-    assert!(button.contains("pg-label"), "the visible label: {button}");
-    assert!(button.contains("pg-chev"), "the pull chevron: {button}");
-    assert!(button.contains(r##"href="#i-search""##), "{button}");
-    assert!(button.contains(r##"href="#i-chevron""##), "{button}");
-
-    // After the backdrop: `.search-sheet.open + .sheet-backdrop` stays adjacent, and the
-    // `~` sibling rule can hide the grip while the sheet is showing.
-    let backdrop_at = html.find(r#"class="sheet-backdrop""#).expect("backdrop");
-    let zone_at = html.find(r#"id="pullZone""#).expect("pull zone");
-    assert!(
-        backdrop_at < grip_at && grip_at < zone_at,
-        "the grip sits beside the sheet, not inside its result list"
-    );
-
-    let css = include_str!("../src/search_sheet.css");
-    assert!(
-        css.contains(".pull-grip.away"),
-        "the script's away class is unstyled: {css}"
-    );
-    assert!(
-        css.contains(".search-sheet.open ~ .pull-grip"),
-        "the grip is not hidden from CSS alone while the sheet is open: {css}"
-    );
-    assert!(
-        css.contains("visibility:hidden") && css.contains("pointer-events:none"),
-        "a transparent grip would still take pointers or tab focus: {css}"
-    );
-    assert!(
-        css.contains("@media (prefers-reduced-motion:reduce)"),
-        "the grip's own motion ignores the reduced-motion preference: {css}"
-    );
+fn the_visible_pull_bar_is_gone_without_its_animation() {
+    for html in [render(Seed::closed()), render(Seed::opened(""))] {
+        assert!(
+            !html.contains("pullGrip"),
+            "the pull bar is still mounted: {html}"
+        );
+        assert!(!html.contains("pull-grip"), "{html}");
+        assert!(!html.contains("pg-label"), "{html}");
+        assert!(!html.contains("pg-chev"), "{html}");
+        assert!(html.contains(r#"id="pullZone""#), "{html}");
+        assert!(html.contains(r#"class="pull-zone""#), "{html}");
+    }
+    let component_css = include_str!("../src/search_sheet.css");
+    let console_css = include_str!("../assets/console.css");
+    for css in [component_css, console_css] {
+        assert!(
+            !css.contains(".pull-grip"),
+            "pull-bar style survived: {css}"
+        );
+        assert!(!css.contains("gripHint"), "pull-bar animation survived");
+    }
+    let drag = scripts()
+        .into_iter()
+        .find(|script| script.contains("__okSheetDrag"))
+        .expect("the drag gesture installs a listener");
+    assert!(!drag.contains("#pullGrip"), "{drag}");
+    assert!(!drag.contains("updateGrip"), "{drag}");
 }
 
 /// The pull answers at the scroller's top only. `.main` is the console's scroll box rather
-/// than the page, and the grip lives beside the sheet, so the lookup is the live tree's
-/// `.main`; scrolling it hides the grip until it returns, and the class observer catches
-/// the sheet opening without a scroll.
+/// than the page, so the lookup is the live tree's `.main`; the strip and the content pull
+/// are gated by that scroll top, while the orb stays a small deliberate handle. Touch-from-
+/// content and wheel/trackpad pulls keep the mockup's guards and thresholds, and there is no
+/// visible bar for either path to lean on.
 #[test]
-fn the_pull_grip_answers_only_while_the_main_scroller_is_at_the_top() {
+fn the_pull_answers_only_while_the_main_scroller_is_at_the_top() {
     let drag = scripts()
         .into_iter()
         .find(|script| script.contains("__okSheetDrag"))
@@ -650,15 +640,8 @@ fn the_pull_grip_answers_only_while_the_main_scroller_is_at_the_top() {
         "a scrolled page can still start a pull: {drag}"
     );
     assert!(
-        drag.contains(
-            "document.addEventListener('scroll', updateGrip, { capture: true, passive: true })"
-        ),
-        "the grip never re-checks on scroll: {drag}"
-    );
-    assert!(
-        drag.contains("new MutationObserver(updateGrip)")
-            && drag.contains("attributeFilter: ['class']"),
-        "opening/closing the sheet does not update the grip: {drag}"
+        !drag.contains("MutationObserver") && !drag.contains("updateGrip"),
+        "the removed pull bar still has a scroll observer: {drag}"
     );
     assert!(
         drag.contains("event.isPrimary === false"),
@@ -670,6 +653,62 @@ fn the_pull_grip_answers_only_while_the_main_scroller_is_at_the_top() {
             && drag.contains("travel <= 0 || travel <= Math.abs(dx)"),
         "the top strip does not wait out a slop and reject sideways/upward drags: {drag}"
     );
+
+    // The three pointer paths are distinct: the orb opens, the strip pulls, the sheet's own
+    // grip closes.
+    assert!(drag.contains("closest('#sheetGrip')"), "{drag}");
+    assert!(drag.contains("closest('#pullZone')"), "{drag}");
+    assert!(
+        drag.contains("mode: sheetGrip ? 'close' : 'open'"),
+        "{drag}"
+    );
+
+    // Touch from page content: starts at the scroller's top, excludes live controls/surfaces,
+    // waits for 14px and vertical dominance, then opens above 0.35.
+    assert!(
+        drag.contains("main.addEventListener('touchstart'"),
+        "{drag}"
+    );
+    assert!(
+        drag.contains("const EXCLUDE = '.menu-pop,.menu-scrim,.nav-controls,.row-menu,.chart-svg,.dock,.inspector,.ov-grip,.ov-w.dragging,.ov-w-bar,.app-card,.range-tabs,.tab-ghost,input,select,textarea';"),
+        "{drag}"
+    );
+    assert!(
+        drag.contains("if (dy < 14 || main.scrollTop > 0)"),
+        "{drag}"
+    );
+    assert!(
+        drag.contains("Math.abs(dy) < Math.abs(dx) * 1.5"),
+        "a sideways swipe can start a pull: {drag}"
+    );
+    assert!(
+        drag.contains("(dy - 14) / (touch.height * 0.55)"),
+        "the touch progress does not follow the mockup's 14px slop and height fraction: {drag}"
+    );
+    assert!(
+        drag.contains("if (t.progress > 0.35) openSheet();"),
+        "touch release does not open past the mockup threshold: {drag}"
+    );
+
+    // Wheel/trackpad: only a fresh downward gesture that starts at the top, never while a
+    // nested scroller has room to scroll up, and it opens once the pull passes 160px.
+    assert!(drag.contains("main.addEventListener('wheel'"), "{drag}");
+    assert!(
+        drag.contains("const fresh = now - wheelLast > 320;"),
+        "the wheel gesture window is missing: {drag}"
+    );
+    assert!(
+        drag.contains(
+            "if (!fresh || event.deltaY >= 0 || !atTop || canScrollUp(event.target)) return;"
+        ),
+        "a wheel pull from far below can open search: {drag}"
+    );
+    assert!(
+        drag.contains("const atTop = main.scrollTop <= 1;"),
+        "the wheel path does not require the scroller's top: {drag}"
+    );
+    assert!(drag.contains("eff > 24"), "{drag}");
+    assert!(drag.contains("eff >= 160"), "{drag}");
 }
 
 /// The gesture arithmetic: down follows the sheet from -100% to 0 and opens past the same
@@ -695,7 +734,9 @@ fn pull_gesture_opens_down_closes_up_and_resets_below_the_threshold() {
         "release does not commit on the per-height threshold: {drag}"
     );
     assert!(
-        drag.contains("const tapped = state.abs < TWITCH && (state.mode === 'close' || state.orb || state.pullGrip);"),
+        drag.contains(
+            "const tapped = state.abs < TWITCH && (state.mode === 'close' || state.orb);"
+        ),
         "taps and short drags are confused: {drag}"
     );
     assert!(
@@ -715,14 +756,95 @@ fn pull_gesture_opens_down_closes_up_and_resets_below_the_threshold() {
         "cancel does not settle before returning: {drag}"
     );
     assert!(
-        drag.contains("sheet.classList.remove('pulling')")
-            && drag.contains("handle.style.removeProperty('--pull')"),
-        "settling leaves the pulling class or chevron rotation behind: {drag}"
+        drag.contains("sheet.classList.remove('pulling')"),
+        "settling leaves the pulling class behind: {drag}"
     );
     assert!(
-        drag.contains(
-            "event.detail > 0 || !event.target.closest || !event.target.closest('#pullGrip')"
-        ),
-        "a pointer tap can double-fire the pull grip's keyboard click path: {drag}"
+        !drag.contains("--pull") && !drag.contains("#pullGrip"),
+        "the removed pull bar's rotation state is still driven: {drag}"
     );
+    assert!(
+        !drag.contains("addEventListener('click'"),
+        "a click listener still exists for the removed pull grip: {drag}"
+    );
+}
+
+/// The X in the field is the mockup's clear: it empties the draft and committed query,
+/// reruns the search and refocuses the input while the sheet stays open on its scope. Close
+/// stays on Escape, the backdrop and the sheet's own grip.
+#[test]
+fn the_field_x_clears_without_closing_and_close_stays_on_escape_backdrop_and_grip() {
+    let mut sheet = Seed::opened("pods").sheet();
+    let before = sheet.rows().len();
+    assert!(before > 0, "the fixture must render: {before}");
+    sheet.clear_query();
+    assert!(sheet.is_open(), "clear must not close the sheet");
+    assert_eq!(sheet.draft(), "");
+    assert_eq!(sheet.query(), "");
+    assert_eq!(sheet.active_index(), 0);
+    assert!(!sheet.rows().is_empty(), "the empty query must be rerun");
+
+    let html = render(Seed::opened("pods"));
+    let clear_at = html.find(r#"id="sheetClear""#).expect("a clear control");
+    let tail = &html[clear_at..];
+    let button = &tail[..tail.find("</button>").expect("clear button closes")];
+    assert!(button.contains(r#"aria-label="Clear search""#), "{button}");
+    assert!(button.contains(r#"data-search-clear="true""#), "{button}");
+    assert!(
+        !button.contains("data-search-close") && !button.contains("Close search"),
+        "the clear control is being reused as close: {button}"
+    );
+
+    let grip_at = html.find(r#"id="sheetGrip""#).expect("the grip");
+    let grip_tail = &html[grip_at..];
+    let grip = &grip_tail[..grip_tail.find("</button>").expect("grip closes")];
+    assert!(
+        grip.contains(r#"data-search-close="true""#),
+        "the grip is no longer the sheet's close control: {grip}"
+    );
+
+    let source = include_str!("../src/search_sheet_view.rs");
+    assert!(source.contains("id: \"sheetClear\""), "{source}");
+    assert!(source.contains("aria_label: \"Clear search\""), "{source}");
+    assert!(source.contains("clear.call(())"), "{source}");
+    assert!(source.contains("sheet_script(CLEAR_FOCUS)"), "{source}");
+    assert!(source.contains("Escape => Key::Close"), "{source}");
+    assert!(
+        source.contains("onclick: move |_| close.call(())"),
+        "{source}"
+    );
+
+    // The clear script empties the DOM field and refocuses it; it never closes the sheet.
+    assert!(CLEAR_FOCUS.contains("window.__okSheet"), "{CLEAR_FOCUS}");
+    assert!(CLEAR_FOCUS.contains("input.value = ''"), "{CLEAR_FOCUS}");
+    assert!(CLEAR_FOCUS.contains("focusIn(4)"), "{CLEAR_FOCUS}");
+    assert!(!CLEAR_FOCUS.contains("sheet.close()"), "{CLEAR_FOCUS}");
+
+    // A debounce timer that was already in flight cannot restore the old text.
+    let mut typed = Seed::opened("pods").sheet();
+    typed.type_query("pods");
+    typed.clear_query();
+    assert!(!typed.commit_if("pods"));
+    assert_eq!(typed.query(), "");
+
+    // Escape remains a real close path.
+    sheet.press(Key::Close);
+    assert!(!sheet.is_open(), "Escape must still close the sheet");
+}
+
+/// The field placeholder and the keyboard footer carry the mockup's copy: the long prompt
+/// with its ellipsis, Esc beside the field, Tab for scope, Ctrl K for toggle.
+#[test]
+fn the_field_uses_the_mockup_placeholder_and_shortcut_copy() {
+    let html = render(Seed::opened(""));
+    assert!(
+        html.contains(r#"placeholder="Search pages, resources, clusters and actions…""#),
+        "{html}"
+    );
+    assert!(html.contains("<kbd>Esc</kbd>"), "{html}");
+    assert!(html.contains("<kbd>Tab</kbd>"), "{html}");
+    assert!(html.contains("<kbd>Ctrl</kbd><kbd>K</kbd>"), "{html}");
+    assert!(html.contains("scope"), "{html}");
+    assert!(html.contains("toggle"), "{html}");
+    assert!(!html.contains("⌘K"), "{html}");
 }

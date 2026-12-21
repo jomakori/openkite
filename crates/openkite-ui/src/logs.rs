@@ -2191,9 +2191,13 @@ mod tests {
         let _ = dock.term.submit();
 
         assert!(dock.apply(DockAction::ClosePane(0)));
+        assert!(dock.open, "terminal tab keeps the dock open");
+        assert_eq!(dock.tab, DockTab::Terminal);
+        assert!(dock.panes.is_empty());
+
+        assert!(dock.apply(DockAction::CloseTab(DockTabRef::Terminal(0))));
         assert!(!dock.open);
         assert_eq!(dock.tab, DockTab::Logs);
-        assert!(dock.panes.is_empty());
         assert!(dock.term.lines().is_empty());
         assert_eq!(dock.term.input(), "");
         assert!(!dock.term.busy());
@@ -2575,7 +2579,7 @@ mod tests {
         assert_eq!(text.lines().count(), 3);
         assert_eq!(pane.download_filename(), "api-app.log");
         let html = pane.display_text(&pane.lines[0]);
-        assert_eq!(html, "<mark>alpha</mark> one");
+        assert_eq!(html, "2026-01-01T00:00:00Z INFO <mark>alpha</mark> one");
         assert_eq!(
             mark_matches("<alpha & beta>", "alpha"),
             "&lt;<mark>alpha</mark> &amp; beta&gt;"
@@ -2584,9 +2588,7 @@ mod tests {
 
         let mut dock = LogDock::default();
         dock.open_pod(pane.pod.clone());
-        let seq = dock.panes[0].lines.len() as u64;
-        let _ = seq;
-        assert_eq!(dock.dock_handle_badge(), 0);
+        assert_eq!(dock.dock_handle_badge(), 1);
     }
 
     #[test]
@@ -2606,7 +2608,7 @@ mod tests {
                 DockTabRef::Log(1)
             ]
         );
-        assert!(!dock.split());
+        assert!(dock.split(), "two log panes are already a split view");
 
         assert!(dock.drop_tab_on_pane(DockTabRef::Terminal(0), 0));
         assert!(dock.split());
@@ -2669,9 +2671,12 @@ mod tests {
         dock.set_choices(vec![PodChoice::new("id/a", "a", "prod")]);
         dock.apply(DockAction::AddPane("id/a".to_string()));
         assert!(dock.apply(DockAction::RestoreTabOrder(order)));
-        assert_eq!(dock.tabs()[0], DockTabRef::Terminal(0));
-        assert_eq!(dock.tabs()[1], DockTabRef::Log(0));
-        assert_eq!(dock.tabs()[2], DockTabRef::Terminal(1));
+        assert_eq!(
+            dock.tabs(),
+            vec![DockTabRef::Terminal(0), DockTabRef::Log(0)],
+            "refs that do not exist yet stay saved but are not shown"
+        );
+        assert!(dock.tab_order.contains(&DockTabRef::Terminal(1)));
         assert!(!dock.apply(DockAction::RestoreTabOrder(dock.tab_order.clone())));
         assert!(
             !dock.set_tab_order(vec![DockTabRef::Terminal(0), DockTabRef::Terminal(0)])

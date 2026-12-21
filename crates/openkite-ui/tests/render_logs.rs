@@ -351,7 +351,7 @@ fn the_dock_has_exactly_one_toggle() {
         "the floating handle opens the closed dock: {html}"
     );
     assert!(
-        html.contains("title=\"Show logs &amp; terminal (Ctrl+`)\""),
+        html.contains("title=\"Show logs &#38; terminal (Ctrl+`)\""),
         "the handle carries its shortcut tooltip: {html}"
     );
 }
@@ -849,7 +849,7 @@ fn tab_drag_script_has_threshold_capture_ghost_hints_and_cleanup() {
         "touch long-press path missing"
     );
     assert!(
-        script.contains("const suppressClick") && script.contains("setTimeout"),
+        script.contains("let suppressClick") && script.contains("setTimeout"),
         "post-drag click suppression missing"
     );
 }
