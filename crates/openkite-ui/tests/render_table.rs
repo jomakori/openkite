@@ -622,3 +622,37 @@ fn events_search_matches_message_text_and_hides_foreign_rows() {
         "events are cluster-scoped; namespace chips must not render"
     );
 }
+
+#[test]
+fn generic_kind_namespace_column_follows_discovery_flag() {
+    let rows = vec![Row::new("uid-1", "report")
+        .with_namespace("prod")
+        .with_cell("phase", "Ready")];
+    let columns = vec![
+        openkite_ui::table::ColumnView::new("name", "Name"),
+        openkite_ui::table::ColumnView::new("phase", "Phase"),
+    ];
+
+    let namespaced = render(
+        rows.clone(),
+        TableState {
+            columns: columns.clone(),
+            namespaced: true,
+            ..TableState::default()
+        },
+        "widgetreports",
+    );
+    assert!(namespaced.contains("data-col=\"ns\""), "{namespaced}");
+    assert!(namespaced.contains(">Namespace<"), "{namespaced}");
+
+    let cluster = render(
+        rows,
+        TableState {
+            columns,
+            namespaced: false,
+            ..TableState::default()
+        },
+        "widgetreports",
+    );
+    assert!(!cluster.contains("data-col=\"ns\""), "{cluster}");
+}

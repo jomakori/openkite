@@ -27,7 +27,8 @@ pub struct Sample {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MetricKey {
     pub kind: String,
-    pub namespace: String,
+    /// `None` for a cluster-scoped object.
+    pub namespace: Option<String>,
     pub name: String,
     pub label: String,
 }
@@ -36,7 +37,16 @@ impl MetricKey {
     pub fn pod(namespace: &str, name: &str, label: &str) -> Self {
         MetricKey {
             kind: "pods".to_owned(),
-            namespace: namespace.to_owned(),
+            namespace: Some(namespace.to_owned()),
+            name: name.to_owned(),
+            label: label.to_owned(),
+        }
+    }
+
+    pub fn object(kind: &str, namespace: Option<&str>, name: &str, label: &str) -> Self {
+        MetricKey {
+            kind: kind.to_owned(),
+            namespace: namespace.map(str::to_owned),
             name: name.to_owned(),
             label: label.to_owned(),
         }
@@ -115,9 +125,8 @@ impl MetricHistory {
         }
     }
 
-    /// The readings of `key` inside `range`, oldest first, downsampled to at most
-    /// [`SAMPLE_CAP`] points by bucket mean.
-    pub fn samples(&self, key: &MetricKey, range: Range, now: i64) -> Vec<Sample> {
+    /// Every reading of `key` inside `range`, oldest first, before downsampling.
+    fn in_range(&self, key: &MetricKey, range: Range, now: i64) -> Vec<Sample> {
         let since = now - range.window().as_secs() as i64;
         let mut in_range: Vec<Sample> = self
             .entries
@@ -132,8 +141,36 @@ impl MetricHistory {
             })
             .unwrap_or_default();
         in_range.sort_by_key(|sample| sample.at);
-        downsample(in_range)
+        in_range
     }
+
+    /// The readings of `key` inside `range`, oldest first, downsampled to at most
+    /// [`SAMPLE_CAP`] points by bucket mean.
+    pub fn samples(&self, key: &MetricKey, range: Range, now: i64) -> Vec<Sample> {
+        downsample(self.in_range(key, range, now))
+    }
+
+    /// Mean percentage reading inside `range`, for tests that inspect the aggregate.
+    #[cfg(test)]
+    pub fn aggregate(&self, key: &MetricKey, range: Range, now: i64) -> Option<u8> {
+        aggregate_of(&self.in_range(key, range, now), range, now)
+    }
+}
+
+/// Mean of the readings in a window, when at least two readings span 90% of the
+/// window and the newest reading is no older than the remaining 10%. A handful of
+/// recent samples therefore cannot masquerade as an hour or a day of history.
+fn aggregate_of(samples: &[Sample], range: Range, now: i64) -> Option<u8> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let (first, last) = (samples.first()?, samples.last()?);
+    let secs = range.window().as_secs() as i64;
+    if (last.at - first.at) * 10 < secs * 9 || now - last.at > secs / 10 {
+        return None;
+    }
+    let sum: usize = samples.iter().map(|sample| usize::from(sample.pct)).sum();
+    Some(((sum + samples.len() / 2) / samples.len()) as u8)
 }
 
 /// Averages contiguous buckets down to [`SAMPLE_CAP`] points. The first and last timestamps
@@ -183,6 +220,19 @@ pub fn series(key: &MetricKey, range: Range, now: i64) -> Vec<u8> {
         .into_iter()
         .map(|sample| sample.pct)
         .collect()
+}
+
+/// The process-wide series for `key` in `range` plus its mean percentage when the
+/// stored history covers enough of the window to stand for it.
+pub fn window(key: &MetricKey, range: Range, now: i64) -> (Option<u8>, Vec<u8>) {
+    let history = history();
+    let samples = history.in_range(key, range, now);
+    let aggregate = aggregate_of(&samples, range, now);
+    let series = downsample(samples)
+        .into_iter()
+        .map(|sample| sample.pct)
+        .collect();
+    (aggregate, series)
 }
 
 #[cfg(test)]

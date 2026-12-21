@@ -121,7 +121,7 @@ pub fn verb_for_action(id: &str) -> Verb {
     match id {
         "delete" => Verb::Delete,
         "edit" | "scale" | "restart" | "cordon" | "drain" => Verb::Update,
-        "trigger" => Verb::Create,
+        "trigger" | "create" => Verb::Create,
         _ => Verb::Get,
     }
 }
@@ -151,5 +151,11 @@ mod tests {
         assert!(permissions.can_list());
         assert!(!permissions.can_delete());
         assert!(!permissions.can_write());
+    }
+
+    #[test]
+    fn create_and_trigger_map_to_the_create_verb() {
+        assert_eq!(verb_for_action("create"), Verb::Create);
+        assert_eq!(verb_for_action("trigger"), Verb::Create);
     }
 }

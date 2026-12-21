@@ -202,6 +202,7 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
                 permissions,
                 targets: table.targets.clone(),
                 events: table.events.clone(),
+                summary: table.summary.clone(),
             }
         }
     });
@@ -961,6 +962,7 @@ mod tests {
             &openkite_ui::Permissions::allow_all(),
             None,
             Vec::new(),
+            true,
         );
         serde_json::to_string(&wire).expect("table payload serializes")
     }

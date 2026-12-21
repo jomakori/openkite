@@ -240,6 +240,43 @@ impl Actions {
         Self { client }
     }
 
+    /// Creates one object from a manifest the console built. The apiserver performs
+    /// validation; the namespace comes from the request path so a namespaced resource
+    /// cannot accidentally be created in another namespace than the one selected.
+    pub async fn create(
+        &self,
+        resource: &kube::api::ApiResource,
+        namespace: Option<&str>,
+        object: &DynamicObject,
+    ) -> Result<String, ActionError> {
+        let api: Api<DynamicObject> = match namespace {
+            Some(namespace) => Api::namespaced_with(self.client.clone(), namespace, resource),
+            None => Api::all_with(self.client.clone(), resource),
+        };
+        let created = api.create(&PostParams::default(), object).await?;
+        Ok(created.name_any())
+    }
+
+    /// Replaces one object from an edited manifest. The manifest's identity must agree
+    /// with the request path; the resource named in the URL is what gets replaced.
+    pub async fn replace(
+        &self,
+        resource: &kube::api::ApiResource,
+        namespace: Option<&str>,
+        name: &str,
+        object: &DynamicObject,
+    ) -> Result<(), ActionError> {
+        if name.trim().is_empty() {
+            return Err(ActionError::MissingName);
+        }
+        let api: Api<DynamicObject> = match namespace {
+            Some(namespace) => Api::namespaced_with(self.client.clone(), namespace, resource),
+            None => Api::all_with(self.client.clone(), resource),
+        };
+        api.replace(name, &PostParams::default(), object).await?;
+        Ok(())
+    }
+
     /// Deletes one object once the typed confirmation matches.
     pub async fn delete(
         &self,
