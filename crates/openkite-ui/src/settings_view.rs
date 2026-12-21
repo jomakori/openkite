@@ -2,6 +2,7 @@
 
 use dioxus::prelude::*;
 
+use crate::inspector::Range;
 use crate::settings::{Appearance, Density, Preference, Settings, Theme, SHORTCUTS};
 use crate::shell::NavLayout;
 
@@ -42,6 +43,10 @@ pub struct SettingsSheetProps {
     pub on_namespace: Option<EventHandler<Option<String>>>,
     #[props(default)]
     pub on_nav_layout: Option<EventHandler<NavLayout>>,
+    #[props(default)]
+    pub on_range: Option<EventHandler<Range>>,
+    #[props(default)]
+    pub on_overview_customize: Option<EventHandler<()>>,
     pub on_close: EventHandler<()>,
 }
 
@@ -123,8 +128,17 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
     let import_error = props.import_error.clone();
     let import_text = props.import_text.clone();
     let paths = settings.kubeconfig_paths.clone();
+    let default_range = settings.default_range;
     let mut draft = use_signal(String::new);
-    let mut drag_from = use_signal(|| 0.0f64);
+    // The sheet mounts only while open; take focus so Escape and Tab start inside it.
+    use_effect(|| {
+        spawn(async move {
+            let _ = dioxus::document::eval(
+                r#"document.querySelector('#ok-shell-root [data-settings="pane"]')?.focus();"#,
+            )
+            .await;
+        });
+    });
     let dismiss = {
         let close = props.on_close;
         move || {
@@ -140,43 +154,47 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
     let nav_layout = props.nav_layout;
     let on_namespace = props.on_namespace;
     let on_nav_layout = props.on_nav_layout;
+    let on_range = props.on_range;
+    let on_overview_customize = props.on_overview_customize;
     rsx! {
-        div { class: "set-scrim", "data-settings": "scrim", onclick: move |_| dismiss(),
-            aside {
-                class: "set-pane",
+        div {
+            // The table's confirm dialog already owns `#dlgScrim`; Settings is a separate
+            // dialog and needs its own id so both can share the document safely.
+            id: "setDlgScrim",
+            class: "dlg-scrim",
+            "data-settings": "scrim",
+            onclick: move |_| dismiss(),
+            div {
+                class: "dlg modal",
                 role: "dialog",
                 "aria-modal": "true",
-                "aria-label": "Settings",
+                "aria-labelledby": "setDlgTitle",
                 "data-settings": "pane",
                 tabindex: "-1",
-                autofocus: "true",
                 onclick: move |event| event.stop_propagation(),
                 onkeydown: move |event| {
-                    if event.key().to_string() == "Escape" { dismiss(); }
+                    if event.key().to_string() == "Escape" {
+                        event.prevent_default();
+                        dismiss();
+                    }
                 },
-                div {
-                    class: "pane-head",
-                    onpointerdown: move |event| drag_from.set(event.data().client_coordinates().y),
-                    onpointerup: move |event| {
-                        let travelled = event.data().client_coordinates().y - drag_from();
-                        drag_from.set(0.0);
-                        if travelled > 60.0 { dismiss(); }
-                    },
-                    h2 { "Settings" }
+                div { class: "modal-head",
+                    h2 { id: "setDlgTitle", "Settings" }
                     button {
                         class: "btn ghost icon-only",
+                        r#type: "button",
                         "aria-label": "Close settings",
                         onclick: move |_| dismiss(),
                         dangerous_inner_html: icon("close"),
                     }
                 }
-                div { class: "pane-body",
+                div { class: "modal-body",
                     section { class: "set-group",
                         header { class: "set-head",
                             h3 { "Appearance" }
                             span { class: "muted", "Follow the system, or pin light or dark" }
                         }
-                        div { class: "segmented", role: "group", "aria-label": "Appearance",
+                        div { class: "seg", role: "group", "aria-label": "Appearance",
                             for option in [Preference::System, Preference::Light, Preference::Dark] {
                                 button {
                                     key: "{option.as_str()}",
@@ -234,7 +252,7 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
                                 }
                             }
                         }
-                        div { class: "segmented", role: "group", "aria-label": "Sidebar layout",
+                        div { class: "seg", role: "group", "aria-label": "Sidebar layout",
                             for option in [NavLayout::Nested, NavLayout::Grid] {
                                 button {
                                     key: "{option.as_str()}",
@@ -244,6 +262,30 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
                                     "aria-pressed": if option == nav_layout { "true" } else { "false" },
                                     onclick: move |_| {
                                         if let Some(handler) = on_nav_layout {
+                                            handler.call(option);
+                                        }
+                                    },
+                                    "{option.label()}"
+                                }
+                            }
+                        }
+                    }
+
+                    section { class: "set-group set-range",
+                        header { class: "set-head",
+                            h3 { "Default time range" }
+                            span { class: "muted", "Starting window for metric charts" }
+                        }
+                        div { class: "range-tabs", role: "group", "aria-label": "Default time range",
+                            for option in Range::ALL {
+                                button {
+                                    key: "{option.id()}",
+                                    r#type: "button",
+                                    class: "range-tab",
+                                    "data-default-range": "{option.id()}",
+                                    "aria-pressed": if option == default_range { "true" } else { "false" },
+                                    onclick: move |_| {
+                                        if let Some(handler) = on_range {
                                             handler.call(option);
                                         }
                                     },
@@ -322,7 +364,7 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
 
                     section { class: "set-group",
                         header { class: "set-head", h3 { "Density" } }
-                        div { class: "segmented", role: "group", "aria-label": "Density",
+                        div { class: "seg", role: "group", "aria-label": "Density",
                             for option in [Density::Comfortable, Density::Compact] {
                                 button {
                                     key: "{option.as_str()}",
@@ -347,6 +389,26 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
                                     span { "{shortcut.action}" }
                                     kbd { "{shortcut.keys}" }
                                 }
+                            }
+                        }
+                    }
+
+                    section { class: "set-group set-overview",
+                        header { class: "set-head",
+                            h3 { "Overview" }
+                            span { class: "muted", "Choose which boards appear on the overview" }
+                        }
+                        div { class: "set-row",
+                            button {
+                                class: "btn btn-primary",
+                                r#type: "button",
+                                "data-overview-customize": "true",
+                                onclick: move |_| {
+                                    if let Some(handler) = on_overview_customize {
+                                        handler.call(());
+                                    }
+                                },
+                                "Customize overview…"
                             }
                         }
                     }
@@ -394,9 +456,15 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
                         }
                     }
                 }
-                div { class: "pane-foot",
+                div { class: "modal-actions",
                     span { class: "muted", "Changes apply immediately" }
-                    button { class: "btn btn-primary", onclick: move |_| props.on_close.call(()), "Done" }
+                    button {
+                        class: "btn btn-primary",
+                        r#type: "button",
+                        "data-action": "close-settings",
+                        onclick: move |_| dismiss(),
+                        "Done"
+                    }
                 }
             }
         }
@@ -405,7 +473,7 @@ pub fn SettingsSheet(props: SettingsSheetProps) -> Element {
 
 /// A row's preview strip: the preset's background, raised surface, text and accent, in the
 /// order the eye reads them, so a theme is recognisable before its name is.
-fn palette(theme: &Theme) -> Vec<String> {
+pub(crate) fn palette(theme: &Theme) -> Vec<String> {
     let tint = |name: &str| {
         theme
             .tokens()

@@ -4,7 +4,23 @@
 //! so every surface keeps reading `var(--…)` and a switch is a repaint, not a
 //! reload.
 
+use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::inspector::Range;
+
+/// The starting chart window shared by settings and the live page surfaces.
+pub static PREFERRED_RANGE: GlobalSignal<Range> = Signal::global(|| Range::OneHour);
+
+/// The chart window new detail views start with.
+pub fn preferred_range() -> Range {
+    PREFERRED_RANGE()
+}
+
+/// Updates the shared default chart window.
+pub fn set_preferred_range(range: Range) {
+    PREFERRED_RANGE.signal().set(range);
+}
 
 /// Every custom property a theme is allowed to set.
 pub const TOKENS: [&str; 12] = [
@@ -820,6 +836,8 @@ pub struct Settings {
     pub imported: Option<Theme>,
     pub density: Density,
     pub kubeconfig_paths: Vec<String>,
+    /// Starting window for metric charts and detail requests.
+    pub default_range: Range,
 }
 
 impl Default for Settings {
@@ -831,6 +849,7 @@ impl Default for Settings {
             imported: None,
             density: Density::Comfortable,
             kubeconfig_paths: vec!["~/.kube/config".to_string()],
+            default_range: Range::default(),
         }
     }
 }
@@ -869,6 +888,11 @@ impl Settings {
 
     pub fn remove_kubeconfig(&mut self, path: &str) {
         self.kubeconfig_paths.retain(|known| known != path);
+    }
+
+    /// Changes the starting time window for metric charts.
+    pub fn set_default_range(&mut self, range: Range) {
+        self.default_range = range;
     }
 
     /// Points the slot that matches the theme's own appearance at it, so a dark
@@ -1103,6 +1127,14 @@ mod tests {
             "no appearance means dark"
         );
         assert_eq!(settings.css_vars(Appearance::Dark), "--bg:#010203");
+    }
+
+    #[test]
+    fn the_default_time_range_starts_at_one_hour_and_is_editable() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.default_range, Range::OneHour);
+        settings.set_default_range(Range::OneDay);
+        assert_eq!(settings.default_range, Range::OneDay);
     }
 
     #[test]

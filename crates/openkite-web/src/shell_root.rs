@@ -9,16 +9,22 @@
 //! it just keeps the markup the server sent.
 
 use dioxus::prelude::*;
+#[cfg(any(target_arch = "wasm32", test))]
+use openkite_ui::inspector::Range;
 use openkite_ui::nav::{curated_gvk, kind_path, CATALOGUE};
 #[cfg(any(target_arch = "wasm32", test))]
 use openkite_ui::overview_view::encode_query_value;
 use openkite_ui::search_sheet::Resource;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use openkite_ui::settings::{Density as SettingsDensity, Preference, Theme};
 use openkite_ui::shell::select_href;
+use openkite_ui::shell::HistoryEntry;
+#[cfg(target_arch = "wasm32")]
+use openkite_ui::shell::NavigationHistory;
 use openkite_ui::{
-    apply, namespace_filter, set_namespace_filter, AppShell, Appearance, BoardAction,
-    CatalogueKind, NavLayout, Outcome, Overview, OverviewData, OverviewLayout, Settings,
+    apply, namespace_filter, set_namespace_filter, set_preferred_range, AppShell, Appearance,
+    BoardAction, CatalogueKind, NavLayout, Outcome, Overview, OverviewData, OverviewLayout,
+    Settings,
 };
 
 use crate::dock_live::{DockLive, DockTarget};
@@ -32,10 +38,14 @@ use crate::wire_table::TablePageWire;
 // warning on the native (server) build.
 #[cfg(target_arch = "wasm32")]
 const OVERVIEW_LAYOUT_KEY: &str = "openkite.overview.layout";
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 const SETTINGS_KEY: &str = "openkite.settings";
-#[cfg(target_arch = "wasm32")]
-const NAV_LAYOUT_KEY: &str = "openkite.navlayout";
+#[cfg(any(target_arch = "wasm32", test))]
+const NAV_LAYOUT_KEY: &str = "openkite-navlayout";
+#[cfg(any(target_arch = "wasm32", test))]
+const LEGACY_NAV_LAYOUT_KEY: &str = "openkite.navlayout";
+#[cfg(any(target_arch = "wasm32", test))]
+const HISTORY_KEY: &str = "openkite-navhistory";
 
 /// Inputs for [`ShellRoot`]: the shell chrome props, the server-rendered page
 /// body (the fallback), and the raw `#openkite-table` / `#openkite-overview` JSON
@@ -82,8 +92,15 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
         .unwrap_or_else(default_layout_wire);
 
     let mut layout = use_signal(move || {
-        load_persisted_layout().unwrap_or_else(|| OverviewLayout::from(seed_layout))
+        let mut selected =
+            load_persisted_layout().unwrap_or_else(|| OverviewLayout::from(seed_layout));
+        if overview_customize_requested() {
+            selected.editing = true;
+        }
+        selected
     });
+    #[cfg(target_arch = "wasm32")]
+    use_effect(move || clear_overview_customize_query());
     #[cfg(target_arch = "wasm32")]
     let mut namespace_from_url = use_signal(|| false);
     #[cfg(target_arch = "wasm32")]
@@ -198,10 +215,31 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
     };
 
     let initial_settings = load_persisted_settings().unwrap_or_default();
+    #[cfg(target_arch = "wasm32")]
+    let initial_range = initial_settings.default_range;
     let system = system_appearance();
     let initial_nav_layout = load_persisted_nav_layout();
-    let on_settings_change = EventHandler::new(move |next: Settings| persist_settings(&next));
+    let initial_history = load_persisted_history();
+    #[cfg(target_arch = "wasm32")]
+    use_effect(move || set_preferred_range(initial_range));
+    let on_settings_change = EventHandler::new(move |next: Settings| {
+        set_preferred_range(next.default_range);
+        persist_settings(&next);
+    });
     let on_nav_layout_change = EventHandler::new(move |next: NavLayout| persist_nav_layout(next));
+    let on_history_change =
+        EventHandler::new(move |next: Vec<HistoryEntry>| persist_history(&next));
+    let on_navigate = EventHandler::new(move |path: String| navigate_to(&path));
+    let overview_active = props.active_path == "/overview" || props.active_path == "/";
+    let on_overview_customize = EventHandler::new(move |_: ()| {
+        if overview_active {
+            if !layout.peek().editing {
+                apply(&mut layout.write(), BoardAction::ToggleEdit);
+            }
+            return;
+        }
+        navigate_to("/overview?customize=1");
+    });
 
     rsx! {
         AppShell {
@@ -214,8 +252,12 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
             initial_settings: Some(initial_settings),
             system,
             initial_nav_layout,
+            initial_history,
             on_settings_change: Some(on_settings_change),
             on_nav_layout_change: Some(on_nav_layout_change),
+            on_history_change: Some(on_history_change),
+            on_navigate: Some(on_navigate),
+            on_overview_customize: Some(on_overview_customize),
             dock: rsx! {
                 DockLive { target: dock_target }
             },
@@ -275,7 +317,7 @@ fn persist_layout(layout: &OverviewLayout) {
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_layout(_layout: &OverviewLayout) {}
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SettingsWire {
     preference: String,
@@ -284,9 +326,11 @@ struct SettingsWire {
     density: String,
     #[serde(default)]
     imported: Option<Theme>,
+    #[serde(default)]
+    default_range: Option<String>,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 impl SettingsWire {
     fn from_settings(settings: &Settings) -> Self {
         Self {
@@ -295,6 +339,7 @@ impl SettingsWire {
             theme_dark: settings.theme_dark.clone(),
             density: settings.density.as_str().to_owned(),
             imported: settings.imported.clone(),
+            default_range: Some(settings.default_range.id().to_owned()),
         }
     }
 
@@ -318,6 +363,9 @@ impl SettingsWire {
             _ => settings.density,
         };
         settings.imported = self.imported;
+        if let Some(range) = self.default_range.as_deref().and_then(Range::from_id) {
+            settings.default_range = range;
+        }
         settings
     }
 }
@@ -353,6 +401,14 @@ fn persist_settings(settings: &Settings) {
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_settings(_settings: &Settings) {}
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn stored_nav_layout(primary: Option<String>, legacy: Option<String>) -> NavLayout {
+    primary
+        .or(legacy)
+        .map(|raw| NavLayout::from_stored(&raw))
+        .unwrap_or_default()
+}
+
 #[cfg(target_arch = "wasm32")]
 fn load_persisted_nav_layout() -> NavLayout {
     let Some(window) = web_sys::window() else {
@@ -361,12 +417,9 @@ fn load_persisted_nav_layout() -> NavLayout {
     let Ok(Some(storage)) = window.local_storage() else {
         return NavLayout::default();
     };
-    storage
-        .get_item(NAV_LAYOUT_KEY)
-        .ok()
-        .flatten()
-        .map(|raw| NavLayout::from_stored(&raw))
-        .unwrap_or_default()
+    let primary = storage.get_item(NAV_LAYOUT_KEY).ok().flatten();
+    let legacy = storage.get_item(LEGACY_NAV_LAYOUT_KEY).ok().flatten();
+    stored_nav_layout(primary, legacy)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -387,6 +440,83 @@ fn persist_nav_layout(layout: NavLayout) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_nav_layout(_layout: NavLayout) {}
+
+#[cfg(target_arch = "wasm32")]
+fn load_persisted_history() -> Vec<HistoryEntry> {
+    let Some(window) = web_sys::window() else {
+        return Vec::new();
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return Vec::new();
+    };
+    let Some(raw) = storage.get_item(HISTORY_KEY).ok().flatten() else {
+        return Vec::new();
+    };
+    NavigationHistory::from_stored(&raw).entries().to_vec()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_persisted_history() -> Vec<HistoryEntry> {
+    Vec::new()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn persist_history(entries: &[HistoryEntry]) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    let _ = storage.set_item(
+        HISTORY_KEY,
+        &NavigationHistory::from_entries(entries.iter().cloned()).to_stored(),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_history(_entries: &[HistoryEntry]) {}
+
+#[cfg(target_arch = "wasm32")]
+fn overview_customize_requested_from(search: &str) -> bool {
+    search
+        .trim_start_matches('?')
+        .split('&')
+        .any(|pair| pair == "customize=1" || pair == "customize=overview")
+}
+
+fn overview_customize_requested() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(window) = web_sys::window() else {
+            return false;
+        };
+        let Ok(search) = window.location().search() else {
+            return false;
+        };
+        return overview_customize_requested_from(&search);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn clear_overview_customize_query() {
+    replace_query(|search| {
+        let kept: Vec<&str> = search
+            .trim_start_matches('?')
+            .split('&')
+            .filter(|pair| !pair.is_empty() && !pair.starts_with("customize="))
+            .collect();
+        if kept.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", kept.join("&"))
+        }
+    });
+}
 
 /// The curated kind key a board object id uses: events name lower-case singular
 /// kinds (`pod`), while table ids may already use the key or its served kind.
@@ -859,5 +989,55 @@ mod tests {
         assert!(duplicates.is_empty(), "duplicate ids: {duplicates:?}");
         assert_eq!(html.matches(" id=\"inspectorScrim\"").count(), 1);
         assert_eq!(html.matches("class=\"inspector\"").count(), 1);
+    }
+
+    #[test]
+    fn nav_layout_storage_uses_the_mockup_key_and_legacy_fallback() {
+        assert_eq!(NAV_LAYOUT_KEY, "openkite-navlayout");
+        assert_eq!(LEGACY_NAV_LAYOUT_KEY, "openkite.navlayout");
+        assert_eq!(HISTORY_KEY, "openkite-navhistory");
+        assert_eq!(stored_nav_layout(None, None), NavLayout::Grid);
+        assert_eq!(
+            stored_nav_layout(Some("tree".to_owned()), Some("grid".to_owned())),
+            NavLayout::Nested,
+            "the current key wins over the legacy one"
+        );
+        assert_eq!(
+            stored_nav_layout(None, Some("tree".to_owned())),
+            NavLayout::Nested,
+            "an existing old value still selects Tree"
+        );
+        assert_eq!(
+            stored_nav_layout(Some("nested".to_owned()), None),
+            NavLayout::Nested
+        );
+        assert_eq!(
+            stored_nav_layout(Some("retired".to_owned()), Some("tree".to_owned())),
+            NavLayout::Grid,
+            "an unknown current value falls back to Tree-grid, not legacy"
+        );
+    }
+
+    #[test]
+    fn settings_wire_round_trips_default_range_and_ignores_unknown_ids() {
+        assert_eq!(SETTINGS_KEY, "openkite.settings");
+        let mut settings = Settings::default();
+        settings.set_default_range(Range::OneDay);
+        let encoded = serde_json::to_string(&SettingsWire::from_settings(&settings))
+            .expect("settings encode");
+        assert!(
+            encoded.contains(r#""default_range":"24h""#),
+            "range persisted by wire id: {encoded}"
+        );
+        let decoded: SettingsWire = serde_json::from_str(&encoded).expect("settings decode");
+        assert_eq!(decoded.into_settings().default_range, Range::OneDay);
+
+        let mut unknown = SettingsWire::from_settings(&Settings::default());
+        unknown.default_range = Some("7d".to_owned());
+        assert_eq!(
+            unknown.into_settings().default_range,
+            Range::OneHour,
+            "a retired id leaves the default one-hour window"
+        );
     }
 }
