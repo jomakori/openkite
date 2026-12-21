@@ -24,7 +24,10 @@ permissions:
 jobs:
   resolve-version:
     name: Resolve Version
-    if: github.event_name == 'pull_request'
+    # Stack builds run once, on the stack-top PR that carries the staging label.
+    if: >-
+      github.event_name == 'pull_request' &&
+      contains(github.event.pull_request.labels.*.name, 'staging')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -40,9 +43,11 @@ jobs:
         run: |
           set -euo pipefail
           sha7="${HEAD_SHA:0:7}"
-          echo "token=pr-${PR}" >> "$GITHUB_OUTPUT"
-          echo "sha7=${sha7}" >> "$GITHUB_OUTPUT"
-          echo "version=0.0.0-pr.${PR}+${sha7}" >> "$GITHUB_OUTPUT"
+          {
+            echo "token=pr-${PR}"
+            echo "sha7=${sha7}"
+            echo "version=0.0.0-pr.${PR}+${sha7}"
+          } >> "$GITHUB_OUTPUT"
 
   build-image:
     name: Build Image

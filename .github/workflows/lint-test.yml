@@ -111,6 +111,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
     outputs:
       run: ${{ steps.gate.outputs.run }}
     steps:
@@ -120,6 +121,8 @@ jobs:
           EVENT: ${{ github.event_name }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           CODE: ${{ needs.detect-changes.outputs.code }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "$EVENT" != 'pull_request' ]; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
@@ -134,11 +137,17 @@ jobs:
           if printf '%s' "$LABELS" | jq -e 'index("staging")' >/dev/null; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
             echo 'staging label present: build and test.'
-          else
-            echo 'run=false' >> "$GITHUB_OUTPUT"
-            echo "::error::Add the \`staging\` label to build and test before merging."
-            exit 1
+            exit 0
           fi
+          # Stack members below the top run the full build on the labeled top PR.
+          if [ "$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$HEAD_REF" --state open --limit 1 --json number --jq 'length')" -gt 0 ]; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+            echo 'Stacked pull request: the labeled stack top runs the build and tests.'
+            exit 0
+          fi
+          echo 'run=false' >> "$GITHUB_OUTPUT"
+          echo "::error::Add the \`staging\` label to build and test before merging."
+          exit 1
 
   guard-boundary:
     name: Guard Boundary
