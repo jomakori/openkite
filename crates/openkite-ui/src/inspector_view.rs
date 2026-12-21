@@ -11,9 +11,10 @@ use crate::access::{verb_for_action, Permissions};
 use crate::dock_target::DOCK_OPEN;
 use crate::inspector::{
     action_bar, default_schema, ActionBar, DetailState, EventLink, EventSummary, InspectorData,
-    InspectorState, MetricCard, QuickAction, Range, SchemaNode, Tab,
+    InspectorState, MetricCard, QuickAction, Range, ResourceLink, SchemaNode, Tab,
 };
-use crate::manifest_edit::highlight_verbatim;
+use crate::manifest_edit::{highlight_verbatim, ManifestEdit};
+use crate::manifest_edit_view::ManifestEditor;
 use crate::metrics::Series;
 
 #[derive(Props, Clone, PartialEq)]
@@ -44,6 +45,21 @@ pub struct InspectorProps {
     /// Explicit link to the involved object, present only when its kind is served.
     #[props(default)]
     pub event_link: Option<EventLink>,
+    /// YAML editor state while the user is editing this object's manifest.
+    #[props(default)]
+    pub manifest_edit: Option<ManifestEdit>,
+    #[props(default)]
+    pub on_manifest_edit: EventHandler<()>,
+    #[props(default)]
+    pub on_manifest_input: EventHandler<String>,
+    #[props(default)]
+    pub on_manifest_reset: EventHandler<()>,
+    #[props(default)]
+    pub on_manifest_dry_run: EventHandler<()>,
+    #[props(default)]
+    pub on_manifest_apply: EventHandler<()>,
+    #[props(default)]
+    pub on_manifest_cancel: EventHandler<()>,
 }
 
 /// Icon from the sprite.
@@ -54,14 +70,28 @@ fn icon(name: &'static str) -> Element {
     }
 }
 
-fn manifest_or_placeholder(data: &InspectorData) -> Element {
+fn manifest_or_placeholder(
+    data: &InspectorData,
+    can_edit: bool,
+    on_manifest_edit: EventHandler<()>,
+) -> Element {
     // The manifest only exists once the detail request lands, so a failed request must
     // say so instead of spinning "Fetching manifest…" for the life of the panel.
     if let Some(manifest) = data.manifest.as_ref() {
         return rsx! {
             div { class: "yaml-bar",
                 span { class: "mono", "{manifest.line_count()} lines" }
-                span { class: "mono muted", "read only" }
+                if can_edit {
+                    button {
+                        r#type: "button",
+                        class: "btn",
+                        "data-part": "manifest-edit",
+                        onclick: move |_| on_manifest_edit.call(()),
+                        "Edit"
+                    }
+                } else {
+                    span { class: "mono muted", "read only" }
+                }
             }
             pre { class: "yaml", "data-yaml": "loaded",
                 for segment in highlight_verbatim(&manifest.text) {
@@ -86,8 +116,37 @@ fn manifest_or_placeholder(data: &InspectorData) -> Element {
     }
 }
 
-fn overview_panel(data: &InspectorData) -> Element {
+fn link_list(links: &[ResourceLink], on_goto: EventHandler<String>) -> Element {
+    rsx! {
+        ul { class: "inst-list",
+            for link in links.iter() {
+                li {
+                    button {
+                        r#type: "button",
+                        class: "inst-link",
+                        "data-goto": "{link.id}",
+                        onclick: {
+                            let id = link.id.clone();
+                            move |_| on_goto.call(id.clone())
+                        },
+                        span { class: "mono", "{link.label}" }
+                        if let Some(status) = link.status.clone() {
+                            span { class: "muted", "{status}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn overview_panel(data: &InspectorData, on_goto: EventHandler<String>) -> Element {
     let detail = &data.detail;
+    let scheduling = &detail.scheduling;
+    let has_scheduling = scheduling.node.is_some()
+        || !scheduling.node_selector.is_empty()
+        || !scheduling.tolerations.is_empty()
+        || scheduling.affinity.is_some();
     rsx! {
         div { class: "kv-list", "data-panel": "overview",
             for (key , value) in detail.props.iter() {
@@ -137,6 +196,37 @@ fn overview_panel(data: &InspectorData) -> Element {
                     div { class: "kv-row", dt { "{key}" } dd { class: "mono", "{value}" } }
                 }
             }
+        }
+        if has_scheduling {
+            div { class: "insp-eyebrow", "Scheduling" }
+            div { class: "kv-list", "data-panel": "scheduling",
+                if let Some(node) = scheduling.node.clone() {
+                    div { class: "kv-row", dt { "Node" } dd { class: "mono", "{node}" } }
+                }
+                if !scheduling.node_selector.is_empty() {
+                    div { class: "kv-row",
+                        dt { "Node selector" }
+                        dd { class: "mono",
+                            for (key , value) in scheduling.node_selector.iter() {
+                                div { "{key}={value}" }
+                            }
+                        }
+                    }
+                }
+                if !scheduling.tolerations.is_empty() {
+                    div { class: "kv-row",
+                        dt { "Tolerations" }
+                        dd { class: "mono", "{scheduling.tolerations.join(\", \")}" }
+                    }
+                }
+                if let Some(affinity) = scheduling.affinity.clone() {
+                    div { class: "kv-row", dt { "Affinity" } dd { class: "mono", "{affinity}" } }
+                }
+            }
+        }
+        if !data.related.is_empty() {
+            div { class: "insp-eyebrow", "Related pods" }
+            {link_list(&data.related, on_goto)}
         }
     }
 }
@@ -500,9 +590,11 @@ fn panel(
     range: Range,
     on_goto: EventHandler<String>,
     on_range: EventHandler<Range>,
+    can_edit: bool,
+    on_manifest_edit: EventHandler<()>,
 ) -> Element {
     let body = match tab {
-        Tab::Overview => overview_panel(data),
+        Tab::Overview => overview_panel(data, on_goto),
         Tab::Containers => containers_panel(data),
         Tab::Metrics => rsx! {
             MetricsPanel {
@@ -515,9 +607,27 @@ fn panel(
             }
         },
         Tab::Resources => resources_panel(data, on_goto),
+        Tab::Instances => rsx! {
+            div { "data-panel": "instances",
+                if data.instances.is_empty() {
+                    p { class: "empty-hint", "No instances found for this definition." }
+                }
+                {link_list(&data.instances, on_goto)}
+            }
+        },
+        Tab::Details => rsx! {
+            div { "data-panel": "details", class: "kv-list",
+                if data.detail.props.is_empty() {
+                    p { class: "empty-hint", "No additional details reported." }
+                }
+                for (key , value) in data.detail.props.iter() {
+                    div { class: "kv-row", dt { "{key}" } dd { class: "mono", "{value}" } }
+                }
+            }
+        },
         Tab::Schema => schema_panel(data),
         Tab::Yaml => {
-            rsx! { div { "data-panel": "yaml", {manifest_or_placeholder(data)} } }
+            rsx! { div { "data-panel": "yaml", {manifest_or_placeholder(data, can_edit, on_manifest_edit)} } }
         }
         Tab::Events => events_panel(data),
     };
@@ -659,9 +769,14 @@ fn scrim_style(dock_open: bool) -> &'static str {
 
 #[allow(non_snake_case)]
 pub fn Inspector(props: InspectorProps) -> Element {
-    let tabs = crate::inspector::tabs_for(&props.kind);
-    let active = props.state.tab;
+    let tabs = crate::inspector::visible_tabs(&props.kind, &props.data);
+    let active = if tabs.contains(&props.state.tab) {
+        props.state.tab
+    } else {
+        tabs.first().copied().unwrap_or(Tab::Overview)
+    };
     let open = props.state.is_open();
+    let can_edit = props.permissions.allows(crate::access::Verb::Update);
     // The dock layers over the inspector on narrow screens. Its own backdrop would cover the
     // dock with the full-bleed sheet behind it, so the scrim yields while the dock is open.
     let scrim_style = scrim_style(DOCK_OPEN());
@@ -779,7 +894,19 @@ pub fn Inspector(props: InspectorProps) -> Element {
                     }
                 }
             }
-            if let Some(event) = props.event.clone() {
+            if let Some(edit) = props.manifest_edit.clone() {
+                div { class: "inspector-body",
+                    ManifestEditor {
+                        title: format!("{} / {}", props.kind_label, props.name),
+                        edit,
+                        on_input: props.on_manifest_input,
+                        on_dry_run: props.on_manifest_dry_run,
+                        on_apply: props.on_manifest_apply,
+                        on_reset: props.on_manifest_reset,
+                        on_close: props.on_manifest_cancel,
+                    }
+                }
+            } else if let Some(event) = props.event.clone() {
                 div { class: "inspector-body",
                     {event_panel(&event, props.event_link.as_ref(), on_goto)}
                 }
@@ -825,7 +952,7 @@ pub fn Inspector(props: InspectorProps) -> Element {
                     }
                 }
                 div { class: "inspector-body",
-                    {panel(active, &props.data, props.state.range, on_goto, props.on_range)}
+                    {panel(active, &props.data, props.state.range, on_goto, props.on_range, can_edit, props.on_manifest_edit)}
                 }
             }
         }
@@ -909,10 +1036,14 @@ mod tests {
 
     #[allow(non_snake_case)]
     fn OverviewHarness(props: OverviewHarnessProps) -> Element {
-        overview_panel(&InspectorData {
-            metrics: props.metrics.clone(),
-            ..InspectorData::default()
-        })
+        let on_goto = EventHandler::new(|_: String| {});
+        overview_panel(
+            &InspectorData {
+                metrics: props.metrics.clone(),
+                ..InspectorData::default()
+            },
+            on_goto,
+        )
     }
 
     fn render_overview(metrics: Vec<MetricCard>) -> String {

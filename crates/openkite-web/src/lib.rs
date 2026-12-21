@@ -1,6 +1,7 @@
 //! Browser shell: axum server that server-renders the openkite-ui console from
 //! live cluster data (see `live.rs` for the cluster adapter).
 
+pub mod action_request;
 pub mod dock_live;
 mod shell_root;
 pub mod table_page;
@@ -38,6 +39,10 @@ pub mod fixtures;
 pub mod kinds;
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod log_api;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod manifest_api;
 #[cfg(not(target_arch = "wasm32"))]
 mod metric_history;
 #[cfg(not(target_arch = "wasm32"))]
@@ -138,11 +143,15 @@ mod server {
             // narrower state: `table_page` asks for one object instead of the page shipping
             // every row's manifest.
             .route("/api/detail", post(crate::detail_api::detail))
+            .route("/api/manifest", post(crate::manifest_api::apply))
             // Definitions drill-down: list the instances one CRD defines.
             .route("/api/crd-instances", post(crate::crd_api::instances))
             // The dock posts one command line per keystroke-run and reads back the lines the
             // pod printed; it shares the same narrow live state as the other API routes.
             .route("/api/term", post(crate::term_api::term))
+            // Pod logs for the dock's pane: a real tail from the apiserver, polled while the
+            // pane is following and not paused.
+            .route("/api/logs", post(crate::log_api::logs))
             .with_state(Arc::clone(&live));
         // Shell and settings routes are the only privileged ones: every caller must be the
         // loopback developer or a Cloudflare Access user, and the handler sees who called.

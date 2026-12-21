@@ -448,14 +448,24 @@ kbd{font-family:var(--font-mono);font-size:10.5px;padding:2px 6px;border:1px sol
 .dock-tabs #addTab[aria-expanded="true"]{background:rgba(97,175,239,0.25);color:white;border-style:solid}
 .dock-tabs #addTab .icon{width:15px;height:15px}
 @media (pointer:coarse){ .dock-tabs #addTab{width:44px;min-width:44px;height:44px;min-height:44px} }
-.add-menu{display:flex;flex-direction:column;padding:0;overflow:hidden;width:min(360px,calc(100vw - 16px))}
-.am-search{padding:10px 10px 6px}
-.am-search .search-field{width:100%}
+.add-menu-backdrop{position:fixed;inset:0;z-index:129;background:transparent}
+.add-menu{position:fixed;right:12px;bottom:64px;z-index:130;display:flex;flex-direction:column;padding:0;overflow:hidden;width:min(360px,calc(100vw - 16px));background:var(--surface);border:1px solid var(--border);border-radius:var(--r-sm);box-shadow:var(--shadow-terminal)}
+.am-search{display:flex;align-items:center;gap:6px;padding:10px 10px 6px}
+.am-search .search-field{flex:1;width:100%;min-width:0}
+.am-mode{flex:0 0 auto;min-height:36px;padding:0 10px;border:1px solid var(--border);border-radius:99px;background:transparent;color:var(--muted);font-size:11px}
+.am-mode:hover{background:color-mix(in oklab,var(--fg) 8%, transparent);color:var(--fg)}
+.am-mode.active,.am-mode[aria-pressed="true"]{background:color-mix(in oklab,var(--accent) 18%, var(--mix));border-color:color-mix(in oklab,var(--accent) 45%, var(--border));color:var(--fg)}
+@media (pointer:coarse){ .am-mode{min-height:44px} }
 .am-modes{display:flex;gap:6px;padding:0 10px 6px}
 .am-modes .chip{min-height:36px}
 .am-list{height:min(300px,42vh);overflow-y:auto;padding:0 6px 6px;overscroll-behavior:contain}
 .am-list .menu-group{padding:8px 8px 3px}
+.am-group{padding:8px 8px 3px;font-size:10.5px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:var(--muted)}
+.am-pod{display:flex;align-items:center;gap:4px;padding:2px;border-radius:var(--r-sm)}
+.am-pod.selected{background:color-mix(in oklab,var(--accent) 13%, var(--mix))}
+.am-pod .am-main{padding:0 6px}
 .am-row{width:100%;justify-content:flex-start;gap:10px;min-height:48px;padding:0 8px;border-radius:var(--r-sm);text-align:left}
+.am-pod .am-row{width:auto;flex:0 0 auto;min-height:40px;padding:0 10px}
 .am-row .icon{width:15px;height:15px;color:var(--muted);flex:0 0 auto}
 .am-main{display:flex;flex-direction:column;min-width:0;flex:1;line-height:1.25}
 .am-l{font-family:var(--font-mono);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

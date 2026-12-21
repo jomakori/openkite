@@ -20,7 +20,7 @@ use openkite_engine::actions::{
 use openkite_engine::catalogue::{columns_for, CatalogueEntry};
 use openkite_engine::Engine;
 use openkite_ui::detail::{DetailEvent, DetailMetrics, ObjectDetail};
-use openkite_ui::inspector::{Container, MetricCard, Range};
+use openkite_ui::inspector::{Container, MetricCard, Range, ResourceLink, Scheduling, SchemaNode};
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
 use openkite_ui::overview::{
     CapacityGauge, DeploymentRow, EventRow, NodeRow, OverviewData, OverviewLayout,
@@ -779,21 +779,6 @@ impl Live {
                     .await?;
                 Ok(format!("edit {kind} '{}' requested", request.name))
             }
-            "trigger" => {
-                let namespace = request
-                    .namespace
-                    .as_deref()
-                    .filter(|ns| !ns.trim().is_empty())
-                    .ok_or_else(|| ActionFailure::bad_request("trigger requires a namespace"))?;
-                let job_name = format!("{}-{}", request.name, now_secs());
-                let created = actions
-                    .trigger(&resource, namespace, &request.name, &job_name)
-                    .await?;
-                Ok(format!(
-                    "trigger {kind} '{}' created job '{created}'",
-                    request.name
-                ))
-            }
             "delete" => {
                 let propagation = match request.propagation.as_deref() {
                     Some("foreground") => Propagation::Foreground,
@@ -836,6 +821,40 @@ impl Live {
                 actions.cordon(&request.name, unschedulable).await?;
                 let verb = if unschedulable { "cordon" } else { "uncordon" };
                 Ok(format!("{verb} {kind} '{}' requested", request.name))
+            }
+            "trigger" => {
+                let namespace = request
+                    .namespace
+                    .as_deref()
+                    .ok_or_else(|| ActionFailure::bad_request("trigger requires a namespace"))?;
+                if group != "batch" || !plural.eq_ignore_ascii_case("cronjobs") {
+                    return Err(ActionFailure::bad_request(
+                        "trigger applies only to batch CronJobs",
+                    ));
+                }
+                let snapshot = engine.catalogue().await.map_err(|error| {
+                    ActionFailure::upstream(format!("catalogue discovery failed: {error}"))
+                })?;
+                let cronjob = resolve_entry(&snapshot.catalogue.entries, "cronjobs", "batch")
+                    .ok_or_else(|| {
+                        ActionFailure::upstream("the cluster does not serve batch/v1 CronJobs")
+                    })?;
+                let cronjob_resource = ApiResource::from_gvk_with_plural(
+                    &GroupVersionKind {
+                        group: cronjob.group.clone(),
+                        version: cronjob.version.clone(),
+                        kind: cronjob.kind.clone(),
+                    },
+                    &cronjob.plural,
+                );
+                let job_name = trigger_job_name(&request.name, now_secs().max(0) as u64);
+                let created = actions
+                    .trigger(&cronjob_resource, namespace, &request.name, &job_name)
+                    .await?;
+                Ok(format!(
+                    "trigger {kind} '{}' requested as job '{created}'",
+                    request.name
+                ))
             }
             "drain" => {
                 let node = request.name.trim().to_owned();
@@ -1112,6 +1131,68 @@ impl Live {
         Ok((chosen.1.clone(), chosen.2.clone()))
     }
 
+    /// Dry-run or apply an edited manifest, gated by the same update permission as edit.
+    pub async fn apply_manifest(
+        &self,
+        request: &ActionRequest,
+        yaml: &str,
+        dry_run: bool,
+    ) -> Result<serde_json::Value, ActionFailure> {
+        let Live::Connected(engine) = self else {
+            return Err(ActionFailure::upstream("engine unavailable"));
+        };
+        let entry = engine.catalogue().await.ok().and_then(|snapshot| {
+            resolve_entry(&snapshot.catalogue.entries, &request.plural, &request.group).cloned()
+        });
+        let (group, version, plural, kind) = match entry {
+            Some(entry) => (entry.group, entry.version, entry.plural, entry.kind),
+            None => (
+                request.group.clone(),
+                if request.version.is_empty() {
+                    "v1".to_owned()
+                } else {
+                    request.version.clone()
+                },
+                request.plural.clone(),
+                crate::actions_api::guess_kind(&request.plural),
+            ),
+        };
+        let permissions = self
+            .permissions(&group, &plural, request.namespace.as_deref())
+            .await;
+        if !permissions.allows(openkite_ui::access::Verb::Update) {
+            return Err(ActionFailure::forbidden(format!(
+                "edit {kind} '{}' is not permitted: no rule allows update on {group}/{plural}",
+                request.name
+            )));
+        }
+        let api_version = if group.is_empty() {
+            version.clone()
+        } else {
+            format!("{group}/{version}")
+        };
+        let resource = ApiResource {
+            group,
+            version,
+            api_version,
+            kind,
+            plural,
+        };
+        let actions = Actions::new(engine.client());
+        let applied = actions
+            .apply_manifest(
+                &resource,
+                request.namespace.as_deref(),
+                &request.name,
+                yaml,
+                dry_run,
+            )
+            .await?;
+        serde_json::to_value(applied).map_err(|error| {
+            ActionFailure::upstream(format!("applied object could not be read back: {error}"))
+        })
+    }
+
     /// One object's containers, manifest, events and usage, for the inspector's lazy panes.
     ///
     /// This is the read the list payload deliberately skips: the table ships rows, and the
@@ -1231,7 +1312,77 @@ impl Live {
             )
         };
 
-        Ok(object_detail_from(&raw, &events, metrics, note))
+        let mut detail = object_detail_from(&raw, &events, metrics, note);
+        let namespace = request.namespace.clone().or_else(|| {
+            raw.pointer("/metadata/namespace")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+        let workload_kinds = [
+            "deployments",
+            "statefulsets",
+            "daemonsets",
+            "replicasets",
+            "jobs",
+        ];
+        if workload_kinds.contains(&entry.plural.as_str()) {
+            if let Some(ns) = namespace.as_deref() {
+                let related = related_pods(&client, ns, &raw).await;
+                detail.resources = related.clone();
+                detail.related = related;
+            }
+        }
+        if entry.plural == "customresourcedefinitions" {
+            populate_crd_detail(&mut detail, &raw);
+            if let Some(crd) = crd_resource(&raw) {
+                let api: Api<DynamicObject> = Api::all_with(client.clone(), &crd.resource);
+                match tokio::time::timeout(QUERY_TIMEOUT, api.list(&ListParams::default())).await {
+                    Ok(Ok(list)) => {
+                        for item in list.items {
+                            let value = match serde_json::to_value(&item) {
+                                Ok(value) => value,
+                                Err(_) => continue,
+                            };
+                            let name = value
+                                .pointer("/metadata/name")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default();
+                            let ns = value
+                                .pointer("/metadata/namespace")
+                                .and_then(serde_json::Value::as_str);
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let select = match ns {
+                                Some(ns) => format!("{ns}/{name}"),
+                                None => name.to_owned(),
+                            };
+                            detail.instances.push(ResourceLink {
+                                id: format!(
+                                    "/custom-resources/{}?select={select}",
+                                    crd.resource.plural
+                                ),
+                                label: name.to_owned(),
+                                status: value
+                                    .pointer("/status/phase")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned),
+                            });
+                        }
+                        detail
+                            .props
+                            .push(("Instances".to_owned(), detail.instances.len().to_string()));
+                    }
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "CRD instances unavailable");
+                        detail.note = Some(format!("Instances unavailable: {error}"));
+                    }
+                    Err(_) => detail.note = Some("The instances query timed out.".to_owned()),
+                }
+            }
+            detail.schema = crd_schema(&raw);
+        }
+        Ok(detail)
     }
 
     pub async fn table(&self, trends: bool) -> Vec<Row> {
@@ -1908,6 +2059,33 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// A DNS-safe Job name for a manual CronJob run: the CronJob's name lowercased and reduced
+/// to `[a-z0-9-]`, truncated so the `-<timestamp>` suffix keeps the whole label under 63 chars.
+fn trigger_job_name(cronjob: &str, timestamp: u64) -> String {
+    let suffix = format!("-{timestamp}");
+    let max_base = 63usize.saturating_sub(suffix.len());
+    let mut base = String::new();
+    let mut last_dash = false;
+    for ch in cronjob.chars() {
+        let next = if ch.is_ascii_alphanumeric() {
+            last_dash = false;
+            ch.to_ascii_lowercase()
+        } else if !last_dash && !base.is_empty() {
+            last_dash = true;
+            '-'
+        } else {
+            continue;
+        };
+        if base.len() >= max_base {
+            break;
+        }
+        base.push(next);
+    }
+    let base = base.trim_end_matches('-');
+    let base = if base.is_empty() { "job" } else { base };
+    format!("{base}{suffix}")
+}
+
 /// Runs `fut`, turning a timeout or a cluster error into `None` and logging the reason.
 async fn timed<F, T>(fut: F) -> Option<T>
 where
@@ -2452,7 +2630,280 @@ fn object_detail_from(
         events: detail_events(events),
         metrics,
         note,
+        labels: string_map(raw.pointer("/metadata/labels")),
+        annotations: string_map(raw.pointer("/metadata/annotations")),
+        conditions: conditions_from(raw),
+        scheduling: scheduling_from(raw),
+        props: Vec::new(),
+        related: Vec::new(),
+        resources: Vec::new(),
+        instances: Vec::new(),
+        schema: Vec::new(),
     }
+}
+
+fn string_map(value: Option<&serde_json::Value>) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = value
+        .and_then(serde_json::Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|text| (key.clone(), text.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+fn conditions_from(raw: &serde_json::Value) -> Vec<(String, bool)> {
+    raw.pointer("/status/conditions")
+        .and_then(serde_json::Value::as_array)
+        .map(|conditions| {
+            conditions
+                .iter()
+                .filter_map(|condition| {
+                    let name = condition
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)?
+                        .to_owned();
+                    let ok =
+                        condition.get("status").and_then(serde_json::Value::as_str) == Some("True");
+                    Some((name, ok))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn scheduling_from(raw: &serde_json::Value) -> Scheduling {
+    let spec = raw
+        .pointer("/spec/template/spec")
+        .or_else(|| raw.pointer("/spec"));
+    let Some(spec) = spec else {
+        return Scheduling::default();
+    };
+    let tolerations = spec
+        .pointer("/tolerations")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let key = item
+                        .get("key")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let value = item.get("value").and_then(serde_json::Value::as_str);
+                    let effect = item.get("effect").and_then(serde_json::Value::as_str);
+                    if key.is_empty() && value.is_none() && effect.is_none() {
+                        return None;
+                    }
+                    let mut text = key.to_owned();
+                    if let Some(value) = value {
+                        text.push('=');
+                        text.push_str(value);
+                    }
+                    if let Some(effect) = effect {
+                        text.push(':');
+                        text.push_str(effect);
+                    }
+                    Some(text)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let affinity = spec
+        .pointer("/affinity")
+        .and_then(serde_json::Value::as_object)
+        .map(|map| {
+            let mut names: Vec<&str> = map.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            names.join(", ")
+        });
+    Scheduling {
+        node: spec
+            .get("nodeName")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+        node_selector: string_map(spec.get("nodeSelector")),
+        tolerations,
+        affinity,
+    }
+}
+
+struct CrdResource {
+    resource: ApiResource,
+}
+
+fn crd_resource(raw: &serde_json::Value) -> Option<CrdResource> {
+    let group = raw
+        .pointer("/spec/group")
+        .and_then(serde_json::Value::as_str)?;
+    let plural = raw
+        .pointer("/spec/names/plural")
+        .and_then(serde_json::Value::as_str)?;
+    let kind = raw
+        .pointer("/spec/names/kind")
+        .and_then(serde_json::Value::as_str)?;
+    let versions = raw
+        .pointer("/spec/versions")
+        .and_then(serde_json::Value::as_array);
+    let version = versions
+        .and_then(|versions| {
+            versions
+                .iter()
+                .find(|version| {
+                    version.get("storage").and_then(serde_json::Value::as_bool) == Some(true)
+                })
+                .or_else(|| versions.first())
+        })
+        .and_then(|version| version.get("name").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            raw.pointer("/spec/version")
+                .and_then(serde_json::Value::as_str)
+        })?;
+    let resource = ApiResource::from_gvk_with_plural(
+        &GroupVersionKind {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            kind: kind.to_owned(),
+        },
+        plural,
+    );
+    Some(CrdResource { resource })
+}
+
+fn populate_crd_detail(detail: &mut ObjectDetail, raw: &serde_json::Value) {
+    let mut props = Vec::new();
+    for (label, pointer) in [
+        ("Group", "/spec/group"),
+        ("Kind", "/spec/names/kind"),
+        ("Plural", "/spec/names/plural"),
+        ("Scope", "/spec/scope"),
+    ] {
+        if let Some(value) = raw.pointer(pointer).and_then(serde_json::Value::as_str) {
+            props.push((label.to_owned(), value.to_owned()));
+        }
+    }
+    if let Some(versions) = raw
+        .pointer("/spec/versions")
+        .and_then(serde_json::Value::as_array)
+    {
+        let listed: Vec<String> = versions
+            .iter()
+            .filter_map(|version| {
+                let name = version.get("name").and_then(serde_json::Value::as_str)?;
+                let storage =
+                    version.get("storage").and_then(serde_json::Value::as_bool) == Some(true);
+                Some(if storage {
+                    format!("{name} (storage)")
+                } else {
+                    name.to_owned()
+                })
+            })
+            .collect();
+        if !listed.is_empty() {
+            props.push(("Versions".to_owned(), listed.join(", ")));
+        }
+    }
+    if let Some(version) = raw
+        .pointer("/spec/version")
+        .and_then(serde_json::Value::as_str)
+    {
+        props.push(("Version".to_owned(), version.to_owned()));
+    }
+    detail.props = props;
+}
+
+fn crd_schema(raw: &serde_json::Value) -> Vec<SchemaNode> {
+    let Some(versions) = raw
+        .pointer("/spec/versions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let version = versions
+        .iter()
+        .find(|version| version.get("storage").and_then(serde_json::Value::as_bool) == Some(true))
+        .or_else(|| versions.first());
+    let Some(schema) = version.and_then(|version| version.pointer("/schema/openAPIV3Schema"))
+    else {
+        return Vec::new();
+    };
+    let root = schema_node("spec", schema);
+    vec![root]
+}
+
+fn schema_node(name: &str, value: &serde_json::Value) -> SchemaNode {
+    let ty = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("object")
+        .to_owned();
+    let description = value
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut children = Vec::new();
+    if let Some(properties) = value
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut keys: Vec<&String> = properties.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(property) = properties.get(key) {
+                children.push(schema_node(key, property));
+            }
+        }
+    }
+    if let Some(items) = value.get("items") {
+        children.push(schema_node("[]", items));
+    }
+    SchemaNode::new(name, ty, description).with_children(children)
+}
+
+async fn related_pods(
+    client: &kube::Client,
+    namespace: &str,
+    raw: &serde_json::Value,
+) -> Vec<ResourceLink> {
+    let uid = raw
+        .pointer("/metadata/uid")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if uid.is_empty() {
+        return Vec::new();
+    }
+    let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let Some(pods) = timed(api.list(&ListParams::default())).await else {
+        return Vec::new();
+    };
+    let mut links: Vec<ResourceLink> = pods
+        .items
+        .into_iter()
+        .filter(|pod| {
+            pod.metadata
+                .owner_references
+                .as_ref()
+                .is_some_and(|owners| owners.iter().any(|owner| owner.uid == uid))
+        })
+        .filter_map(|pod| {
+            let name = pod.metadata.name?;
+            let status = pod.status.as_ref().and_then(|status| status.phase.clone());
+            Some(ResourceLink {
+                id: format!("/workloads/pods?select={namespace}/{name}"),
+                label: name,
+                status,
+            })
+        })
+        .collect();
+    links.sort_by(|a, b| a.label.cmp(&b.label));
+    links
 }
 
 /// Maps raw Events into the wire detail's Events list, retaining all history.
@@ -3731,5 +4182,28 @@ mod tests {
         assert!(ranges
             .iter()
             .all(|range| !range.cpu_samples.is_empty() && !range.mem_samples.is_empty()));
+    }
+
+    #[test]
+    fn trigger_job_name_is_a_dns_safe_label() {
+        assert_eq!(
+            trigger_job_name("Demo_Cron.Job", 1_700_000_000),
+            "demo-cron-job-1700000000"
+        );
+        assert_eq!(trigger_job_name("---", 42), "job-42");
+        let long = format!("{}-tail", "A".repeat(80));
+        let name = trigger_job_name(&long, 1_700_000_000);
+        assert!(name.len() <= 63, "{name}");
+        assert!(
+            name.starts_with("a") && name.ends_with("-1700000000"),
+            "{name}"
+        );
+        assert!(
+            name.chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'),
+            "{name}"
+        );
+        assert!(!name.ends_with('-'), "{name}");
+        assert!(!name.starts_with('-'), "{name}");
     }
 }

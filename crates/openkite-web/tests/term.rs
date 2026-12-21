@@ -124,25 +124,24 @@ async fn the_pods_page_serves_the_dock_and_its_terminal_pane() {
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_of(response).await;
 
-    for needle in ["class=\"dock", "data-tab=\"term\"", "term-idle"] {
+    for needle in [
+        "class=\"dock\"",
+        "data-tab=\"term\"",
+        "term-pane",
+        "term-prompt",
+        "term-out",
+    ] {
         assert!(
             html.contains(needle),
-            "the served pods page cannot open a shell: no {needle}"
+            "the served pods page cannot open its terminal: no {needle}"
         );
     }
     assert!(
         !html.contains("data-term-hatch=\"true\""),
         "the browser host explains a terminal it has and can answer"
     );
-    // The retired console is gone: the tab offers a session the server creates, not a command
-    // the page builds from the selected pod. The dock root still names its target, which is what
-    // the session create reads.
-    for needle in ["term-prompt", "term-out"] {
-        assert!(
-            !html.contains(needle),
-            "the served page still carries the retired console: {needle}"
-        );
-    }
+    // The tab mounts the one-shot terminal pane: the prompt and output region the browser
+    // reducer renders around the server's `/api/term` answers.
 }
 
 /// The terminal has exactly one implementation: the pane's own reducer, which the hydration
@@ -173,7 +172,7 @@ async fn the_served_page_has_no_second_terminal_submit_path() {
     // painted twice: once as the copied markup, once by the live dock.
     let body = page_body(&html);
     assert!(
-        !body.contains("dock-slot") && !body.contains("term-idle"),
+        !body.contains("dock-slot") && !body.contains("term-pane"),
         "#page-body carries the dock, so hydration would paint a second terminal"
     );
     assert_eq!(

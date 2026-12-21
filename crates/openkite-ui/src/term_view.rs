@@ -34,6 +34,15 @@ pub struct TerminalPaneProps {
     pub pane: TermPane,
     /// Control intents, forwarded to [`TermPane::apply`] by the caller.
     pub on_action: EventHandler<TermAction>,
+    /// Called when the pane's header close button is clicked; omitted hides the button.
+    #[props(default)]
+    pub on_close: Option<EventHandler<()>>,
+    /// Tab label, for real extra terminal tabs; defaults to `Terminal`.
+    #[props(default = None)]
+    pub label: Option<String>,
+    /// Whether this terminal pane is the focused split pane.
+    #[props(default)]
+    pub focused: bool,
 }
 
 /// The terminal pane inside the dock body.
@@ -41,10 +50,16 @@ pub struct TerminalPaneProps {
 pub fn TerminalPane(props: TerminalPaneProps) -> Element {
     let pane = props.pane.clone();
     let on_action = props.on_action;
+    let on_close = props.on_close;
     let busy = pane.busy();
+    let label = props
+        .label
+        .clone()
+        .unwrap_or_else(|| "Terminal".to_string());
 
     rsx! {
-        div { class: "dpane term",
+        div {
+            class: if props.focused { "dpane term focused" } else { "dpane term" },
             "data-testid": "term-pane",
             "data-busy": if busy { "true" } else { "false" },
             // `data-busy` is what the console's checks read; `aria-busy` is what a screen reader
@@ -53,9 +68,19 @@ pub fn TerminalPane(props: TerminalPaneProps) -> Element {
             div { class: "dpane-head",
                 span { class: "dpane-title",
                     span { class: "ic", dangerous_inner_html: "{icon(\"terminal\")}" }
-                    span { "Terminal" }
+                    span { "{label}" }
                 }
                 span { class: "dpane-note", role: "status", if busy { "running" } else { "ready" } }
+                if let Some(on_close) = on_close {
+                    button {
+                        class: "dpane-x",
+                        r#type: "button",
+                        aria_label: "Close pane",
+                        title: "Close pane",
+                        onclick: move |_| on_close.call(()),
+                        span { class: "ic", dangerous_inner_html: "{icon(\"close\")}" }
+                    }
+                }
             }
             div { class: "dpane-main",
                 div {

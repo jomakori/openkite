@@ -3,7 +3,7 @@
 use dioxus::prelude::*;
 use openkite_ui::inspector::{
     Container, Detail, DetailState, Event, InspectorData, InspectorState, Manifest, MetricCard,
-    ResourceLink, SchemaNode, Tab,
+    ResourceLink, Scheduling, SchemaNode, Tab,
 };
 use openkite_ui::inspector_view::Inspector;
 use openkite_ui::nav::CATALOGUE;
@@ -90,6 +90,12 @@ fn detail() -> Detail {
             ("ContainersReady".to_string(), true),
             ("PodScheduled".to_string(), true),
         ],
+        scheduling: Scheduling {
+            node: Some("prod-east-1-node-3".to_string()),
+            node_selector: vec![("kubernetes.io/os".to_string(), "linux".to_string())],
+            tolerations: vec!["node.kubernetes.io/not-ready:NoExecute".to_string()],
+            affinity: Some("podAntiAffinity preferred".to_string()),
+        },
     }
 }
 
@@ -171,6 +177,16 @@ fn data() -> InspectorData {
                 status: Some("ClusterIP".to_string()),
             },
         ],
+        related: vec![ResourceLink {
+            id: "deployment/prod/api".to_string(),
+            label: "Deployment/api".to_string(),
+            status: Some("3/3 ready".to_string()),
+        }],
+        instances: vec![ResourceLink {
+            id: "pod/prod/api-7d9c4f8b6-2xqzt".to_string(),
+            label: "Pod/api-7d9c4f8b6-2xqzt".to_string(),
+            status: Some("Running".to_string()),
+        }],
         schema: vec![SchemaNode::new("spec", "object", "Desired state of the pod")
             .with_children(vec![
                 SchemaNode::new("containers", "array", "Member containers"),

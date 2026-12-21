@@ -7,7 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::inspector::{Container, DetailState, Event, InspectorData, Manifest, MetricCard};
+use crate::inspector::{
+    Container, DetailState, Event, InspectorData, Manifest, MetricCard, ResourceLink, Scheduling,
+    SchemaNode,
+};
 
 /// One object's detail as the server serves it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -29,6 +32,29 @@ pub struct ObjectDetail {
     /// Why a section is legitimately empty, e.g. no metrics-server behind the apiserver.
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<(String, String)>,
+    #[serde(default)]
+    pub annotations: Vec<(String, String)>,
+    #[serde(default)]
+    pub conditions: Vec<(String, bool)>,
+    #[serde(default)]
+    pub scheduling: Scheduling,
+    /// Related workloads/pods linked from the Overview panel.
+    #[serde(default)]
+    pub related: Vec<ResourceLink>,
+    /// Live object references that back the Resources panel.
+    #[serde(default)]
+    pub resources: Vec<ResourceLink>,
+    /// Custom resource instances owned by a CRD definition.
+    #[serde(default)]
+    pub instances: Vec<ResourceLink>,
+    /// Discovered CRD OpenAPI schema tree.
+    #[serde(default)]
+    pub schema: Vec<SchemaNode>,
+    /// Extra server-computed key/value rows shown in the Details tab.
+    #[serde(default)]
+    pub props: Vec<(String, String)>,
 }
 
 /// One event row, sized for the panel rather than for the wire's Event type.
@@ -80,6 +106,23 @@ impl ObjectDetail {
         data.events = self.events.iter().map(DetailEvent::to_event).collect();
         data.metrics = self.metrics.clone().map(|m| m.cards).unwrap_or_default();
         data.detail_note = self.note.clone();
+        data.detail.labels = self.labels.clone();
+        data.detail.annotations = self.annotations.clone();
+        data.detail.conditions = self.conditions.clone();
+        data.detail.scheduling = self.scheduling.clone();
+        data.related = self.related.clone();
+        if !self.resources.is_empty() {
+            data.resources = self.resources.clone();
+        }
+        if !self.instances.is_empty() {
+            data.instances = self.instances.clone();
+        }
+        if !self.schema.is_empty() {
+            data.schema = self.schema.clone();
+        }
+        if !self.props.is_empty() {
+            data.detail.props = self.props.clone();
+        }
         data.detail_error = None;
         data.detail_state = DetailState::Loaded;
         data

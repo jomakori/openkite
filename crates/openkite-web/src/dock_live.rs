@@ -12,12 +12,15 @@ use dioxus::prelude::*;
 use openkite_ui::dock_target::{
     SelectedRow, DOCK_LOGS_REQUEST, DOCK_OPEN, DOCK_REQUEST, DOCK_TERMINAL_REQUEST, SELECTED_ROW,
 };
-use openkite_ui::logs::{DockAction, DockTab, LogDock, PodChoice, ShellCall};
+#[cfg(any(target_arch = "wasm32", test))]
+use openkite_ui::logs::DockTab;
+use openkite_ui::logs::{decode_tab_order, DockAction, DockTabRef, LogDock, PodChoice};
+#[cfg(target_arch = "wasm32")]
+use openkite_ui::logs::{encode_tab_order, DOCK_TAB_ORDER_KEY};
 use openkite_ui::logs_view::Dock;
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::term::TermKind;
 use openkite_ui::term::{TermAction, TermLine, TermOutcome};
-use openkite_ui::terminal::TerminalSession;
 
 /// The pod the page's dock runs commands in, read from the wrapper's `data-term-*` attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,13 +40,12 @@ pub struct DockLiveProps {
 ///
 /// A run disables the input, which drops focus to the body: without this the next ArrowUp would go
 /// nowhere and the history would look broken again. Scoped to the hydrated root because the
-/// server's copy of the shell is still in the document (hidden, not removed), so an unscoped query
-/// would focus its dead input instead of this one.
+/// server-rendered copy of the dock is still in the document (hidden, not removed), so an
+/// unscoped query would focus its dead input instead of this one.
 const FOCUS: &str = r"(function () {
   var tries = 0;
   function focus() {
-    var input = document.querySelector('#ok-shell-root .terminal-input')
-      || document.querySelector('#ok-shell-root .term-prompt input');
+    var input = document.querySelector('#ok-shell-root .term-prompt input');
     if (input && !input.disabled) { input.focus(); return; }
     if (tries++ < 40) requestAnimationFrame(focus);
   }
@@ -85,11 +87,55 @@ fn open_logs_for(dock: &mut LogDock, selected: Option<&SelectedRow>) {
     dock.apply(DockAction::ShowLogs);
 }
 
-/// Opens the terminal tab and reports whether the effect still has to start a session.
+/// Opens the terminal tab and reports whether the dock changed.
 fn open_terminal_for(dock: &mut LogDock) -> bool {
-    dock.apply(DockAction::ShowTerminal);
-    wants_new_shell(dock.open, dock.tab, dock.shell.is_some(), true)
+    dock.apply(DockAction::ShowTerminal)
 }
+
+/// Builds the dock the console mounts: default closed on Logs, then restores a saved strip order.
+/// Restoring *after* construction keeps refs to tabs that are not open yet (for example `Log(0)`
+/// before a pane exists) parked in `tab_order`, so they claim their saved slot when they appear.
+/// Malformed stored values decode to `None` and leave natural order untouched.
+fn dock_with_stored_order(cluster: &str, namespace: &str, stored_order: Option<&str>) -> LogDock {
+    let mut dock = LogDock::for_context(cluster, namespace);
+    // The mockup ships the dock closed (`aria-hidden="true"` until a tab opens it); opening
+    // it on load buried the page behind a 340px panel on a phone. It starts on Logs so the
+    // first open lands on a log pane instead of an empty terminal tab.
+    dock.open = false;
+    if let Some(order) = stored_order.and_then(decode_tab_order) {
+        let _ = dock.apply(DockAction::RestoreTabOrder(order));
+    }
+    dock
+}
+
+/// Reads the saved dock tab order, if browser storage is available and readable.
+#[cfg(target_arch = "wasm32")]
+fn load_stored_tab_order() -> Option<String> {
+    let window = web_sys::window()?;
+    let storage = window.local_storage().ok().flatten()?;
+    storage.get_item(DOCK_TAB_ORDER_KEY).ok().flatten()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_stored_tab_order() -> Option<String> {
+    None
+}
+
+/// Persists the dock's current strip order. Like the overview layout, every browser-storage
+/// failure (no window, storage denied) is a silent no-op.
+#[cfg(target_arch = "wasm32")]
+fn persist_tab_order(tabs: &[DockTabRef]) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    let _ = storage.set_item(DOCK_TAB_ORDER_KEY, &encode_tab_order(tabs));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_tab_order(_tabs: &[DockTabRef]) {}
 
 #[allow(non_snake_case)]
 pub fn DockLive(props: DockLiveProps) -> Element {
@@ -97,13 +143,23 @@ pub fn DockLive(props: DockLiveProps) -> Element {
     let mut dock = use_signal({
         let target = target.clone();
         move || {
-            let mut dock = LogDock::for_context(&target.cluster, &target.namespace);
-            // The mockup ships the dock closed (`aria-hidden="true"` until a tab opens it); opening
-            // it on load buried the page behind a 340px panel on a phone.
-            dock.open = false;
-            dock.tab = DockTab::Terminal;
-            dock
+            let stored = load_stored_tab_order();
+            dock_with_stored_order(&target.cluster, &target.namespace, stored.as_deref())
         }
+    });
+
+    // Persist every strip-order change (drag reorder, pane drop, close/add tab, requests) with a
+    // reactive effect. The first run seeds the baseline from the already-restored dock and skips
+    // writing, so initialization can never overwrite the stored order with defaults.
+    let tab_order = use_memo(move || dock.read().tab_order.clone());
+    let mut persisted_order = use_signal(&*tab_order);
+    use_effect(move || {
+        let order = tab_order();
+        if *persisted_order.peek() == order {
+            return;
+        }
+        persist_tab_order(&order);
+        persisted_order.set(order);
     });
 
     // The prompt names the namespace the inspector is showing: the dock sits in the shell root,
@@ -118,56 +174,9 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         }
     });
 
-    let shell_namespace = target.namespace.clone();
-    // A shell starts only after an explicit request (the terminal tab or the "New shell" button),
-    // so detaching leaves the pane idle instead of churning a fresh cluster-admin pod.
-    let mut shell_request = use_signal(|| false);
-
-    // A requested terminal session asks the server for one. The pane is installed before the
-    // call goes out because `POST /api/shell` blocks until the shell pod is Ready: the user sees
-    // the connecting state from the first frame instead of an empty panel.
-    use_effect(move || {
-        let requested = shell_request();
-        if !requested {
-            return;
-        }
-        let state = dock.read().clone();
-        if !wants_new_shell(state.open, state.tab, state.shell.is_some(), requested) {
-            shell_request.set(false);
-            return;
-        }
-        shell_request.set(false);
-        let mut dock = dock;
-        let namespace = shell_namespace.clone();
-        spawn(async move {
-            dock.write().shell = Some(TerminalSession::new(&namespace, "", 80, 24));
-            // The connecting frame already renders the shell input, so put the caret in it
-            // before the pod-ready request returns.
-            keep_focus();
-            match create_shell().await {
-                Ok(start) => {
-                    let session = TerminalSession::new(&start.namespace, &start.id, 80, 24)
-                        .with_limits(start.ttl_seconds, start.admin);
-                    let id = start.id.clone();
-                    let mut state = dock.write();
-                    state.start_shell(id.clone(), session);
-                    drop(state);
-                    keep_focus();
-                    stream_shell(dock, id);
-                }
-                Err(reason) => {
-                    if let Some(session) = dock.write().shell.as_mut() {
-                        session.fail(&reason);
-                    }
-                }
-            }
-        });
-    });
-
     // The inspector's Logs and Shell quick actions ask the dock for a tab through counters:
     // they live in the page body, the dock in the shell root. Logs opens on that tab with the
-    // selected pod's pane; Shell opens the terminal tab and requests a session like the dock's
-    // own terminal button does.
+    // selected pod's pane; Shell opens the terminal tab.
     let mut seen_logs_request = use_signal(|| *DOCK_LOGS_REQUEST.peek());
     use_effect(move || {
         let request = DOCK_LOGS_REQUEST();
@@ -188,35 +197,11 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         }
         seen_terminal_request.set(request);
         let mut dock = dock;
-        let wants_shell = {
+        {
             let mut state = dock.write();
-            open_terminal_for(&mut state)
-        };
-        if wants_shell {
-            shell_request.set(true);
+            open_terminal_for(&mut state);
         }
         keep_focus();
-    });
-
-    // Closing the dock or leaving the terminal tab ends the session: a shell pod running with no
-    // pane behind it is exactly the leak the server's janitor exists to catch.
-    use_effect(move || {
-        let state = dock.read().clone();
-        let wanted = state.open && state.tab == DockTab::Terminal;
-        if wanted || (state.shell.is_none() && state.shell_id.is_none()) {
-            return;
-        }
-        let mut dock = dock;
-        let done = {
-            let mut state = dock.write();
-            state.end_shell();
-            state.take_shell_done()
-        };
-        if !done.is_empty() {
-            spawn(async move {
-                close_shells(dock, done).await;
-            });
-        }
     });
 
     // The topbar button and the mobile Console tab toggle the dock: below 767px the mockup hides
@@ -228,8 +213,7 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         if request != seen_request() {
             seen_request.set(request);
             let mut dock = dock;
-            let open = dock.read().open;
-            dock.write().open = !open;
+            dock.write().apply(DockAction::Toggle);
         }
     });
 
@@ -244,41 +228,81 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         ));
     });
 
+    // Follow logs while the dock is open on the Logs tab. Pane state decides who reads:
+    // paused/stopped panes are skipped, and each reply lands through `LogPane::observe`.
+    use_future(move || async move {
+        #[cfg(target_arch = "wasm32")]
+        {
+            loop {
+                let state = dock.read().clone();
+                if state.open && state.tab == DockTab::Logs && !state.panes.is_empty() {
+                    let jobs: Vec<(usize, String, String, String)> = state
+                        .panes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, pane)| pane.wants())
+                        .map(|(index, pane)| {
+                            (
+                                index,
+                                pane.pod.namespace.clone(),
+                                pane.pod.name.clone(),
+                                pane.container.clone(),
+                            )
+                        })
+                        .collect();
+                    for (index, namespace, pod, container) in jobs {
+                        let outcome = fetch_logs(&namespace, &pod, &container).await;
+                        let mut state = dock.write();
+                        if let Some(pane) = state.panes.get_mut(index) {
+                            if pane.pod.namespace == namespace
+                                && pane.pod.name == pod
+                                && pane.container == container
+                            {
+                                match outcome {
+                                    Ok(lines) => {
+                                        pane.observe(&lines);
+                                    }
+                                    Err(error) => pane.fail(error),
+                                }
+                            }
+                        }
+                    }
+                }
+                wait_ms(1000).await;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = dock;
+        }
+    });
+
     let on_action = use_callback({
         let target = target.clone();
         move |action: DockAction| {
             // Submit is the one action with a network edge behind it: the pane has already echoed
             // the command and gone busy by the time it returns a request, so all that is left is
             // to run it and hand the answer back under the id it was issued with.
-            if matches!(action, DockAction::Shell(_)) {
-                let mut dock = dock;
-                let (calls, done) = {
-                    let mut state = dock.write();
-                    state.apply(action);
-                    (state.take_shell_calls(), state.take_shell_done())
-                };
-                if !calls.is_empty() || !done.is_empty() {
-                    spawn(async move {
-                        close_shells(dock, done).await;
-                        feed_shell(dock, calls).await;
-                    });
-                }
-                return;
-            }
             let DockAction::Term(TermAction::Submit) = &action else {
                 let cancelled = matches!(action, DockAction::Term(TermAction::Cancel));
-                let terminal_tab = matches!(action, DockAction::ShowTerminal);
-                let wants_shell = terminal_tab && dock.read().shell.is_none();
+                let terminal_tab = matches!(
+                    action,
+                    DockAction::ShowTerminal
+                        | DockAction::NewTerminal
+                        | DockAction::FocusTab(DockTabRef::Terminal(_))
+                        | DockAction::OpenShell(_)
+                );
                 dock.write().apply(action);
-                if wants_shell {
-                    shell_request.set(true);
-                }
                 if cancelled || terminal_tab {
                     keep_focus();
                 }
                 return;
             };
-            let Some(request) = dock.write().term.submit() else {
+            let term_index = match dock.read().active_tab() {
+                Some(DockTabRef::Terminal(index)) => index,
+                _ => 0,
+            };
+            let Some(request) = dock.write().active_terminal_mut().submit() else {
                 return;
             };
             let target = target.clone();
@@ -294,12 +318,21 @@ pub fn DockLive(props: DockLiveProps) -> Element {
                 };
                 let answer = post(&target, &request.command).await;
                 let mut dock = dock.write();
-                match answer {
-                    Ok(lines) => {
-                        dock.term.finish_lines(request.id, lines);
-                    }
-                    Err(reason) => {
-                        dock.term.finish(request.id, TermOutcome::failed(reason));
+                let pane = if term_index == 0 {
+                    Some(&mut dock.term)
+                } else {
+                    dock.extra_terms
+                        .get_mut(term_index - 1)
+                        .map(|extra| &mut extra.pane)
+                };
+                if let Some(pane) = pane {
+                    match answer {
+                        Ok(lines) => {
+                            pane.finish_lines(request.id, lines);
+                        }
+                        Err(reason) => {
+                            pane.finish(request.id, TermOutcome::failed(reason));
+                        }
                     }
                 }
                 drop(dock);
@@ -317,6 +350,77 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             onmounted: move |_| keep_focus(),
             Dock { dock: dock.read().clone(), host: crate::host_capabilities(), on_action }
         }
+    }
+}
+
+/// Sleeps for the polling interval in the browser without spinning the renderer.
+#[cfg(target_arch = "wasm32")]
+async fn wait_ms(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, serde::Deserialize)]
+struct LogsAnswer {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    lines: Vec<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Reads the latest tail for one container from `/api/logs`.
+#[cfg(target_arch = "wasm32")]
+async fn fetch_logs(namespace: &str, pod: &str, container: &str) -> Result<Vec<String>, String> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{Headers, Request, RequestInit, Response};
+
+    fn describe(error: wasm_bindgen::JsValue) -> String {
+        error.as_string().unwrap_or_else(|| format!("{error:?}"))
+    }
+
+    let call = serde_json::json!({
+        "namespace": namespace,
+        "pod": pod,
+        "container": if container.is_empty() { None } else { Some(container) },
+        "tail_lines": 500,
+    });
+    let init = RequestInit::new();
+    init.set_method("POST");
+    init.set_body(&wasm_bindgen::JsValue::from_str(&call.to_string()));
+    let headers = Headers::new().map_err(describe)?;
+    headers
+        .set("content-type", "application/json")
+        .map_err(describe)?;
+    init.set_headers(&headers);
+    let window = web_sys::window().ok_or("no window to read logs from")?;
+    let request = Request::new_with_str_and_init("/api/logs", &init).map_err(describe)?;
+    let response = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(describe)?;
+    let response: Response = response
+        .dyn_into()
+        .map_err(|_| "the log request did not answer".to_owned())?;
+    let body = JsFuture::from(response.text().map_err(describe)?)
+        .await
+        .map_err(describe)?;
+    let body = body.as_string().unwrap_or_default();
+    match serde_json::from_str::<LogsAnswer>(&body) {
+        Ok(answer) if answer.ok && response.ok() => Ok(answer.lines),
+        Ok(answer) => Err(answer
+            .error
+            .unwrap_or_else(|| format!("log request refused ({})", response.status()))),
+        Err(_) => Err(format!(
+            "log reply could not be read ({})",
+            response.status()
+        )),
     }
 }
 
@@ -406,238 +510,6 @@ async fn post(_target: &DockTarget, _command: &str) -> Result<Vec<TermLine>, Str
     Err("this build has no browser to run the command from".to_owned())
 }
 
-/// Whether the dock should ask the server for a new shell session.
-///
-/// Only an explicit request while the terminal tab is open and no session exists starts one:
-/// detaching clears the shell without setting this, so the pane stays idle until the user asks
-/// again with the "New shell" button (or re-picks the terminal tab).
-#[must_use]
-pub fn wants_new_shell(open: bool, tab: DockTab, has_shell: bool, requested: bool) -> bool {
-    open && tab == DockTab::Terminal && !has_shell && requested
-}
-
-/// What `/api/shell` answers with, mirrored so the client and the server agree on the wire without
-/// the server module (axum, tokio) reaching the wasm build.
-#[cfg(target_arch = "wasm32")]
-#[derive(Debug, serde::Deserialize)]
-struct ShellCreated {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    namespace: String,
-    #[serde(default)]
-    ttl_seconds: Option<u64>,
-    #[serde(default)]
-    admin: Option<bool>,
-}
-
-/// What a create answer hands the dock: the session id plus the lifecycle limits to show.
-struct ShellStart {
-    id: String,
-    namespace: String,
-    ttl_seconds: Option<u64>,
-    admin: Option<bool>,
-}
-
-/// One frame the stream script sends back over the eval channel.
-#[cfg(target_arch = "wasm32")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-enum ShellFrame {
-    /// Bytes the pty produced.
-    Out { text: String },
-    /// The transport failed; the server's words go into the pane unchanged.
-    Fail { error: String },
-    /// The remote shell exited and the body ended.
-    End,
-}
-
-/// Creates a shell session and reads back what it is attached to.
-#[cfg(target_arch = "wasm32")]
-async fn create_shell() -> Result<ShellStart, String> {
-    let body = send_json("POST", "/api/shell", None).await?;
-    let created: ShellCreated =
-        serde_json::from_str(&body).map_err(|error| format!("unreadable shell answer: {error}"))?;
-    if created.id.is_empty() {
-        return Err("the shell route answered without a session id".to_owned());
-    }
-    Ok(ShellStart {
-        id: created.id,
-        namespace: created.namespace,
-        ttl_seconds: created.ttl_seconds,
-        admin: created.admin,
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn create_shell() -> Result<ShellStart, String> {
-    Err("this build has no browser to open a shell from".to_owned())
-}
-
-/// Reads the session's chunked body in the browser and hands each chunk to [`stream_shell`].
-///
-/// `web-sys` has no `ReadableStreamDefaultReader` here, so the read loop lives in one `eval`
-/// script and posts what it decoded: the pty has no framing of its own, so text is decoded
-/// streaming and applied as it arrives.
-#[cfg(target_arch = "wasm32")]
-fn stream_shell(mut dock: Signal<LogDock>, id: String) {
-    let path = format!("/api/shell/{id}/stream");
-    let script = format!(
-        r#"(async function () {{
-  try {{
-    const response = await fetch("{path}", {{ cache: "no-store" }});
-    if (!response.ok) {{
-      let reason = "shell stream refused (" + response.status + ")";
-      try {{ const body = await response.json(); if (body && body.error) reason = body.error; }} catch (e) {{}}
-      dioxus.send({{ kind: "fail", error: reason }});
-      return;
-    }}
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    for (;;) {{
-      const step = await reader.read();
-      if (step.done) break;
-      dioxus.send({{ kind: "out", text: decoder.decode(step.value, {{ stream: true }}) }});
-    }}
-    dioxus.send({{ kind: "end" }});
-  }} catch (error) {{
-    dioxus.send({{ kind: "fail", error: String(error) }});
-  }}
-}})();"#
-    );
-    spawn(async move {
-        let mut eval = document::eval(&script);
-        loop {
-            // A replaced session owns a different id: frames for the old one must not land in
-            // the new pane, and its output stream is already orphaned.
-            if dock.read().shell_id.as_deref() != Some(id.as_str()) {
-                return;
-            }
-            match eval.recv::<ShellFrame>().await {
-                Ok(ShellFrame::Out { text }) => {
-                    if let Some(session) = dock.write().shell.as_mut() {
-                        session.apply_output(&text);
-                    }
-                }
-                Ok(ShellFrame::Fail { error }) => {
-                    let done = {
-                        let mut state = dock.write();
-                        if let Some(session) = state.shell.as_mut() {
-                            session.fail(&error);
-                        }
-                        state.take_shell_done()
-                    };
-                    close_shells(dock, done).await;
-                    return;
-                }
-                // The body ended: the shell exited, so the pane closes and the pod goes away.
-                Ok(ShellFrame::End) => {
-                    let done = {
-                        let mut state = dock.write();
-                        if let Some(session) = state.shell.as_mut() {
-                            session.close();
-                        }
-                        state.take_shell_done()
-                    };
-                    close_shells(dock, done).await;
-                    return;
-                }
-                Err(_) => return,
-            }
-        }
-    });
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn stream_shell(_dock: Signal<LogDock>, _id: String) {}
-
-/// Posts the input and resize calls the pane produced.
-#[cfg(target_arch = "wasm32")]
-async fn feed_shell(mut dock: Signal<LogDock>, calls: Vec<ShellCall>) {
-    for call in calls {
-        let (path, body) = match call {
-            ShellCall::Input { id, data } => (
-                format!("/api/shell/{id}/input"),
-                serde_json::json!({ "data": data }),
-            ),
-            ShellCall::Resize { id, cols, rows } => (
-                format!("/api/shell/{id}/resize"),
-                serde_json::json!({ "cols": cols, "rows": rows }),
-            ),
-        };
-        if let Err(reason) = send_json("POST", &path, Some(body)).await {
-            if let Some(session) = dock.write().shell.as_mut() {
-                session.fail(&reason);
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn feed_shell(_dock: Signal<LogDock>, _calls: Vec<ShellCall>) {}
-
-/// Deletes the sessions the pane is done with, pod and all.
-#[cfg(target_arch = "wasm32")]
-async fn close_shells(_dock: Signal<LogDock>, ids: Vec<String>) {
-    for id in ids {
-        // A session that is already gone answers 404: the intent was to end it, so that is done.
-        let _ = send_json("DELETE", &format!("/api/shell/{id}"), None).await;
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn close_shells(_dock: Signal<LogDock>, _ids: Vec<String>) {}
-
-/// One JSON request to the console's own API, refusing with the server's own words.
-#[cfg(target_arch = "wasm32")]
-async fn send_json(
-    method: &str,
-    path: &str,
-    body: Option<serde_json::Value>,
-) -> Result<String, String> {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
-    use web_sys::{Headers, Request, RequestInit, Response};
-
-    fn describe(error: wasm_bindgen::JsValue) -> String {
-        error.as_string().unwrap_or_else(|| format!("{error:?}"))
-    }
-
-    let init = RequestInit::new();
-    init.set_method(method);
-    if let Some(body) = body {
-        init.set_body(&wasm_bindgen::JsValue::from_str(&body.to_string()));
-        let headers = Headers::new().map_err(describe)?;
-        headers
-            .set("content-type", "application/json")
-            .map_err(describe)?;
-        init.set_headers(&headers);
-    }
-
-    let window = web_sys::window().ok_or("no window to open a shell from")?;
-    let request = Request::new_with_str_and_init(path, &init).map_err(describe)?;
-    let response = JsFuture::from(window.fetch_with_request(&request))
-        .await
-        .map_err(describe)?;
-    let response: Response = response
-        .dyn_into()
-        .map_err(|_| "the shell request did not answer".to_owned())?;
-    let text = JsFuture::from(response.text().map_err(describe)?)
-        .await
-        .map_err(describe)?;
-    let text = text.as_string().unwrap_or_default();
-
-    if !response.ok() {
-        let reason = serde_json::from_str::<TermRefusal>(&text)
-            .ok()
-            .filter(|refusal| !refusal.error.is_empty())
-            .map(|refusal| refusal.error)
-            .unwrap_or_else(|| format!("{method} {path} refused ({})", response.status()));
-        return Err(reason);
-    }
-    Ok(text)
-}
-
 /// Maps a wire kind back onto the pane's own, defaulting to output.
 #[cfg(target_arch = "wasm32")]
 fn kind(kind: &str) -> TermKind {
@@ -651,19 +523,6 @@ fn kind(kind: &str) -> TermKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn detach_leaves_the_terminal_idle_until_a_new_shell_is_requested() {
-        // After a detach the pane has no shell and nobody asked: it must stay empty.
-        assert!(!wants_new_shell(true, DockTab::Terminal, false, false));
-        // Clicking the "New shell" affordance sets the request: now a shell starts.
-        assert!(wants_new_shell(true, DockTab::Terminal, false, true));
-        // An existing session is never replaced by a request.
-        assert!(!wants_new_shell(true, DockTab::Terminal, true, true));
-        // A closed dock or the logs tab never starts a shell.
-        assert!(!wants_new_shell(false, DockTab::Terminal, false, true));
-        assert!(!wants_new_shell(true, DockTab::Logs, false, true));
-    }
 
     #[test]
     fn logs_request_opens_the_tab_with_the_selected_pods_pane() {
@@ -702,29 +561,52 @@ mod tests {
     }
 
     #[test]
-    fn terminal_request_opens_the_terminal_tab_and_asks_for_a_shell() {
+    fn terminal_request_opens_the_terminal_tab() {
         let mut dock = LogDock::default();
-        let wants_shell = open_terminal_for(&mut dock);
-
-        assert!(dock.open, "Shell must open the dock");
+        assert!(open_terminal_for(&mut dock), "the request changes the dock");
+        assert!(dock.open, "the terminal request must open the dock");
         assert_eq!(dock.tab, DockTab::Terminal);
-        assert!(wants_shell, "with no session the effect must start one");
-        dock.shell = Some(TerminalSession::new("prod", "", 80, 24));
-        assert!(
-            !open_terminal_for(&mut dock),
-            "an existing session is reused instead of starting another"
-        );
+        assert!(!open_terminal_for(&mut dock), "reopening is a no-op");
     }
 
     #[test]
-    fn shell_focus_targets_the_pod_shell_input_inside_the_live_root() {
-        assert!(
-            FOCUS.contains("#ok-shell-root .terminal-input"),
-            "the dock renders TerminalSession's .terminal-input, not the old command prompt"
+    fn initial_dock_restores_saved_order_and_ignores_malformed_storage() {
+        let saved =
+            openkite_ui::logs::encode_tab_order(&[DockTabRef::Log(0), DockTabRef::Terminal(0)]);
+        let mut dock = dock_with_stored_order("prod", "payments", Some(&saved));
+        assert!(!dock.open, "a restored dock still starts closed");
+        assert_eq!(
+            dock.tab_order,
+            vec![DockTabRef::Log(0), DockTabRef::Terminal(0)]
         );
+        assert_eq!(
+            dock.tabs(),
+            vec![DockTabRef::Terminal(0)],
+            "a saved ref to a not-yet-open tab stays parked in tab_order"
+        );
+        dock.set_choices(vec![PodChoice::new("prod/api", "api", "prod")]);
+        assert!(dock.apply(DockAction::AddPane("prod/api".to_owned())));
+        assert_eq!(
+            dock.tabs(),
+            vec![DockTabRef::Log(0), DockTabRef::Terminal(0)],
+            "the opened log pane claims its saved slot before the terminal"
+        );
+
+        for bad in ["", "t0,x1", "nope", "l-1", "t0,"] {
+            let dock = dock_with_stored_order("prod", "payments", Some(bad));
+            assert!(
+                dock.tab_order.is_empty(),
+                "malformed stored order {bad:?} must fall back to natural order"
+            );
+            assert_eq!(dock.tabs(), vec![DockTabRef::Terminal(0)]);
+        }
+    }
+
+    #[test]
+    fn focus_targets_the_terminal_prompt_inside_the_live_root() {
         assert!(
-            FOCUS.contains(".term-prompt input"),
-            "the legacy command prompt remains a fallback"
+            FOCUS.contains("#ok-shell-root .term-prompt input"),
+            "the dock renders the one-shot terminal prompt, not the retired session input"
         );
     }
 }

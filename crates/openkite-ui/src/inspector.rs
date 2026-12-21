@@ -15,17 +15,21 @@ pub enum Tab {
     Containers,
     Metrics,
     Resources,
+    Instances,
+    Details,
     Schema,
     Yaml,
     Events,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Overview,
         Tab::Containers,
         Tab::Metrics,
         Tab::Resources,
+        Tab::Instances,
+        Tab::Details,
         Tab::Schema,
         Tab::Yaml,
         Tab::Events,
@@ -38,6 +42,8 @@ impl Tab {
             Tab::Containers => "containers",
             Tab::Metrics => "metrics",
             Tab::Resources => "resources",
+            Tab::Instances => "instances",
+            Tab::Details => "details",
             Tab::Schema => "schema",
             Tab::Yaml => "yaml",
             Tab::Events => "events",
@@ -50,6 +56,8 @@ impl Tab {
             Tab::Containers => "Containers",
             Tab::Metrics => "Metrics",
             Tab::Resources => "Resources",
+            Tab::Instances => "Instances",
+            Tab::Details => "Details",
             Tab::Schema => "Schema",
             Tab::Yaml => "YAML",
             Tab::Events => "Events",
@@ -60,9 +68,26 @@ impl Tab {
 /// Kinds whose objects own containers: only pods carry a pod spec to lay out.
 const CONTAINER_KINDS: &[&str] = &["pods"];
 
-/// Kinds the server fills metric cards for: usage comes from `metrics.k8s.io/PodMetrics`,
-/// which reports running pods only, so any other kind would show an empty panel.
-const METRIC_KINDS: &[&str] = &["pods"];
+/// Kinds the server can aggregate usage for. A kind only keeps the Metrics tab after the
+/// detail request lands when cards were actually returned, so no empty dead tab remains.
+const METRIC_KINDS: &[&str] = &[
+    "pods",
+    "deployments",
+    "statefulsets",
+    "daemonsets",
+    "replicasets",
+    "namespaces",
+    "nodes",
+];
+
+/// Kinds whose server detail carries live related object links.
+const RESOURCE_KINDS: &[&str] = &[
+    "deployments",
+    "statefulsets",
+    "daemonsets",
+    "replicasets",
+    "jobs",
+];
 
 /// Kinds whose objects get no Events tab: definitions, RBAC, storage classes,
 /// network policies, and config/secret objects have no useful per-object
@@ -84,6 +109,9 @@ const NO_EVENT_KINDS: &[&str] = &[
 /// Resources and Schema stay out of every kind's tab set while the server returns no
 /// resource links or CRD schemas; their panels remain available for when it does.
 pub fn tabs_for(kind: &str) -> Vec<Tab> {
+    if kind == "crds" {
+        return vec![Tab::Instances, Tab::Details, Tab::Schema, Tab::Yaml];
+    }
     let mut tabs = vec![Tab::Overview];
     if CONTAINER_KINDS.contains(&kind) {
         tabs.push(Tab::Containers);
@@ -91,9 +119,30 @@ pub fn tabs_for(kind: &str) -> Vec<Tab> {
     if METRIC_KINDS.contains(&kind) {
         tabs.push(Tab::Metrics);
     }
+    if RESOURCE_KINDS.contains(&kind) {
+        tabs.push(Tab::Resources);
+    }
     tabs.push(Tab::Yaml);
     if !NO_EVENT_KINDS.contains(&kind) {
         tabs.push(Tab::Events);
+    }
+    tabs
+}
+
+/// Tabs to draw once server data is known. Data-dependent tabs disappear rather than
+/// opening an empty panel. Before the lazy detail lands they stay visible while pending.
+pub fn visible_tabs(kind: &str, data: &InspectorData) -> Vec<Tab> {
+    let mut tabs = tabs_for(kind);
+    if !data.detail_state.pending() {
+        tabs.retain(|tab| match tab {
+            Tab::Metrics => !data.metrics.is_empty(),
+            Tab::Resources => !data.resources.is_empty(),
+            Tab::Instances => !data.instances.is_empty(),
+            _ => true,
+        });
+    }
+    if tabs.is_empty() {
+        tabs.push(Tab::Overview);
     }
     tabs
 }
@@ -246,10 +295,11 @@ pub const TUCKED: &[&str] = &["scale", "restart", "cordon", "drain", "delete"];
 /// callback handles are listed; row-scoped actions live in the row menu.
 pub fn actions_for(kind: &str) -> &'static [&'static str] {
     match kind {
-        "pods" => &["logs", "shell", "delete"],
-        "deployments" | "statefulsets" | "daemonsets" => &["logs", "delete"],
-        "nodes" => &[],
-        "cronjobs" => &["delete"],
+        "pods" => &["logs", "shell", "edit", "delete"],
+        "deployments" | "statefulsets" => &["logs", "scale", "restart", "edit", "delete"],
+        "daemonsets" => &["logs", "restart", "edit", "delete"],
+        "nodes" => &["cordon", "drain", "edit"],
+        "cronjobs" => &["trigger", "edit", "delete"],
         "jobs" | "replicasets" | "namespaces" | "services" | "secrets" | "configmaps" | "pvcs"
         | "storageclasses" => &["logs", "delete"],
         _ => &[],
@@ -328,6 +378,20 @@ pub struct Detail {
     pub annotations: Vec<(String, String)>,
     /// Condition name and whether it currently passes.
     pub conditions: Vec<(String, bool)>,
+    pub scheduling: Scheduling,
+}
+
+/// Placement and scheduling controls read from the pod template.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scheduling {
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub node_selector: Vec<(String, String)>,
+    #[serde(default)]
+    pub tolerations: Vec<String>,
+    #[serde(default)]
+    pub affinity: Option<String>,
 }
 
 /// A chart window the metrics panel offers. The id is the wire value the detail request
@@ -491,7 +555,7 @@ pub struct EventLink {
 }
 
 /// One linked instance in the Resources panel.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceLink {
     pub id: String,
     pub label: String,
@@ -499,7 +563,7 @@ pub struct ResourceLink {
 }
 
 /// One field in the Schema panel.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaNode {
     pub name: String,
     pub ty: String,
@@ -536,6 +600,10 @@ pub struct InspectorData {
     pub containers: Vec<Container>,
     pub events: Vec<Event>,
     pub resources: Vec<ResourceLink>,
+    /// Pods owned by a workload, shown in its Overview.
+    pub related: Vec<ResourceLink>,
+    /// Custom resource instances owned by a CRD.
+    pub instances: Vec<ResourceLink>,
     pub schema: Vec<SchemaNode>,
     /// `None` until the manifest has been fetched for this row.
     pub manifest: Option<Manifest>,
@@ -608,15 +676,18 @@ mod tests {
         use Tab::*;
 
         let cases: &[(&str, &[Tab])] = &[
-            ("nodes", &[Overview, Yaml, Events]),
-            ("namespaces", &[Overview, Yaml, Events]),
+            ("nodes", &[Overview, Metrics, Yaml, Events]),
+            ("namespaces", &[Overview, Metrics, Yaml, Events]),
             ("events", &[Overview, Yaml, Events]),
             ("pods", &[Overview, Containers, Metrics, Yaml, Events]),
-            ("deployments", &[Overview, Yaml, Events]),
-            ("daemonsets", &[Overview, Yaml, Events]),
-            ("statefulsets", &[Overview, Yaml, Events]),
-            ("replicasets", &[Overview, Yaml, Events]),
-            ("jobs", &[Overview, Yaml, Events]),
+            ("deployments", &[Overview, Metrics, Resources, Yaml, Events]),
+            ("daemonsets", &[Overview, Metrics, Resources, Yaml, Events]),
+            (
+                "statefulsets",
+                &[Overview, Metrics, Resources, Yaml, Events],
+            ),
+            ("replicasets", &[Overview, Metrics, Resources, Yaml, Events]),
+            ("jobs", &[Overview, Resources, Yaml, Events]),
             ("cronjobs", &[Overview, Yaml, Events]),
             ("configmaps", &[Overview, Yaml]),
             ("secrets", &[Overview, Yaml]),
@@ -631,7 +702,7 @@ mod tests {
             ("roles", &[Overview, Yaml]),
             ("clusterroles", &[Overview, Yaml]),
             ("rolebindings", &[Overview, Yaml]),
-            ("crds", &[Overview, Yaml]),
+            ("crds", &[Instances, Details, Schema, Yaml]),
             ("certificates", &[Overview, Yaml, Events]),
             ("servicemonitors", &[Overview, Yaml, Events]),
             ("applications", &[Overview, Yaml, Events]),
@@ -671,11 +742,15 @@ mod tests {
             );
             assert_eq!(
                 tabs.contains(&Tab::Metrics),
-                kind == "pods",
+                METRIC_KINDS.contains(&kind),
                 "{kind} Metrics"
             );
-            assert!(!tabs.contains(&Tab::Resources), "{kind} Resources");
-            assert!(!tabs.contains(&Tab::Schema), "{kind} Schema");
+            assert_eq!(
+                tabs.contains(&Tab::Resources),
+                RESOURCE_KINDS.contains(&kind),
+                "{kind} Resources"
+            );
+            assert_eq!(tabs.contains(&Tab::Schema), kind == "crds", "{kind} Schema");
         }
     }
 
@@ -721,7 +796,12 @@ mod tests {
             .chain(["widgets"])
         {
             let tabs = tabs_for(kind);
-            assert_eq!(tabs.first(), Some(&Tab::Overview), "{kind}");
+            let first = if kind == "crds" {
+                Tab::Instances
+            } else {
+                Tab::Overview
+            };
+            assert_eq!(tabs.first(), Some(&first), "{kind}");
             let yaml = tabs
                 .iter()
                 .position(|tab| *tab == Tab::Yaml)
@@ -792,9 +872,11 @@ mod tests {
         assert!(state.show_tab("pods", Tab::Metrics));
         assert!(state.show_tab("services", Tab::Yaml));
         assert!(!state.show_tab("deployments", Tab::Containers));
+        assert!(state.show_tab("deployments", Tab::Resources));
         assert!(!state.show_tab("configmaps", Tab::Events));
         assert!(!state.show_tab("crds", Tab::Resources));
-        assert!(!state.show_tab("crds", Tab::Schema));
+        assert!(state.show_tab("crds", Tab::Schema));
+        assert!(!state.show_tab("jobs", Tab::Metrics));
     }
 
     /// The window a reader picks is what the next detail request carries; asking for the
@@ -851,29 +933,41 @@ mod tests {
         assert!(pods.right.is_empty());
         assert_eq!(
             pods.menu.iter().map(|a| a.id).collect::<Vec<_>>(),
-            ["delete"]
+            ["edit", "delete"]
         );
         assert!(pods.menu.last().unwrap().danger);
     }
 
     #[test]
-    fn deployments_tuck_delete_without_offering_unhandled_actions() {
+    fn deployments_tuck_scale_and_restart() {
         let bar = action_bar("deployments");
         assert_eq!(bar.left.iter().map(|a| a.id).collect::<Vec<_>>(), ["logs"]);
         assert_eq!(
             bar.menu.iter().map(|a| a.id).collect::<Vec<_>>(),
-            ["delete"]
+            ["edit", "scale", "restart", "delete"]
         );
     }
 
     #[test]
-    fn cronjobs_offer_only_handled_actions() {
-        let bar = action_bar("cronjobs");
-        assert!(bar.left.is_empty());
-        assert!(bar.right.is_empty());
+    fn daemonsets_do_not_offer_scale() {
+        assert_eq!(
+            actions_for("daemonsets"),
+            &["logs", "restart", "edit", "delete"]
+        );
+        let bar = action_bar("daemonsets");
         assert_eq!(
             bar.menu.iter().map(|a| a.id).collect::<Vec<_>>(),
-            ["delete"]
+            ["edit", "restart", "delete"]
+        );
+    }
+
+    #[test]
+    fn cronjobs_keep_trigger_in_the_row() {
+        let bar = action_bar("cronjobs");
+        assert!(bar.left.is_empty());
+        assert_eq!(
+            bar.right.iter().map(|a| a.id).collect::<Vec<_>>(),
+            ["trigger"]
         );
     }
 
