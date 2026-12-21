@@ -78,14 +78,21 @@ pub struct MetricsView {
     pub threshold: Threshold,
     pub cpu: Series,
     pub mem: Series,
+    /// Network throughput window; empty until a real source supplies samples
+    /// (`metrics-server` does not report network or filesystem I/O).
+    pub net: Series,
+    /// Filesystem I/O window; empty until a real source supplies samples.
+    pub disk: Series,
 }
 
 impl MetricsView {
-    /// The window for a metric key (`"cpu"` or `"mem"`), if the key is known.
+    /// The window for a metric key (`"cpu"`, `"mem"`, `"net"`, `"disk"`).
     pub fn series(&self, metric: &str) -> Option<&Series> {
         match metric {
             "cpu" => Some(&self.cpu),
             "mem" => Some(&self.mem),
+            "net" => Some(&self.net),
+            "disk" => Some(&self.disk),
             _ => None,
         }
     }
@@ -95,6 +102,8 @@ impl MetricsView {
         match metric {
             "cpu" => self.cpu.push(pct),
             "mem" => self.mem.push(pct),
+            "net" => self.net.push(pct),
+            "disk" => self.disk.push(pct),
             _ => {}
         }
     }

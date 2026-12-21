@@ -89,6 +89,27 @@ fn toggle_namespace_filter(clicked: &str) {
     set_namespace_filter(toggled_namespace_filter(current.as_deref(), clicked));
 }
 
+/// Chip that names the filter an overview attention tile carried. Dismissing
+/// it clears every value filter, including the event-type segment.
+fn clear_filter_chip(label: String, state: TableState, emit: EventHandler<TableState>) -> Element {
+    let aria = format!("Clear filter: {label}");
+    rsx! {
+        button {
+            r#type: "button",
+            class: "chip active flt",
+            "data-flt": "clear",
+            "aria-label": "{aria}",
+            onclick: move |_| {
+                let mut next = state.clone();
+                next.clear_filters();
+                emit.call(next);
+            },
+            "{label}"
+            span { class: "chip-x", "aria-hidden": "true", "×" }
+        }
+    }
+}
+
 /// Direction glyph for a column, empty when it is not the active sort column.
 pub fn sort_mark(sort: &Sort, column: &str) -> &'static str {
     if sort.column == column {
@@ -269,25 +290,30 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                     ("Normal", "Normal", Some("Normal")),
                 ];
                 rsx! {
-                    span { class: "seg", role: "group", "aria-label": "Event type",
-                        for (value, label, want) in chips.iter().copied() {
-                            button {
-                                class: if state.filter("type") == want { "chip active" } else { "chip" },
-                                r#type: "button",
-                                "data-evtype": value,
-                                "aria-pressed": if state.filter("type") == want { "true" } else { "false" },
-                                onclick: {
-                                    let st = state.clone();
-                                    move |_| {
-                                        let mut next = st.clone();
-                                        next.set_filter("type", if value == "all" { "" } else { value });
-                                        next.page = 0;
-                                        emit.call(next);
-                                    }
-                                },
-                                "{label}"
-                                span { class: "cnt", "{count_of(want)}" }
+                    div { class: "chip-row",
+                        span { class: "seg", role: "group", "aria-label": "Event type",
+                            for (value, label, want) in chips.iter().copied() {
+                                button {
+                                    class: if state.filter("type") == want { "chip active" } else { "chip" },
+                                    r#type: "button",
+                                    "data-evtype": value,
+                                    "aria-pressed": if state.filter("type") == want { "true" } else { "false" },
+                                    onclick: {
+                                        let st = state.clone();
+                                        move |_| {
+                                            let mut next = st.clone();
+                                            next.set_filter("type", if value == "all" { "" } else { value });
+                                            next.page = 0;
+                                            emit.call(next);
+                                        }
+                                    },
+                                    "{label}"
+                                    span { class: "cnt", "{count_of(want)}" }
+                                }
                             }
+                        }
+                        if let Some(label) = state.filter_label.clone() {
+                            {clear_filter_chip(label, state.clone(), emit)}
                         }
                     }
                 }
@@ -297,7 +323,7 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
         // the namespace chips would be a second, always-All group.
         if props.kind != "events" {
             div { class: "chip-row", id: "nsChips", role: "group", "aria-label": "Namespace filter",
-                hidden: props.namespaces.is_empty(),
+                hidden: props.namespaces.is_empty() && state.filter_label.is_none(),
                 button {
                     class: if state.namespace.is_none() { "chip active" } else { "chip" },
                     r#type: "button",
@@ -334,6 +360,9 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                         "{ns}"
                         span { class: "chip-count", "{count}" }
                     }
+                }
+                if let Some(label) = state.filter_label.clone() {
+                    {clear_filter_chip(label, state.clone(), emit)}
                 }
         }
         }

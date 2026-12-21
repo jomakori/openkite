@@ -22,7 +22,9 @@ use openkite_engine::Engine;
 use openkite_ui::detail::{DetailEvent, DetailMetrics, ObjectDetail};
 use openkite_ui::inspector::{Container, MetricCard, Range};
 use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
-use openkite_ui::overview::{CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout};
+use openkite_ui::overview::{
+    CapacityGauge, DeploymentRow, EventRow, NodeRow, OverviewData, OverviewLayout,
+};
 use openkite_ui::shell::{Connection, Counts};
 use openkite_ui::table::{ColumnView, Row};
 use openkite_ui::{CatalogueKind, CATALOGUE};
@@ -318,16 +320,22 @@ impl Live {
         let threshold = OverviewLayout::default().threshold;
         let mut data = OverviewData::from_counts(engine.context(), &counts)
             .with_pods(pod_rows(&pods, &pod_usage, false), threshold)
+            .with_deployments(deployment_rows(&deployments))
             .with_metrics(metrics_view(
                 &pods,
                 &nodes_raw,
                 &node_usage,
-                &pressure,
                 pod_usage_answered || node_usage_answered,
             ));
-        data.nodes = node_rows(&nodes_raw, &pods);
+        data.nodes = node_rows(&nodes_raw, &node_usage);
         data.events = event_rows(&events_raw);
-        data.namespaces = namespace_counts(&namespaces_raw, &pods);
+        data.namespaces = namespace_cpu(&pods, &pod_usage);
+        data.namespace_metrics = namespace_metrics(
+            &nodes_raw,
+            &pod_usage,
+            data.metrics.source,
+            data.metrics.threshold,
+        );
         data.capacity = pressure.gauges(pods.len());
         data
     }
@@ -1521,10 +1529,9 @@ fn pod_rows(pods: &[Pod], usage: &Usage, visible: bool) -> Vec<Row> {
         .collect()
 }
 
-/// Node rows for the overview board's node widget. Percentages are *scheduled requests*
-/// against allocatable, matching the capacity gauges; live usage needs `metrics-server`,
-/// which this slice does not query.
-fn node_rows(nodes: &[Node], pods: &[Pod]) -> Vec<NodeRow> {
+/// Node rows for the overview board's node widget. Utilisation comes from live
+/// `NodeMetrics` as a share of allocatable; `None` when that node has no reading.
+fn node_rows(nodes: &[Node], usage: &Usage) -> Vec<NodeRow> {
     nodes
         .iter()
         .map(|node| {
@@ -1540,13 +1547,12 @@ fn node_rows(nodes: &[Node], pods: &[Pod]) -> Vec<NodeRow> {
                 })
                 .map(|condition| condition.status == "True")
                 .unwrap_or(false);
+            let cordoned = node
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.unschedulable)
+                .unwrap_or(false);
 
-            let on_node = || {
-                pods.iter().filter(|pod| {
-                    pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref())
-                        == Some(name.as_str())
-                })
-            };
             let allocatable = |key: &str| -> f64 {
                 node.status
                     .as_ref()
@@ -1555,41 +1561,94 @@ fn node_rows(nodes: &[Node], pods: &[Pod]) -> Vec<NodeRow> {
                     .and_then(|quantity| parse_quantity(&quantity.0))
                     .unwrap_or(0.0)
             };
-            let pct = |used: f64, total: f64| -> u8 {
+            let pct = |used: Option<f64>, total: f64| -> Option<u8> {
+                let used = used?;
                 if total <= 0.0 {
-                    return 0;
+                    return None;
                 }
-                ((used / total) * 100.0).round().clamp(0.0, 100.0) as u8
+                Some(((used / total) * 100.0).round().clamp(0.0, 100.0) as u8)
             };
-            let cpu_pct = pct(on_node().map(pod_cpu_request).sum(), allocatable("cpu"));
-            let mem_pct = pct(
-                on_node().map(pod_memory_request).sum(),
-                allocatable("memory"),
-            );
+            let cpu_pct = pct(usage.cpu.get(&name).copied(), allocatable("cpu"));
+            let mem_pct = pct(usage.mem.get(&name).copied(), allocatable("memory"));
+
+            let roles = node
+                .metadata
+                .labels
+                .as_ref()
+                .map(|labels| {
+                    let mut roles: Vec<String> = labels
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            if key.starts_with("node-role.kubernetes.io/") {
+                                let role = key.trim_start_matches("node-role.kubernetes.io/");
+                                if role.is_empty() {
+                                    Some(value.clone())
+                                } else {
+                                    Some(role.to_owned())
+                                }
+                            } else if key == "kubernetes.io/role" {
+                                Some(value.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .filter(|role| !role.is_empty())
+                        .collect();
+                    roles.sort();
+                    roles.dedup();
+                    roles
+                })
+                .unwrap_or_default();
+            let note = if !ready {
+                "NotReady".to_owned()
+            } else if cordoned {
+                "Cordoned".to_owned()
+            } else if roles.is_empty() {
+                "Ready".to_owned()
+            } else {
+                roles.join(", ")
+            };
 
             NodeRow {
                 id: format!("node/{name}"),
                 name,
                 cpu_pct,
                 mem_pct,
-                note: if ready {
-                    "Ready".to_owned()
-                } else {
-                    "NotReady".to_owned()
-                },
-                degraded: !ready,
+                note,
+                degraded: !ready || cordoned,
             }
         })
         .collect()
 }
 
-/// Newest-first event rows, capped at 20, per the ticket.
+/// Deployment ready/desired replica counts for the degraded-workloads tile.
+fn deployment_rows(deployments: &[Deployment]) -> Vec<DeploymentRow> {
+    deployments
+        .iter()
+        .map(|deployment| {
+            let want = deployment.spec.replicas.unwrap_or(1).max(0) as usize;
+            let have = deployment
+                .status
+                .as_ref()
+                .and_then(|status| status.ready_replicas)
+                .unwrap_or(0)
+                .max(0) as usize;
+            DeploymentRow {
+                name: deployment.metadata.name.clone().unwrap_or_default(),
+                namespace: deployment.metadata.namespace.clone().unwrap_or_default(),
+                have,
+                want,
+            }
+        })
+        .collect()
+}
+
+/// Newest-first event rows; the board lists the full event set, never a 20-row cap.
 fn event_rows(events: &[Event]) -> Vec<EventRow> {
     let mut sorted: Vec<&Event> = events.iter().collect();
     sorted.sort_by_key(|event| std::cmp::Reverse(event_time(event)));
     sorted
         .into_iter()
-        .take(20)
         .map(|event| {
             let involved = &event.involved_object;
             let kind = involved.kind.clone().unwrap_or_default();
@@ -1771,7 +1830,6 @@ fn metrics_view(
     pods: &[Pod],
     nodes: &[Node],
     node_usage: &Usage,
-    pressure: &Pressure,
     usage_answered: bool,
 ) -> MetricsView {
     let mut probe = SourceProbe::default();
@@ -1794,17 +1852,89 @@ fn metrics_view(
         source,
         ..MetricsView::default()
     };
-    let cpu = aggregate_pct(nodes, node_usage, "cpu").unwrap_or_else(|| pressure.cpu_pct());
-    let mem = aggregate_pct(nodes, node_usage, "memory").unwrap_or_else(|| pressure.mem_pct());
     // The cluster already keeps one feed per trend column; reusing it means the band grows
     // a sample per page load instead of resetting to a single point on every request.
-    if let Some(window) = feed_trend("cluster/cpu", cpu, true) {
-        view.cpu = window;
+    // No request-pressure fallback: absent node metrics leave the series empty.
+    if let Some(cpu) = aggregate_pct(nodes, node_usage, "cpu") {
+        if let Some(window) = feed_trend("cluster/cpu", cpu, true) {
+            view.cpu = window;
+        }
     }
-    if let Some(window) = feed_trend("cluster/mem", mem, true) {
-        view.mem = window;
+    if let Some(mem) = aggregate_pct(nodes, node_usage, "memory") {
+        if let Some(window) = feed_trend("cluster/mem", mem, true) {
+            view.mem = window;
+        }
     }
     view
+}
+
+/// Real per-namespace CPU/memory windows as a share of the same cluster
+/// allocatable the cluster aggregate uses. Namespaces with no pod usage sample
+/// are omitted rather than plotted as zero.
+fn namespace_metrics(
+    nodes: &[Node],
+    pod_usage: &Usage,
+    source: MetricSource,
+    threshold: openkite_ui::metrics::Threshold,
+) -> Vec<(String, MetricsView)> {
+    let total_cpu = allocatable_total(nodes, "cpu");
+    let total_mem = allocatable_total(nodes, "memory");
+    let mut cpu_by_ns: BTreeMap<String, f64> = BTreeMap::new();
+    let mut mem_by_ns: BTreeMap<String, f64> = BTreeMap::new();
+    for (key, value) in &pod_usage.cpu {
+        if let Some((namespace, _)) = key.split_once('/') {
+            *cpu_by_ns.entry(namespace.to_owned()).or_default() += *value;
+        }
+    }
+    for (key, value) in &pod_usage.mem {
+        if let Some((namespace, _)) = key.split_once('/') {
+            *mem_by_ns.entry(namespace.to_owned()).or_default() += *value;
+        }
+    }
+    let mut namespaces: Vec<String> = cpu_by_ns.keys().chain(mem_by_ns.keys()).cloned().collect();
+    namespaces.sort();
+    namespaces.dedup();
+
+    let mut out = Vec::new();
+    for namespace in namespaces {
+        let mut view = MetricsView {
+            source,
+            threshold,
+            ..MetricsView::default()
+        };
+        if let Some(cpu) = pct_share(cpu_by_ns.get(&namespace).copied(), total_cpu) {
+            if let Some(window) = feed_trend(&format!("ns/{namespace}/cpu"), cpu, true) {
+                view.cpu = window;
+            }
+        }
+        if let Some(mem) = pct_share(mem_by_ns.get(&namespace).copied(), total_mem) {
+            if let Some(window) = feed_trend(&format!("ns/{namespace}/mem"), mem, true) {
+                view.mem = window;
+            }
+        }
+        if !view.cpu.is_empty() || !view.mem.is_empty() {
+            out.push((namespace, view));
+        }
+    }
+    out
+}
+
+fn allocatable_total(nodes: &[Node], key: &str) -> f64 {
+    nodes
+        .iter()
+        .filter_map(|node| node.status.as_ref())
+        .filter_map(|status| status.allocatable.as_ref())
+        .filter_map(|entries| entries.get(key))
+        .filter_map(|quantity| parse_quantity(&quantity.0))
+        .sum()
+}
+
+fn pct_share(used: Option<f64>, total: f64) -> Option<u8> {
+    let used = used?;
+    if total <= 0.0 {
+        return None;
+    }
+    Some(((used / total) * 100.0).round().clamp(0.0, 100.0) as u8)
 }
 
 /// Cluster usage as a share of allocatable, from `NodeMetrics` and the node list. `None`
@@ -2012,19 +2142,31 @@ fn parse_quantity(raw: &str) -> Option<f64> {
     Some(value * multiplier)
 }
 
-/// Pod count per namespace, from a namespace list plus the pod list already in hand.
-fn namespace_counts(namespaces: &[Namespace], pods: &[Pod]) -> Vec<(String, usize)> {
-    namespaces
-        .iter()
-        .filter_map(|namespace| namespace.metadata.name.clone())
-        .map(|name| {
-            let count = pods
-                .iter()
-                .filter(|pod| pod.metadata.namespace.as_deref() == Some(name.as_str()))
-                .count();
-            (name, count)
-        })
-        .collect()
+/// Per-namespace CPU usage in cores from real pod metrics; zero usage is
+/// omitted and the result is sorted descending by CPU with name tie-breaks.
+fn namespace_cpu(pods: &[Pod], usage: &Usage) -> Vec<(String, f64)> {
+    let mut totals: BTreeMap<String, f64> = BTreeMap::new();
+    for pod in pods {
+        let Some(namespace) = pod.metadata.namespace.as_deref() else {
+            continue;
+        };
+        let Some(name) = pod.metadata.name.as_deref() else {
+            continue;
+        };
+        let Some(cpu) = usage.cpu.get(&format!("{namespace}/{name}")).copied() else {
+            continue;
+        };
+        if cpu > 0.0 {
+            *totals.entry(namespace.to_owned()).or_default() += cpu;
+        }
+    }
+    let mut rows: Vec<(String, f64)> = totals.into_iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows
 }
 
 /// Deterministic preference for a served API version: stable beats beta beats alpha, then

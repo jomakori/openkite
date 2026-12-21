@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use openkite_ui::overview::{
     BoardAction, CapacityGauge, EventRow, NodeRow, OverviewData, OverviewLayout, WidgetId,
 };
-use openkite_ui::overview_view::{MetricDetail, Overview, UsageGauges, UsagePanelShell};
+use openkite_ui::overview_view::Overview;
 use openkite_ui::shell::{AppShell, Connection, Counts};
 
 fn data() -> OverviewData {
@@ -43,24 +43,24 @@ fn data() -> OverviewData {
         NodeRow {
             id: "node/prod-east-1-node-1".into(),
             name: "node-1".into(),
-            cpu_pct: 38,
-            mem_pct: 54,
+            cpu_pct: Some(38),
+            mem_pct: Some(54),
             note: "Ready".into(),
             degraded: false,
         },
         NodeRow {
             id: "node/prod-east-1-node-2".into(),
             name: "node-2".into(),
-            cpu_pct: 71,
-            mem_pct: 82,
+            cpu_pct: Some(71),
+            mem_pct: Some(82),
             note: "Ready".into(),
             degraded: false,
         },
         NodeRow {
             id: "node/prod-east-1-node-3".into(),
             name: "node-3".into(),
-            cpu_pct: 94,
-            mem_pct: 97,
+            cpu_pct: Some(94),
+            mem_pct: Some(97),
             note: "MemoryPressure".into(),
             degraded: true,
         },
@@ -100,11 +100,11 @@ fn data() -> OverviewData {
         },
     ];
     d.namespaces = vec![
-        ("prod".into(), 48),
-        ("kube-system".into(), 22),
-        ("ingress".into(), 11),
-        ("data".into(), 8),
-        ("cert-manager".into(), 4),
+        ("prod".into(), 48.0),
+        ("kube-system".into(), 22.0),
+        ("ingress".into(), 11.0),
+        ("data".into(), 8.0),
+        ("cert-manager".into(), 4.0),
     ];
     d.capacity = vec![
         CapacityGauge {
@@ -168,60 +168,6 @@ fn Page(props: PageProps) -> Element {
     }
 }
 
-/// The three usage-panel appearances on one sheet: open gauges, collapsed, and
-/// a gauge's metric detail. Renders the real components, so the review
-/// screenshot cannot drift from what the board draws.
-#[allow(non_snake_case)]
-fn UsageStates() -> Element {
-    let gauges = vec![("CPU", 42usize, "cpu"), ("Memory", 68usize, "mem")];
-    let nodes = vec![
-        ("prod-east-1-node-2".to_string(), 71u8),
-        ("prod-east-1-node-1".to_string(), 38u8),
-        ("prod-east-1-node-3".to_string(), 22u8),
-    ];
-    let trailing = || {
-        rsx! {
-            button {
-                r#type: "button",
-                class: "link-back",
-                "View all"
-                svg { class: "icon", "aria-hidden": "true", use { href: "#i-arrow" } }
-            }
-        }
-    };
-    rsx! {
-        div { class: "app", style: "padding:24px;max-width:480px;display:grid;gap:20px",
-            div { class: "insp-eyebrow", "Expanded: both gauges, each a button" }
-            UsagePanelShell {
-                open: true,
-                trailing: trailing(),
-                on_toggle: move |_| {},
-                UsageGauges { gauges: gauges.clone(), on_open: move |_| {} }
-            }
-            div { class: "insp-eyebrow", "Collapsed: panel folds, the workload list does not" }
-            UsagePanelShell {
-                open: false,
-                trailing: trailing(),
-                on_toggle: move |_| {},
-                UsageGauges { gauges: gauges.clone(), on_open: move |_| {} }
-            }
-            div { class: "insp-eyebrow", "CPU gauge activated: metric detail" }
-            UsagePanelShell {
-                open: true,
-                trailing: trailing(),
-                on_toggle: move |_| {},
-                MetricDetail {
-                    series: "cpu",
-                    pct: 42,
-                    contributors: nodes.clone(),
-                    more: 2,
-                    on_back: move |_| {},
-                }
-            }
-        }
-    }
-}
-
 fn page(title: &str, theme: &str, body: String, css: &str, sprite: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\" data-theme=\"{theme}\"><head><meta charset=\"utf-8\">\
@@ -243,19 +189,14 @@ fn main() {
         layout.hide(WidgetId::Health);
     }
 
-    let (body, theme, title) = if mode.starts_with("usage") {
-        let mut dom = VirtualDom::new(UsageStates);
-        dom.rebuild_in_place();
-        let theme = if mode.ends_with("dark") {
-            "dark"
-        } else {
-            "light"
-        };
-        (dioxus_ssr::render(&dom), theme, "OpenKite — usage panel")
+    let mut dom = VirtualDom::new_with_props(Page, PageProps { layout });
+    dom.rebuild_in_place();
+    let body = dioxus_ssr::render(&dom);
+    let theme = if mode.ends_with("dark") { "dark" } else { "" };
+    let title = if mode.starts_with("usage") {
+        "OpenKite — usage panel"
     } else {
-        let mut dom = VirtualDom::new_with_props(Page, PageProps { layout });
-        dom.rebuild_in_place();
-        (dioxus_ssr::render(&dom), "", "OpenKite — overview")
+        "OpenKite — overview"
     };
 
     let crate_dir = env!("CARGO_MANIFEST_DIR");

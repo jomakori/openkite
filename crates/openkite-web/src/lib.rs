@@ -1105,8 +1105,8 @@ mod server {
             data.nodes.push(openkite_ui::overview::NodeRow {
                 id: "node-1".to_owned(),
                 name: "node-1".to_owned(),
-                cpu_pct: 80,
-                mem_pct: 60,
+                cpu_pct: Some(80),
+                mem_pct: Some(60),
                 note: "ok".to_owned(),
                 degraded: true,
             });

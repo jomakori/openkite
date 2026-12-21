@@ -173,65 +173,6 @@ pub enum Group {
     },
 }
 
-/// Expanded state of the Usage panel, plus the metric series whose detail it
-/// shows. The panel owns this itself; the workload list's tree toggle lives on
-/// `crate::table::TableState`, so neither one moves the other.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct UsagePanel {
-    open: bool,
-    metric: Option<&'static str>,
-}
-
-impl Default for UsagePanel {
-    fn default() -> Self {
-        Self {
-            open: true,
-            metric: None,
-        }
-    }
-}
-
-impl UsagePanel {
-    /// Whether the panel body is showing.
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// `data-open` / `aria-expanded` value for the markup.
-    pub fn state(&self) -> &'static str {
-        if self.open {
-            "true"
-        } else {
-            "false"
-        }
-    }
-
-    pub fn toggle(&mut self) {
-        self.open = !self.open;
-    }
-
-    /// The series whose metric detail is open. Collapsing the panel keeps the
-    /// choice, so reopening lands back on the same detail.
-    pub fn metric(&self) -> Option<&'static str> {
-        self.metric
-    }
-
-    /// Show the detail for `series`; an open panel stays open.
-    pub fn open_metric(&mut self, series: &'static str) {
-        self.metric = Some(series);
-        self.open = true;
-    }
-
-    pub fn close_metric(&mut self) {
-        self.metric = None;
-    }
-
-    /// True when the body should render the metric detail instead of the gauges.
-    pub fn shows_detail(&self) -> bool {
-        self.open && self.metric.is_some()
-    }
-}
-
 /// Board layout: order, visibility, per-widget size and lane, restart threshold.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct OverviewLayout {
@@ -368,6 +309,27 @@ impl OverviewLayout {
             left.push(id);
         }
         self.commit(groups);
+        true
+    }
+
+    /// Drops a half-width widget into `lane`, before `before` when that widget
+    /// is still visible. Full-width widgets cannot land in a lane.
+    pub fn drop_into_lane(&mut self, id: WidgetId, lane: Lane, before: Option<WidgetId>) -> bool {
+        if self.size(id) != Size::Half || self.is_hidden(id) {
+            return false;
+        }
+        let before = before.filter(|other| *other != id && !self.is_hidden(*other));
+        if let Some(target) = before {
+            if self.size(target) != Size::Half {
+                return false;
+            }
+        }
+        self.order.retain(|widget| *widget != id);
+        let index = before
+            .and_then(|target| self.order.iter().position(|widget| *widget == target))
+            .unwrap_or(self.order.len());
+        self.order.insert(index, id);
+        self.lanes.insert(id, lane);
         true
     }
 
@@ -520,7 +482,10 @@ impl OverviewLayout {
 /// Everything the board can ask for. The view emits these; the caller owns the state.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum BoardAction {
-    Move { id: WidgetId, delta: isize },
+    Move {
+        id: WidgetId,
+        delta: isize,
+    },
     SwapLane(WidgetId),
     ToggleSize(WidgetId),
     Hide(WidgetId),
@@ -530,6 +495,20 @@ pub enum BoardAction {
     Threshold(u32),
     Goto(String),
     OpenKind(&'static str),
+    /// Open a served kind pre-filtered for an attention tile, carrying the
+    /// visible chip label and predicate the destination route should apply.
+    OpenFiltered {
+        kind: &'static str,
+        filter: String,
+        label: String,
+    },
+    /// Drop a dragged widget into `lane`, before `before` when that widget is
+    /// still visible (otherwise at the end of the lane's run).
+    Drop {
+        id: WidgetId,
+        lane: Lane,
+        before: Option<WidgetId>,
+    },
     ClearNamespaces,
 }
 
@@ -555,7 +534,64 @@ pub struct ProblemRow {
     pub restarts: u32,
 }
 
-/// Everything the board renders from: counts plus the windowed rows it asked for.
+/// One pod's status/restart summary. Kept for every pod (not only problem
+/// pods) so the client can recompute totals and attention counts when the
+/// namespace selection changes without another server fetch.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct PodSummary {
+    pub id: String,
+    pub name: String,
+    pub namespace: String,
+    pub status: String,
+    pub restarts: u32,
+}
+
+/// A Deployment's ready/desired replica counts. `have < want` is the mockup's
+/// "degraded workload" predicate.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct DeploymentRow {
+    pub name: String,
+    pub namespace: String,
+    pub have: usize,
+    pub want: usize,
+}
+
+impl DeploymentRow {
+    pub fn is_degraded(&self) -> bool {
+        self.have < self.want
+    }
+}
+
+/// Drag gesture contract from the mockup: 3 px mouse, 6 px touch, and a
+/// 260 ms long-press before a touch on the panel head starts dragging.
+pub const MOUSE_DRAG_THRESHOLD: f64 = 3.0;
+pub const TOUCH_DRAG_THRESHOLD: f64 = 6.0;
+pub const HEAD_TOUCH_LONG_PRESS_MS: u64 = 260;
+
+/// Movement threshold for a pointer type.
+pub fn drag_threshold(pointer_type: &str) -> f64 {
+    if pointer_type.eq_ignore_ascii_case("touch") {
+        TOUCH_DRAG_THRESHOLD
+    } else {
+        MOUSE_DRAG_THRESHOLD
+    }
+}
+
+/// Whether a press on the grip or panel head may start a drag. A grip starts
+/// immediately; a touch on the head must be held for the long-press delay.
+pub fn drag_start_allowed(from_head: bool, pointer_type: &str, held_ms: u64) -> bool {
+    !from_head || !pointer_type.eq_ignore_ascii_case("touch") || held_ms >= HEAD_TOUCH_LONG_PRESS_MS
+}
+
+/// Whether pointer movement has crossed the drag threshold.
+pub fn drag_moved(start_x: f64, start_y: f64, x: f64, y: f64, pointer_type: &str) -> bool {
+    let dx = x - start_x;
+    let dy = y - start_y;
+    let threshold = drag_threshold(pointer_type);
+    dx * dx + dy * dy >= threshold * threshold
+}
+
+/// Everything the board renders from: counts plus rows for the visible widgets.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct OverviewData {
     pub cluster: String,
@@ -565,22 +601,35 @@ pub struct OverviewData {
     pub pods_by_status: Vec<(String, usize)>,
     pub problems: Vec<ProblemRow>,
     pub restarts: Vec<ProblemRow>,
+    /// Every pod's namespace/status/restarts, used for namespace scoping.
+    pub pod_rows: Vec<PodSummary>,
+    /// Deployments with ready/desired counts, used for the degraded tile.
+    pub deployments: Vec<DeploymentRow>,
     pub nodes: Vec<NodeRow>,
     pub events: Vec<EventRow>,
-    pub namespaces: Vec<(String, usize)>,
+    /// Top namespaces by real CPU usage (cores), already filtered to non-zero
+    /// and sorted descending. Empty when no metrics answered.
+    pub namespaces: Vec<(String, f64)>,
     pub capacity: Vec<CapacityGauge>,
     /// Source, band and windowed samples the usage charts draw from. Empty until a
     /// caller attaches one, which is what a cluster without metrics-server looks like.
     pub metrics: crate::metrics::MetricsView,
+    /// Per-namespace usage windows, keyed by namespace, so selecting namespaces
+    /// recomputes the usage charts from real data instead of leaving them cluster-wide.
+    pub namespace_metrics: Vec<(String, crate::metrics::MetricsView)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NodeRow {
     pub id: String,
     pub name: String,
-    pub cpu_pct: u8,
-    pub mem_pct: u8,
+    /// Live node utilisation from `metrics.k8s.io` as a share of allocatable;
+    /// `None` when metrics are unavailable (never a request-pressure stand-in).
+    pub cpu_pct: Option<u8>,
+    pub mem_pct: Option<u8>,
+    /// Pill label: role(s), `Cordoned`, `Ready`, or `NotReady`.
     pub note: String,
+    /// Warning tone: cordoned or not-ready nodes.
     pub degraded: bool,
 }
 
@@ -592,6 +641,21 @@ pub struct EventRow {
     pub object: String,
     pub message: String,
     pub age: String,
+}
+
+impl EventRow {
+    /// Namespace carried in a namespaced `data-goto` target (`kind/ns/name`).
+    /// Cluster-scoped targets (`node/name`) and missing targets return `None`.
+    pub fn namespace(&self) -> Option<&str> {
+        let mut parts = self.target.as_deref()?.split('/');
+        let _kind = parts.next()?;
+        let namespace = parts.next()?;
+        let name = parts.next()?;
+        if namespace.is_empty() || name.is_empty() || parts.next().is_some() {
+            return None;
+        }
+        Some(namespace)
+    }
 }
 
 /// Which events the overview board lists. `all` keeps every event; `Warning`
@@ -661,7 +725,10 @@ impl OverviewData {
                 .iter()
                 .filter(|p| p.restarts >= threshold)
                 .count(),
-            degraded: self.nodes.iter().filter(|n| n.degraded).count(),
+            degraded: self.deployments.iter().filter(|d| d.is_degraded()).count(),
+            // `note` is a pill label and may hold a role such as
+            // "control-plane"; the table's status cell is what decides
+            // NotReady/Cordoned, mirrored here by `degraded`.
             nodes: self.nodes.iter().filter(|n| n.degraded).count(),
             warnings: self.events.iter().filter(|e| e.kind == "Warning").count(),
         }
@@ -682,9 +749,21 @@ impl OverviewData {
         self
     }
 
-    /// Sorts pod rows into the problems and restarts lists.
-    pub fn with_pods(mut self, pods: Vec<Row>, threshold: u32) -> Self {
+    /// Attaches Deployment ready/desired rows for the degraded-workloads tile.
+    pub fn with_deployments(mut self, deployments: Vec<DeploymentRow>) -> Self {
+        self.deployments = deployments;
+        self
+    }
+
+    /// Sorts pod rows into the problems and restarts lists. Every pod with at
+    /// least one restart is kept; the restart threshold is applied client-side
+    /// from the persisted layout, so lowering it to 1 recovers one-restart pods.
+    pub fn with_pods(mut self, pods: Vec<Row>, _threshold: u32) -> Self {
         self.pods_total = pods.len();
+        self.pods_running = 0;
+        self.problems.clear();
+        self.restarts.clear();
+        self.pod_rows.clear();
         let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
         for pod in &pods {
             let status = pod.cell("status").to_string();
@@ -693,10 +772,18 @@ impl OverviewData {
             }
             *statuses.entry(status.clone()).or_default() += 1;
             let restarts = pod.cell("restarts").parse::<u32>().unwrap_or(0);
+            let namespace = pod.namespace.clone().unwrap_or_default();
+            self.pod_rows.push(PodSummary {
+                id: pod.id.clone(),
+                name: pod.name.clone(),
+                namespace: namespace.clone(),
+                status: status.clone(),
+                restarts,
+            });
             let entry = ProblemRow {
                 id: pod.id.clone(),
                 name: pod.name.clone(),
-                namespace: pod.namespace.clone().unwrap_or_default(),
+                namespace,
                 status: status.clone(),
                 restarts,
             };
@@ -711,77 +798,146 @@ impl OverviewData {
             }
         }
         self.problems.sort_by_key(|p| std::cmp::Reverse(p.restarts));
-        self.restarts.retain(|p| p.restarts >= threshold);
         self.restarts.sort_by_key(|p| std::cmp::Reverse(p.restarts));
         self.pods_by_status = statuses.into_iter().collect();
         self
     }
+
+    /// Top namespaces by CPU: drop zero/negative values, sort descending by
+    /// usage, break ties by name so the order is deterministic.
+    pub fn namespace_ranking(&self) -> Vec<(String, f64)> {
+        let mut rows: Vec<(String, f64)> = self
+            .namespaces
+            .iter()
+            .filter(|(_, cpu)| *cpu > 0.0)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        rows
+    }
+
+    /// Recomputes namespace-aware cards from the full cluster rows. Capacity,
+    /// nodes and cluster metric windows stay cluster-wide, matching the mockup.
+    pub fn scoped(&self, selected: &[String]) -> Self {
+        if selected.is_empty() {
+            return self.clone();
+        }
+        let wanted = |namespace: &str| selected.iter().any(|ns| ns == namespace);
+        let mut scoped = self.clone();
+
+        if !self.pod_rows.is_empty() {
+            let pods: Vec<PodSummary> = self
+                .pod_rows
+                .iter()
+                .filter(|pod| wanted(&pod.namespace))
+                .cloned()
+                .collect();
+            scoped.pods_total = pods.len();
+            scoped.pods_running = pods.iter().filter(|p| p.status == "Running").count();
+            let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
+            for pod in &pods {
+                *statuses.entry(pod.status.clone()).or_default() += 1;
+            }
+            scoped.pods_by_status = statuses.into_iter().collect();
+            scoped.problems = Vec::new();
+            scoped.restarts = Vec::new();
+            for pod in &pods {
+                let entry = ProblemRow {
+                    id: pod.id.clone(),
+                    name: pod.name.clone(),
+                    namespace: pod.namespace.clone(),
+                    status: pod.status.clone(),
+                    restarts: pod.restarts,
+                };
+                if matches!(
+                    pod.status.as_str(),
+                    "Pending" | "ContainerCreating" | "CrashLoopBackOff" | "Failed"
+                ) {
+                    scoped.problems.push(entry.clone());
+                }
+                if pod.restarts >= 1 {
+                    scoped.restarts.push(entry);
+                }
+            }
+            scoped
+                .problems
+                .sort_by_key(|p| std::cmp::Reverse(p.restarts));
+            scoped
+                .restarts
+                .sort_by_key(|p| std::cmp::Reverse(p.restarts));
+            scoped.pod_rows = pods;
+        }
+
+        scoped.deployments = self
+            .deployments
+            .iter()
+            .filter(|row| wanted(&row.namespace))
+            .cloned()
+            .collect();
+        scoped.events = self
+            .events
+            .iter()
+            .filter(|event| event.namespace().map(wanted).unwrap_or(false))
+            .cloned()
+            .collect();
+        scoped.namespaces = self
+            .namespaces
+            .iter()
+            .filter(|(namespace, _)| wanted(namespace))
+            .cloned()
+            .collect();
+        if !self.namespace_metrics.is_empty() {
+            let chosen: Vec<&crate::metrics::MetricsView> = self
+                .namespace_metrics
+                .iter()
+                .filter(|(namespace, _)| wanted(namespace))
+                .map(|(_, metrics)| metrics)
+                .collect();
+            let mut merged = self.metrics.clone();
+            merged.cpu = sum_series(chosen.iter().map(|metrics| &metrics.cpu));
+            merged.mem = sum_series(chosen.iter().map(|metrics| &metrics.mem));
+            merged.net = sum_series(chosen.iter().map(|metrics| &metrics.net));
+            merged.disk = sum_series(chosen.iter().map(|metrics| &metrics.disk));
+            scoped.metrics = merged;
+        }
+        scoped.counts = self.counts.clone();
+        scoped.counts.insert("pods".to_owned(), scoped.pods_total);
+        scoped
+    }
+}
+
+/// Point-wise sum of aligned series tails, clamped to a percentage. The series
+/// are shares of the same cluster allocatable, so adding selected namespaces
+/// gives the selected share without inventing samples.
+fn sum_series<'a>(
+    series: impl Iterator<Item = &'a crate::metrics::Series>,
+) -> crate::metrics::Series {
+    let lines: Vec<&crate::metrics::Series> = series.filter(|line| !line.is_empty()).collect();
+    let longest = lines.iter().map(|line| line.len()).max().unwrap_or(0);
+    let mut out = crate::metrics::Series::default();
+    for index in 0..longest {
+        let total: u32 = lines
+            .iter()
+            .filter_map(|line| {
+                let skip = longest - line.len();
+                line.samples()
+                    .get(index.checked_sub(skip)?)
+                    .copied()
+                    .map(u32::from)
+            })
+            .sum();
+        out.push(total.min(100) as u8);
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::{Row, TableState};
-
-    #[test]
-    fn the_usage_panel_starts_open_on_its_gauges() {
-        let panel = UsagePanel::default();
-        assert!(panel.is_open());
-        assert_eq!(panel.state(), "true");
-        assert_eq!(panel.metric(), None);
-        assert!(!panel.shows_detail());
-    }
-
-    #[test]
-    fn activating_a_gauge_opens_that_series_and_back_returns_to_the_gauges() {
-        let mut panel = UsagePanel::default();
-        panel.open_metric("cpu");
-        assert_eq!(panel.metric(), Some("cpu"));
-        assert!(panel.shows_detail());
-        panel.open_metric("mem");
-        assert_eq!(panel.metric(), Some("mem"));
-        panel.close_metric();
-        assert_eq!(panel.metric(), None);
-        assert!(!panel.shows_detail());
-    }
-
-    #[test]
-    fn activating_a_gauge_reopens_a_collapsed_panel() {
-        let mut panel = UsagePanel::default();
-        panel.toggle();
-        assert!(!panel.is_open());
-        panel.open_metric("cpu");
-        assert!(panel.is_open());
-        assert!(panel.shows_detail());
-    }
-
-    #[test]
-    fn collapsing_the_usage_panel_leaves_the_workload_tree_alone() {
-        let mut panel = UsagePanel::default();
-        let mut tree = TableState::default();
-        let rows = [Row::new("pods", "pods").with_kids(vec![Row::new("pod", "api-0")])];
-
-        tree.toggle_expand_all(&rows);
-        assert!(tree.all_expanded(&rows));
-        assert!(
-            panel.is_open(),
-            "expanding the tree collapsed the usage panel"
-        );
-
-        panel.toggle();
-        assert!(!panel.is_open());
-        assert!(
-            tree.all_expanded(&rows),
-            "collapsing the usage panel moved the workload tree"
-        );
-
-        panel.open_metric("cpu");
-        assert!(
-            tree.all_expanded(&rows),
-            "opening a metric detail moved the workload tree"
-        );
-        assert!(panel.is_open());
-    }
 
     fn event(kind: &str) -> EventRow {
         EventRow {
@@ -804,5 +960,247 @@ mod tests {
         assert!(EventFilter::All.accepts(&normal));
         assert!(EventFilter::Warning.accepts(&warning));
         assert!(!EventFilter::Warning.accepts(&normal));
+    }
+
+    #[test]
+    fn restarts_keep_every_pod_above_one_so_the_client_threshold_can_choose() {
+        use crate::table::Row;
+        let rows = vec![
+            Row::new("pod/prod/a", "a")
+                .with_namespace("prod")
+                .with_cell("status", "Running")
+                .with_cell("restarts", "1"),
+            Row::new("pod/prod/b", "b")
+                .with_namespace("prod")
+                .with_cell("status", "Running")
+                .with_cell("restarts", "4"),
+            Row::new("pod/prod/c", "c")
+                .with_namespace("prod")
+                .with_cell("status", "CrashLoopBackOff")
+                .with_cell("restarts", "5"),
+        ];
+        let data = OverviewData::default().with_pods(rows, 3);
+        assert_eq!(data.restarts.len(), 3);
+        assert_eq!(data.attention(1).restarts, 3);
+        assert_eq!(data.attention(3).restarts, 2);
+        assert_eq!(data.attention(5).restarts, 1);
+        assert_eq!(data.attention(10).restarts, 0);
+    }
+
+    #[test]
+    fn namespace_scope_filters_rows_but_leaves_cluster_level_cards_alone() {
+        use crate::table::Row;
+        let rows = vec![
+            Row::new("pod/prod/a", "a")
+                .with_namespace("prod")
+                .with_cell("status", "CrashLoopBackOff")
+                .with_cell("restarts", "4"),
+            Row::new("pod/prod/b", "b")
+                .with_namespace("prod")
+                .with_cell("status", "Running")
+                .with_cell("restarts", "0"),
+            Row::new("pod/staging/c", "c")
+                .with_namespace("staging")
+                .with_cell("status", "Pending")
+                .with_cell("restarts", "2"),
+        ];
+        let mut data = OverviewData::default()
+            .with_pods(rows, 3)
+            .with_deployments(vec![
+                DeploymentRow {
+                    name: "api".to_owned(),
+                    namespace: "prod".to_owned(),
+                    have: 1,
+                    want: 2,
+                },
+                DeploymentRow {
+                    name: "web".to_owned(),
+                    namespace: "staging".to_owned(),
+                    have: 2,
+                    want: 2,
+                },
+            ]);
+        data.events = vec![
+            EventRow {
+                target: Some("pod/prod/a".to_owned()),
+                kind: "Warning".to_owned(),
+                ..event("Warning")
+            },
+            EventRow {
+                target: Some("pod/staging/c".to_owned()),
+                kind: "Warning".to_owned(),
+                ..event("Warning")
+            },
+            EventRow {
+                target: Some("node/n1".to_owned()),
+                kind: "Warning".to_owned(),
+                ..event("Warning")
+            },
+        ];
+        data.nodes = vec![NodeRow {
+            id: "node/n1".to_owned(),
+            name: "n1".to_owned(),
+            cpu_pct: Some(20),
+            mem_pct: Some(40),
+            note: "NotReady".to_owned(),
+            degraded: true,
+        }];
+        data.namespaces = vec![
+            ("prod".to_owned(), 2.0),
+            ("staging".to_owned(), 5.0),
+            ("idle".to_owned(), 0.0),
+        ];
+        data.capacity = vec![CapacityGauge {
+            label: "CPU".to_owned(),
+            value: "1/4".to_owned(),
+            pct: 25,
+            tone: "normal",
+        }];
+
+        let scoped = data.scoped(&["prod".to_owned()]);
+        assert_eq!(scoped.pods_total, 2);
+        assert_eq!(scoped.problems.len(), 1);
+        assert_eq!(scoped.problems[0].namespace, "prod");
+        assert_eq!(scoped.restarts.len(), 1);
+        assert_eq!(scoped.restarts[0].name, "a");
+        assert_eq!(scoped.attention(1).failing, 1);
+        assert_eq!(scoped.attention(1).pending, 0);
+        assert_eq!(scoped.attention(1).degraded, 1);
+        assert_eq!(scoped.attention(1).warnings, 1);
+        assert_eq!(scoped.events.len(), 1);
+        assert_eq!(scoped.namespaces, vec![("prod".to_owned(), 2.0)]);
+        assert_eq!(scoped.nodes, data.nodes);
+        assert_eq!(scoped.capacity, data.capacity);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn scoped_usage_recomputes_from_selected_namespaces_only() {
+        let mut data = OverviewData::default();
+        data.metrics = crate::metrics::MetricsView {
+            source: crate::metrics::MetricSource::MetricsServer,
+            cpu: crate::metrics::Series::with_samples([10u8, 20]),
+            mem: crate::metrics::Series::with_samples([30u8, 40]),
+            ..Default::default()
+        };
+        data.namespace_metrics = vec![
+            (
+                "prod".to_owned(),
+                crate::metrics::MetricsView {
+                    source: crate::metrics::MetricSource::MetricsServer,
+                    cpu: crate::metrics::Series::with_samples([4u8, 8]),
+                    mem: crate::metrics::Series::with_samples([10u8, 15]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "staging".to_owned(),
+                crate::metrics::MetricsView {
+                    source: crate::metrics::MetricSource::MetricsServer,
+                    cpu: crate::metrics::Series::with_samples([3u8]),
+                    mem: crate::metrics::Series::with_samples([5u8]),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let scoped = data.scoped(&["prod".to_owned(), "staging".to_owned()]);
+        assert_eq!(scoped.metrics.cpu.samples(), &[4, 11]);
+        assert_eq!(scoped.metrics.mem.samples(), &[10, 20]);
+        let only_prod = data.scoped(&["prod".to_owned()]);
+        assert_eq!(only_prod.metrics.cpu.samples(), &[4, 8]);
+        assert_eq!(only_prod.metrics.mem.samples(), &[10, 15]);
+    }
+
+    #[test]
+    fn restarts_and_attention_follow_the_persisted_threshold() {
+        let rows = vec![
+            Row::new("pod/prod/a", "a")
+                .with_namespace("prod")
+                .with_cell("status", "Running")
+                .with_cell("restarts", "3"),
+            Row::new("pod/prod/b", "b")
+                .with_namespace("prod")
+                .with_cell("status", "Running")
+                .with_cell("restarts", "7"),
+            Row::new("pod/prod/c", "c")
+                .with_namespace("prod")
+                .with_cell("status", "Running")
+                .with_cell("restarts", "1"),
+        ];
+        let data = OverviewData::default().with_pods(rows, 5);
+        assert_eq!(data.restarts.len(), 3, "server keeps every restarted pod");
+        assert_eq!(data.attention(5).restarts, 1);
+        assert_eq!(data.attention(3).restarts, 2);
+        assert_eq!(data.attention(1).restarts, 3);
+        assert_eq!(data.attention(10).restarts, 0);
+    }
+
+    #[test]
+    fn namespace_ranking_drops_zero_cpu_and_sorts_descending() {
+        let data = OverviewData {
+            namespaces: vec![
+                ("small".to_owned(), 0.25),
+                ("idle".to_owned(), 0.0),
+                ("big".to_owned(), 2.5),
+                ("mid".to_owned(), 1.0),
+            ],
+            ..OverviewData::default()
+        };
+        let ranking = data.namespace_ranking();
+        assert_eq!(
+            ranking,
+            vec![
+                ("big".to_owned(), 2.5),
+                ("mid".to_owned(), 1.0),
+                ("small".to_owned(), 0.25)
+            ]
+        );
+    }
+
+    #[test]
+    fn drag_thresholds_match_mouse_and_touch_contract() {
+        assert_eq!(drag_threshold("mouse"), 3.0);
+        assert_eq!(drag_threshold("touch"), 6.0);
+        assert!(!drag_moved(0.0, 0.0, 2.9, 0.0, "mouse"));
+        assert!(drag_moved(0.0, 0.0, 3.0, 0.0, "mouse"));
+        assert!(!drag_moved(0.0, 0.0, 5.0, 0.0, "touch"));
+        assert!(drag_moved(0.0, 0.0, 6.0, 0.0, "touch"));
+        assert!(drag_start_allowed(false, "touch", 0));
+        assert!(!drag_start_allowed(true, "touch", 259));
+        assert!(drag_start_allowed(true, "touch", 260));
+        assert!(drag_start_allowed(true, "mouse", 0));
+    }
+
+    #[test]
+    fn attention_counts_degraded_nodes_not_role_labels() {
+        let nodes = [
+            ("Ready", "Ready", false),
+            ("control-plane", "control-plane", false),
+            ("NotReady", "NotReady", true),
+            ("Cordoned", "Cordoned", true),
+            ("SchedulingDisabled", "SchedulingDisabled", true),
+        ]
+        .into_iter()
+        .map(|(name, note, degraded)| NodeRow {
+            id: format!("node/{name}"),
+            name: name.to_owned(),
+            cpu_pct: None,
+            mem_pct: None,
+            note: note.to_owned(),
+            degraded,
+        })
+        .collect();
+        let data = OverviewData {
+            nodes,
+            ..OverviewData::default()
+        };
+        assert_eq!(data.attention(5).nodes, 3);
+        for note in ["Ready", "NotReady", "Cordoned", "SchedulingDisabled", ""] {
+            assert_eq!(
+                crate::table::node_not_ready(note),
+                crate::table::filter_matches(note, "not-ready"),
+                "{note}"
+            );
+        }
     }
 }

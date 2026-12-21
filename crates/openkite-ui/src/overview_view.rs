@@ -6,12 +6,200 @@
 use dioxus::prelude::*;
 
 use crate::chart::{WorkloadChart, WorkloadSeries};
-use crate::metrics::{MetricsView, Threshold};
+use crate::metrics::{MetricsView, Series};
 
 use crate::overview::{
-    Attention, BoardAction, EventFilter, EventRow, Group, Lane, OverviewData, OverviewLayout, Size,
-    UsagePanel, WidgetId,
+    drag_moved, drag_start_allowed, Attention, BoardAction, EventFilter, EventRow, Group, Lane,
+    OverviewData, OverviewLayout, Size, WidgetId, HEAD_TOUCH_LONG_PRESS_MS,
 };
+
+/// Active pointer drag: which widget, which pointer, where it started and where
+/// it is now. `active` turns true only after the 3 px mouse / 6 px touch
+/// threshold is crossed.
+#[derive(Clone, Copy, PartialEq)]
+struct DragState {
+    id: WidgetId,
+    pointer_id: i32,
+    start_x: f64,
+    start_y: f64,
+    x: f64,
+    y: f64,
+    touch: bool,
+    active: bool,
+    /// Lane the drag started in, for same-lane reorders where no lane
+    /// `pointerenter` fires before drop.
+    source_lane: Option<Lane>,
+}
+
+/// Delay before a press may start a drag. Grip presses and mouse presses on
+/// the panel head start at zero; touch presses on the head wait out the
+/// long-press gate.
+fn drag_start_delay_ms(from_head: bool, pointer_type: &str) -> u64 {
+    if drag_start_allowed(from_head, pointer_type, 0) {
+        0
+    } else {
+        HEAD_TOUCH_LONG_PRESS_MS
+    }
+}
+
+fn capture_pointer(pointer_id: i32) {
+    pointer_capture("setPointerCapture", pointer_id);
+}
+
+fn release_pointer(pointer_id: i32) {
+    pointer_capture("releasePointerCapture", pointer_id);
+}
+
+fn pointer_capture(method: &'static str, pointer_id: i32) {
+    let script = format!(
+        "try {{ const board = document.querySelector('section.overview'); \
+         if (board) board.{method}({pointer_id}); }} catch (error) {{}}"
+    );
+    spawn(async move {
+        let _ = dioxus::document::eval(&script).await;
+    });
+}
+
+/// Pointer drag controller owned by the Overview board. Grip presses start
+/// immediately; panel-head touch presses wait for the long-press timer.
+#[derive(Clone, Copy, PartialEq)]
+struct DragCtx {
+    state: Signal<Option<DragState>>,
+    drop_lane: Signal<Option<Lane>>,
+    drop_before: Signal<Option<WidgetId>>,
+    hold: Signal<u64>,
+    enabled: bool,
+}
+
+impl DragCtx {
+    fn is_active(self, id: WidgetId) -> bool {
+        let state = self.state.read();
+        (*state)
+            .map(|state| state.id == id && state.active)
+            .unwrap_or(false)
+    }
+
+    fn next_hold(mut self) -> u64 {
+        let token = (*self.hold.peek()).wrapping_add(1);
+        self.hold.set(token);
+        token
+    }
+
+    fn begin(self, id: WidgetId, evt: PointerEvent, from_head: bool, source_lane: Option<Lane>) {
+        if !self.enabled {
+            return;
+        }
+        let point = evt.client_coordinates();
+        let pointer_type = evt.pointer_type();
+        let pointer_id = evt.pointer_id();
+        let touch = pointer_type.eq_ignore_ascii_case("touch");
+        let delay_ms = drag_start_delay_ms(from_head, &pointer_type);
+        let token = self.next_hold();
+        capture_pointer(pointer_id);
+        if delay_ms == 0 {
+            self.start(id, pointer_id, point.x, point.y, touch, source_lane);
+            return;
+        }
+        let drag = self;
+        spawn(async move {
+            let script = format!("new Promise((done) => setTimeout(done, {delay_ms}))");
+            let _ = dioxus::document::eval(&script).await;
+            if *drag.hold.peek() != token {
+                return;
+            }
+            if !drag_start_allowed(from_head, &pointer_type, HEAD_TOUCH_LONG_PRESS_MS) {
+                return;
+            }
+            drag.start(id, pointer_id, point.x, point.y, touch, source_lane);
+        });
+    }
+
+    fn start(
+        mut self,
+        id: WidgetId,
+        pointer_id: i32,
+        x: f64,
+        y: f64,
+        touch: bool,
+        source_lane: Option<Lane>,
+    ) {
+        self.state.set(Some(DragState {
+            id,
+            pointer_id,
+            start_x: x,
+            start_y: y,
+            x,
+            y,
+            touch,
+            active: false,
+            source_lane,
+        }));
+        self.drop_lane.set(None);
+        self.drop_before.set(None);
+    }
+
+    fn moved(mut self, evt: &PointerEvent) {
+        let Some(mut current) = *self.state.read() else {
+            return;
+        };
+        if current.pointer_id != evt.pointer_id() {
+            return;
+        }
+        let point = evt.client_coordinates();
+        current.x = point.x;
+        current.y = point.y;
+        if !current.active {
+            current.active = drag_moved(
+                current.start_x,
+                current.start_y,
+                point.x,
+                point.y,
+                if current.touch { "touch" } else { "mouse" },
+            );
+        }
+        self.state.set(Some(current));
+    }
+
+    fn finish(mut self) -> Option<(WidgetId, Lane, Option<WidgetId>)> {
+        let current = *self.state.read();
+        let lane = *self.drop_lane.read();
+        let before = *self.drop_before.read();
+        self.next_hold();
+        self.state.set(None);
+        self.drop_lane.set(None);
+        self.drop_before.set(None);
+        drop_outcome(current, lane, before)
+    }
+
+    fn cancel(mut self) {
+        self.next_hold();
+        self.state.set(None);
+        self.drop_lane.set(None);
+        self.drop_before.set(None);
+    }
+}
+
+/// Resolves a drag that became active into its drop target. A same-lane reorder
+/// may never see a lane `pointerenter`, so it falls back to the lane the drag
+/// started in; an explicit drop lane always wins.
+fn drop_outcome(
+    current: Option<DragState>,
+    drop_lane: Option<Lane>,
+    drop_before: Option<WidgetId>,
+) -> Option<(WidgetId, Lane, Option<WidgetId>)> {
+    let current = current?;
+    if !current.active {
+        return None;
+    }
+    let lane = drop_lane.or(current.source_lane);
+    lane.map(|lane| {
+        (
+            current.id,
+            lane,
+            drop_before.filter(|other| *other != current.id),
+        )
+    })
+}
 
 #[derive(Props, Clone, PartialEq)]
 pub struct OverviewProps {
@@ -25,12 +213,47 @@ pub struct OverviewProps {
 pub fn Overview(props: OverviewProps) -> Element {
     let action = props.on_action;
     let layout = props.layout.clone();
-    let data = props.data.clone();
+    let data = props.data.clone().scoped(&props.namespaces);
     let editing = layout.editing;
     let groups = layout.groups();
+    let drag_state = use_signal(|| None::<DragState>);
+    let drop_lane = use_signal(|| None::<Lane>);
+    let drop_before = use_signal(|| None::<WidgetId>);
+    let mut metric_detail = use_signal(|| None::<String>);
+    let mut drag = DragCtx {
+        state: drag_state,
+        drop_lane,
+        drop_before,
+        hold: use_signal(|| 0_u64),
+        enabled: editing,
+    };
+    let dragging = drag_state.read().is_some();
+    let open_metric = metric_detail.read().clone();
+    let scope_label = if props.namespaces.is_empty() {
+        "Cluster".to_owned()
+    } else {
+        format!("Namespaces: {}", props.namespaces.join(", "))
+    };
 
     rsx! {
-        section { class: "overview", "aria-label": "Cluster overview",
+        section { class: if dragging { "overview is-dragging" } else { "overview" },
+            "aria-label": "Cluster overview",
+            onpointermove: move |evt: PointerEvent| drag.moved(&evt),
+            onpointerup: move |evt: PointerEvent| {
+                release_pointer(evt.pointer_id());
+                if let Some((id, lane, before)) = drag.finish() {
+                    action.call(BoardAction::Drop { id, lane, before });
+                }
+            },
+            onpointercancel: move |evt: PointerEvent| {
+                release_pointer(evt.pointer_id());
+                drag.cancel();
+            },
+            onkeydown: move |event: KeyboardEvent| {
+                if matches!(event.key(), Key::Escape) {
+                    drag.cancel();
+                }
+            },
             if !props.namespaces.is_empty() {
                 div { class: "ov-ns-note", role: "status",
                     span {
@@ -81,26 +304,47 @@ pub fn Overview(props: OverviewProps) -> Element {
                     }
                 }
             }
-            div { class: if editing { "ov-widgets editing" } else { "ov-widgets" },
+            div { class: if dragging { "ov-widgets is-dragging" } else if editing { "ov-widgets editing" } else { "ov-widgets" },
                 for group in groups {
                     match group {
                         Group::Full(id) => rsx! {
-                            {card(id, &layout, &data, editing, action)}
+                            {card(id, &layout, &data, editing, action, drag, None, metric_detail, scope_label.clone())}
+                            if drag.is_active(id) {
+                                {placeholder(id, &layout)}
+                            }
                         },
                         Group::Band { left, right } => rsx! {
                             div { class: "ov-band", "data-band": "true",
                                 for (lane, ids) in [(Lane::Left, left), (Lane::Right, right)] {
                                     div { class: "ov-lane", "data-lane": "{lane.id()}",
+                                        onpointerenter: move |_| {
+                                            if drag.state.read().is_some() {
+                                                drag.drop_lane.set(Some(lane));
+                                            }
+                                        },
                                         for id in ids {
-                                            {card(id, &layout, &data, editing, action)}
+                                            {card(id, &layout, &data, editing, action, drag, Some(lane), metric_detail, scope_label.clone())}
+                                            if drag.is_active(id) {
+                                                {placeholder(id, &layout)}
+                                            }
                                         }
-                                        div { class: "ov-lane-end", "aria-hidden": "true" }
+                                        div { class: "ov-lane-end", "aria-hidden": "true",
+                                            onpointerenter: move |_| {
+                                                if drag.state.read().is_some() {
+                                                    drag.drop_lane.set(Some(lane));
+                                                    drag.drop_before.set(None);
+                                                }
+                                            },
+                                        }
                                     }
                                 }
                             }
                         },
                     }
                 }
+            }
+            if let Some(metric) = open_metric {
+                {metric_pane(metric, &data, scope_label.clone(), EventHandler::new(move |_: ()| metric_detail.set(None)))}
             }
             if editing {
                 div { class: "ov-tray",
@@ -133,25 +377,74 @@ pub fn Overview(props: OverviewProps) -> Element {
 }
 
 /// One card: grip, edit bar and widget body.
+#[allow(clippy::too_many_arguments)]
 fn card(
     id: WidgetId,
     layout: &OverviewLayout,
     data: &OverviewData,
     editing: bool,
     action: EventHandler<BoardAction>,
+    mut drag: DragCtx,
+    lane: Option<Lane>,
+    metric_detail: Signal<Option<String>>,
+    scope: String,
 ) -> Element {
     let size = layout.size(id);
+    let drag_state = *drag.state.read();
+    let active = drag_state
+        .map(|state| state.id == id && state.active)
+        .unwrap_or(false);
+    let style = match drag_state {
+        Some(state) if active => format!(
+            "left:{:.0}px;top:{:.0}px;width:{}px",
+            state.x,
+            state.y,
+            if size == Size::Full { 560 } else { 360 }
+        ),
+        _ => String::new(),
+    };
+    let class = match (size, active) {
+        (Size::Full, true) => "ov-w full dragging",
+        (Size::Full, false) => "ov-w full",
+        (Size::Half, true) => "ov-w half dragging",
+        (Size::Half, false) => "ov-w half",
+    };
     rsx! {
         section {
-            class: if size == Size::Full { "ov-w full" } else { "ov-w half" },
+            class: "{class}",
+            style: "{style}",
             "data-w": "{id.id()}",
             "data-pref": "{size.id()}",
+            onpointerenter: move |_| {
+                if (*drag.state.read())
+                    .map(|state| state.active && state.id != id)
+                    .unwrap_or(false)
+                {
+                    drag.drop_before.set(Some(id));
+                }
+            },
             button {
                 r#type: "button",
                 class: "ov-grip",
                 "data-grip": "{id.id()}",
                 "aria-label": "Reorder {id.title()}. Arrow keys move it.",
                 title: "Drag to reorder",
+                onpointerdown: move |evt: PointerEvent| drag.begin(id, evt, false, lane),
+                onkeydown: move |event: KeyboardEvent| {
+                    if !editing {
+                        return;
+                    }
+                    let move_action = match event.key() {
+                        Key::ArrowUp => Some(BoardAction::Move { id, delta: -1 }),
+                        Key::ArrowDown => Some(BoardAction::Move { id, delta: 1 }),
+                        Key::ArrowLeft | Key::ArrowRight => Some(BoardAction::SwapLane(id)),
+                        _ => None,
+                    };
+                    if let Some(next) = move_action {
+                        event.prevent_default();
+                        action.call(next);
+                    }
+                },
                 svg { view_box: "0 0 10 18", "aria-hidden": "true",
                     g { fill: "currentColor",
                         circle { cx: "2.5", cy: "3", r: "1.3" }
@@ -217,58 +510,64 @@ fn card(
                         }
                     }
                 }
-                {body(id, data, layout.threshold, action)}
+                {body(id, data, layout.threshold, action, drag, lane, metric_detail, scope.clone())}
             }
         }
     }
 }
 
-/// The mockup draws the usage panel as gauges over a chart grid; the same two windows the
-/// gauges drill into are plotted here, so a spike is visible before clicking through.
-fn usage_charts(metrics: &MetricsView) -> Element {
-    let cards = [
-        ("CPU", "var(--accent)", metrics.cpu.clone()),
-        ("Memory", "var(--violet)", metrics.mem.clone()),
-    ];
+/// Dashed footprint that holds the dragged card's slot while it is lifted.
+fn placeholder(id: WidgetId, layout: &OverviewLayout) -> Element {
+    let class = match layout.size(id) {
+        Size::Full => "ov-w full ov-ph",
+        Size::Half => "ov-w half ov-ph",
+    };
     rsx! {
-        div { class: "chart-grid", "data-od-id": "usage-trends",
-            for (label, colour, window) in cards {
-                WorkloadChart {
-                    title: "{label}",
-                    sub: String::new(),
-                    series: vec![WorkloadSeries::new(label, colour, window)],
-                    source: metrics.source,
-                    threshold: metrics.threshold,
-                    visible: true,
-                }
-            }
+        div {
+            class: "{class}",
+            "data-ph": "{id.id()}",
+            "aria-hidden": "true",
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn body(
     id: WidgetId,
     data: &OverviewData,
     threshold: u32,
     action: EventHandler<BoardAction>,
+    drag: DragCtx,
+    lane: Option<Lane>,
+    metric_detail: Signal<Option<String>>,
+    scope: String,
 ) -> Element {
     match id {
-        WidgetId::Attention => attention(data, action),
-        WidgetId::Usage => usage(data, action),
-        WidgetId::Problems => problems(data, action),
-        WidgetId::Restarts => restarts(data, threshold, action),
-        WidgetId::Capacity => capacity(data),
-        WidgetId::Nodes => nodes(data, action),
-        WidgetId::Health => health(data, action),
-        WidgetId::Events => events(data, action),
+        WidgetId::Attention => attention(data, threshold, action, drag, lane),
+        WidgetId::Usage => usage(data, action, metric_detail, scope, drag, lane),
+        WidgetId::Problems => problems(data, action, drag, lane),
+        WidgetId::Restarts => restarts(data, threshold, action, drag, lane),
+        WidgetId::Capacity => capacity(data, drag, lane),
+        WidgetId::Nodes => nodes(data, action, drag, lane),
+        WidgetId::Health => health(data, action, drag, lane),
+        WidgetId::Events => events(data, action, drag, lane),
     }
 }
 
-fn panel(id: WidgetId, head: Option<Element>, body: Element) -> Element {
+fn panel(
+    id: WidgetId,
+    head: Option<Element>,
+    body: Element,
+    drag: DragCtx,
+    lane: Option<Lane>,
+) -> Element {
     rsx! {
         div { class: "panel", "data-od-id": "overview-{id.id()}",
             div { class: "panel-head",
-                h3 { "{id.title()}" }
+                h3 {
+                    onpointerdown: move |evt: PointerEvent| drag.begin(id, evt, true, lane),
+                    "{id.title()}"
+                }
                 {head}
             }
             {body}
@@ -285,30 +584,38 @@ fn all_clear(message: &str) -> Element {
     }
 }
 
-fn attention(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
-    let att: Attention = data.attention(3);
+fn attention(
+    data: &OverviewData,
+    threshold: u32,
+    action: EventHandler<BoardAction>,
+    drag: DragCtx,
+    lane: Option<Lane>,
+) -> Element {
+    let att: Attention = data.attention(threshold);
+    let restart_label = format!("Restarts ≥ {threshold}");
+    let restart_filter = format!("restarts:{threshold}");
     rsx! {
         {panel(
             WidgetId::Attention,
             None,
             rsx! {
                 div { class: "att-grid",
-                    {tile(att.failing, "Failing pods", "danger", "failing", action)}
-                    {tile(att.pending, "Pending pods", "warn", "pending", action)}
-                    {tile(att.restarts, "Restarts ≥ 3", "warn", "restarts", action)}
-                    {tile(att.degraded, "Degraded workloads", "danger", "degraded", action)}
-                    {tile(att.nodes, "Nodes not ready", "warn", "nodes", action)}
-                    {tile(att.warnings, "Warning events", "warn", "warnings", action)}
+                    {tile(att.failing, "Failing pods", "danger", "failing", "Failing", "failing", "pods", action)}
+                    {tile(att.pending, "Pending pods", "warn", "pending", "Pending", "pending", "pods", action)}
+                    {tile(att.restarts, &restart_label, "warn", "restarts", &restart_label, &restart_filter, "pods", action)}
+                    {tile(att.degraded, "Degraded workloads", "danger", "degraded", "Degraded", "degraded", "deployments", action)}
+                    {tile(att.nodes, "Nodes not ready", "warn", "nodes", "Not ready", "not-ready", "nodes", action)}
+                    {tile(att.warnings, "Warning events", "warn", "warnings", "Warnings", "Warning", "events", action)}
                 }
             },
+            drag,
+            lane,
         )}
     }
 }
 
 /// Maps an attention tile's key to the catalogue kind its rows live under.
-///
-/// Tiles keep their short display keys (`data-act`), but `OpenKind` must name a
-/// real served kind so the shell resolves a route instead of an attention key.
+#[cfg(test)]
 fn attention_kind(act: &str) -> Option<&'static str> {
     match act {
         "failing" | "pending" | "restarts" | "problems-all" => Some("pods"),
@@ -319,27 +626,38 @@ fn attention_kind(act: &str) -> Option<&'static str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tile(
     count: usize,
-    label: &'static str,
-    tone: &'static str,
+    label: &str,
+    tone: &str,
     act: &'static str,
+    chip: &str,
+    predicate: &str,
+    kind: &'static str,
     action: EventHandler<BoardAction>,
 ) -> Element {
     let class = if count == 0 {
-        "att-tile ok".to_string()
+        "att-tile ok".to_owned()
     } else {
         format!("att-tile {tone}")
     };
+    let label = label.to_owned();
+    let chip = chip.to_owned();
+    let predicate = predicate.to_owned();
+    let key = predicate.clone();
     rsx! {
         button {
             r#type: "button",
             class: "{class}",
             "data-act": "{act}",
+            "data-filter": "{predicate}",
             onclick: move |_| {
-                if let Some(kind) = attention_kind(act) {
-                    action.call(BoardAction::OpenKind(kind))
-                }
+                action.call(BoardAction::OpenFiltered {
+                    kind,
+                    filter: key.clone(),
+                    label: chip.clone(),
+                })
             },
             span { class: "att-n", "{count}" }
             span { class: "att-l", "{label}" }
@@ -347,141 +665,262 @@ fn tile(
     }
 }
 
-fn usage(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
+fn usage(
+    data: &OverviewData,
+    _action: EventHandler<BoardAction>,
+    metric_detail: Signal<Option<String>>,
+    scope: String,
+    drag: DragCtx,
+    lane: Option<Lane>,
+) -> Element {
     if data.pods_total == 0 {
         return panel(
             WidgetId::Usage,
             None,
             all_clear("No pods in the selected namespaces"),
+            drag,
+            lane,
         );
     }
     rsx! {
-        UsageCard { data: data.clone(), action }
+        UsageCard { data: data.clone(), metric_detail, scope, drag, lane }
     }
 }
 
-/// Chrome for the usage panel: the title toggle that expands and collapses the
-/// body on its own, an optional trailing tool, and the body itself.
-#[component]
-pub fn UsagePanelShell(
-    open: bool,
-    trailing: Element,
-    on_toggle: EventHandler<()>,
-    children: Element,
-) -> Element {
-    let state = if open { "true" } else { "false" };
-    let label = if open {
-        "Collapse usage"
-    } else {
-        "Expand usage"
+/// Range tabs on the usage panel. The identifiers are the only values the tabs
+/// carry in markup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UsageRange {
+    OneHour,
+    SixHours,
+    OneDay,
+}
+
+impl UsageRange {
+    const ALL: [UsageRange; 3] = [
+        UsageRange::OneHour,
+        UsageRange::SixHours,
+        UsageRange::OneDay,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            UsageRange::OneHour => "1h",
+            UsageRange::SixHours => "6h",
+            UsageRange::OneDay => "24h",
+        }
+    }
+}
+
+/// Why a usage card cannot honestly plot a selected range.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RangeUnavailable {
+    Source,
+    NoSamples,
+    NoTimestamps,
+}
+
+/// Select the samples a usage card may draw for `range`.
+///
+/// [`Series`] is an untimed run of readings: it records neither when each sample
+/// was taken nor how long its window spans. A 1h/6h/24h slice cannot be derived
+/// from it, so a non-empty series is unavailable for every range instead of
+/// re-plotting the same samples under three different labels.
+fn usage_window<'a>(
+    metrics: &'a MetricsView,
+    metric: &str,
+    _range: UsageRange,
+) -> Result<&'a Series, RangeUnavailable> {
+    if !metrics.source.is_available() {
+        return Err(RangeUnavailable::Source);
+    }
+    let Some(series) = metrics.series(metric) else {
+        return Err(RangeUnavailable::NoSamples);
     };
-    rsx! {
-        div { class: "panel summary-panel",
-            "data-od-id": "overview-usage",
-            "data-open": state,
-            div { class: "panel-head",
-                button {
-                    r#type: "button",
-                    class: "sum-toggle",
-                    "data-sum": "usage",
-                    "aria-expanded": state,
-                    "aria-controls": "overview-usage-body",
-                    "aria-label": "{label}",
-                    onclick: move |_| on_toggle.call(()),
-                    svg { class: "icon", "aria-hidden": "true", use { href: "#i-chevron" } }
-                    "Usage"
-                }
-                {trailing}
-            }
-            div { class: "panel-body", id: "overview-usage-body", {children} }
-        }
+    if series.is_empty() {
+        return Err(RangeUnavailable::NoSamples);
     }
+    Err(RangeUnavailable::NoTimestamps)
 }
 
-/// The usage gauges. Each one is a real `<button>`, so pointer, Enter and Space
-/// take the same path, and the label names the detail it opens.
-#[component]
-pub fn UsageGauges(
-    gauges: Vec<(&'static str, usize, &'static str)>,
-    on_open: EventHandler<&'static str>,
-) -> Element {
-    rsx! {
-        div { class: "gauge-row",
-            for (label, pct, series) in gauges {
-                button {
-                    r#type: "button",
-                    class: "meter",
-                    "data-metric": "{series}",
-                    "aria-label": "{label} usage, {pct}%. Opens the {label} detail.",
-                    onclick: move |_| on_open.call(series),
-                    span { class: "meter-head",
-                        span { "{label}" }
-                        span { class: "mono", "{pct}%" }
-                    }
-                    span { class: "meter-track", span { class: "meter-fill", style: "width:{pct}%" } }
-                }
-            }
-        }
-    }
-}
-
-/// The drill-down a gauge opens: the series level and the nodes carrying it.
-#[component]
-pub fn MetricDetail(
-    series: &'static str,
-    pct: usize,
-    contributors: Vec<(String, u8)>,
-    more: usize,
-    on_back: EventHandler<()>,
-    /// Source and window the chart under the reading draws from.
-    #[props(default)]
+/// The four clickable usage chart cards. Gauges and the inline drill-down are
+/// gone: a card opens the metric-detail side pane and Overview stays behind it.
+#[derive(Props, Clone, PartialEq)]
+struct UsageChartsProps {
     metrics: MetricsView,
-    /// Band the chart marks and the reading is judged by.
-    #[props(default)]
-    threshold: Threshold,
+    range: UsageRange,
+    scope: String,
+    metric_detail: Signal<Option<String>>,
+}
+
+#[component]
+fn UsageCharts(props: UsageChartsProps) -> Element {
+    let metrics = props.metrics;
+    let range = props.range;
+    let scope = props.scope;
+    let mut metric_detail = props.metric_detail;
+    let cards = [
+        ("cpu", "CPU", "var(--accent)"),
+        ("mem", "Memory", "var(--violet)"),
+        ("net", "Network", "var(--success)"),
+        ("disk", "Filesystem I/O", "var(--warn)"),
+    ];
+    let range_id = range.id();
+    rsx! {
+        div { class: "chart-grid", "data-od-id": "usage-trends", "data-range": "{range_id}",
+            for (key, label, colour) in cards {
+                {
+                    let on_open = EventHandler::new(move |metric: String| metric_detail.set(Some(metric)));
+                    match usage_window(&metrics, key, range) {
+                        Ok(window) => {
+                            let series = vec![WorkloadSeries::new(label, colour, window.clone())];
+                            rsx! {
+                                WorkloadChart {
+                                    title: label,
+                                    sub: format!("{range_id} window"),
+                                    series,
+                                    source: metrics.source,
+                                    threshold: metrics.threshold,
+                                    visible: true,
+                                    metric: key.to_owned(),
+                                    scope: scope.clone(),
+                                    on_open: Some(on_open),
+                                }
+                            }
+                        }
+                        Err(RangeUnavailable::NoTimestamps) => {
+                            let on_click = on_open;
+                            let on_key = on_open;
+                            let click_key = key.to_owned();
+                            let keyboard_key = key.to_owned();
+                            rsx! {
+                                figure {
+                                    class: "chart-card clickable",
+                                    "data-od-id": "workload-chart",
+                                    "data-state": "unavailable",
+                                    "data-visible": "true",
+                                    "data-source": metrics.source.id(),
+                                    "data-threshold": "{metrics.threshold.warn}",
+                                    "data-metric": "{key}",
+                                    "data-scope": "{scope}",
+                                    "data-range": "{range_id}",
+                                    "data-unavailable": "timestamps",
+                                    role: "button",
+                                    tabindex: "0",
+                                    onclick: move |_| on_click.call(click_key.clone()),
+                                    onkeydown: move |event: KeyboardEvent| {
+                                        let activates = match event.key() {
+                                            Key::Enter => true,
+                                            Key::Character(ref text) => crate::table::key_opens_row(text),
+                                            _ => false,
+                                        };
+                                        if activates {
+                                            event.prevent_default();
+                                            on_key.call(keyboard_key.clone());
+                                        }
+                                    },
+                                    figcaption {
+                                        span { class: "ct", "{label}" }
+                                        span { class: "cs",
+                                            span { class: "chart-src", "data-source": metrics.source.id(), "{metrics.source.label()}" }
+                                            span { class: "chart-sub", "{range_id} unavailable" }
+                                        }
+                                    }
+                                    div { class: "chart-empty", role: "status", "data-empty": "timestamps",
+                                        span { class: "chart-empty-title", "Range unavailable" }
+                                        span { class: "chart-empty-hint", "Samples have no timestamps, so the {range_id} window cannot be selected." }
+                                    }
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            let sub = if reason == RangeUnavailable::NoSamples {
+                                format!("{range_id} unavailable")
+                            } else {
+                                format!("{range_id} window")
+                            };
+                            rsx! {
+                                WorkloadChart {
+                                    title: label,
+                                    sub,
+                                    series: Vec::new(),
+                                    source: metrics.source,
+                                    threshold: metrics.threshold,
+                                    visible: true,
+                                    metric: key.to_owned(),
+                                    scope: scope.clone(),
+                                    on_open: Some(on_open),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The metric-detail side pane: scope badge, Back, the live chart and the
+/// current reading. The full Overview stays mounted behind it.
+fn metric_pane(
+    metric: String,
+    data: &OverviewData,
+    scope: String,
+    on_back: EventHandler<()>,
 ) -> Element {
-    let label = if series == "cpu" { "CPU" } else { "Memory" };
-    let window = metrics.series(series).cloned().unwrap_or_default();
-    let colour = if series == "cpu" {
-        "var(--accent)"
+    let label = match metric.as_str() {
+        "cpu" => "CPU",
+        "mem" => "Memory",
+        "net" => "Network",
+        "disk" => "Filesystem I/O",
+        _ => "Metric",
+    };
+    let colour = match metric.as_str() {
+        "cpu" => "var(--accent)",
+        "mem" => "var(--violet)",
+        "net" => "var(--success)",
+        _ => "var(--warn)",
+    };
+    let window = data.metrics.series(&metric).cloned().unwrap_or_default();
+    let latest = window.samples().last().copied();
+    let reading = latest
+        .map(|pct| format!("{pct}%"))
+        .unwrap_or_else(|| "Unavailable".to_owned());
+    let series = if window.samples().is_empty() {
+        Vec::new()
     } else {
-        "var(--violet)"
+        vec![WorkloadSeries::new(label, colour, window)]
     };
     rsx! {
-        div { class: "metric-detail", "data-metric": "{series}",
+        aside {
+            class: "metric-detail metric-pane",
+            "data-metric": "{metric}",
+            "aria-label": "{label} detail",
+            style: "position:fixed;right:0;top:0;bottom:0;width:min(440px,100vw);overflow:auto;z-index:20;background:var(--panel);border-left:1px solid var(--line);padding:20px;",
             div { class: "metric-detail-head",
                 button {
                     r#type: "button",
                     class: "metric-back",
-                    "aria-label": "Back to usage",
+                    "data-act": "metric-back",
+                    "aria-label": "Back",
                     onclick: move |_| on_back.call(()),
                     svg { class: "icon", "aria-hidden": "true", use { href: "#i-chevron" } }
+                    "Back"
                 }
-                h4 { "{label} usage" }
-                span { class: "mono metric-detail-val", "{pct}%" }
+                h4 { "{label}" }
+                span { class: "pill", "data-scope-badge": "true", "{scope}" }
+                span { class: "mono metric-detail-val", "{reading}" }
             }
-            WorkloadChart {
-                title: "{label} over the last minute",
-                sub: String::new(),
-                series: vec![WorkloadSeries::new(label, colour, window)],
-                source: metrics.source,
-                threshold,
-                visible: true,
-            }
-            if contributors.is_empty() {
-                div { class: "empty-hint", "No node samples yet" }
+            if series.is_empty() {
+                div { class: "empty-hint", "No samples from the metrics source" }
             } else {
-                div { class: "insp-eyebrow", "By node" }
-                dl { class: "kv-list",
-                    for (name, value) in contributors {
-                        div { class: "kv-row",
-                            dt { "{name}" }
-                            dd { class: "mono", "{value}%" }
-                        }
-                    }
-                }
-                if more > 0 {
-                    div { class: "empty-hint", "and {more} more" }
+                WorkloadChart {
+                    title: "{label}",
+                    sub: String::new(),
+                    series,
+                    source: data.metrics.source,
+                    threshold: data.metrics.threshold,
+                    visible: true,
                 }
             }
         }
@@ -491,88 +930,54 @@ pub fn MetricDetail(
 #[derive(Props, Clone, PartialEq)]
 struct UsageCardProps {
     data: OverviewData,
-    action: EventHandler<BoardAction>,
+    metric_detail: Signal<Option<String>>,
+    scope: String,
+    drag: DragCtx,
+    lane: Option<Lane>,
 }
 
-/// The usage panel. Panel state lives in [`UsagePanel`], which the workload
-/// tree never reads: collapsing this panel cannot fold the list, and folding
-/// the list cannot collapse this panel.
+/// The usage panel is always open. Its 1h/6h/24h range chips and four chart
+/// cards replace the old collapse toggle, gauges and "View all" link.
 #[component]
 fn UsageCard(props: UsageCardProps) -> Element {
     let data = props.data;
-    let action = props.action;
-    let mut panel_state = use_signal(UsagePanel::default);
-    let cpu = data.counts.get("cpu_pct").copied().unwrap_or(0);
-    let mem = data.counts.get("mem_pct").copied().unwrap_or(0);
-    let (open, detail) = {
-        let panel = panel_state.read();
-        let detail = if panel.shows_detail() {
-            panel.metric()
-        } else {
-            None
-        };
-        (panel.is_open(), detail)
-    };
-    let mut contributors = Vec::new();
-    let mut more = 0;
-    if let Some(series) = detail {
-        let mut rows: Vec<(String, u8)> = data
-            .nodes
-            .iter()
-            .map(|node| {
-                let value = if series == "cpu" {
-                    node.cpu_pct
-                } else {
-                    node.mem_pct
-                };
-                (node.name.clone(), value)
-            })
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        more = rows.len().saturating_sub(5);
-        rows.truncate(5);
-        contributors = rows;
-    }
-    let body = match detail {
-        Some(series) => rsx! {
-            MetricDetail {
-                series,
-                pct: if series == "cpu" { cpu } else { mem },
-                contributors,
-                more,
-                on_back: move |_| panel_state.write().close_metric(),
-                metrics: data.metrics.clone(),
-                threshold: data.metrics.threshold,
-            }
-        },
-        None => rsx! {
-            UsageGauges {
-                gauges: vec![("CPU", cpu, "cpu"), ("Memory", mem, "mem")],
-                on_open: move |series| panel_state.write().open_metric(series),
-            }
-            {usage_charts(&data.metrics)}
-        },
-    };
+    let metric_detail = props.metric_detail;
+    let scope = props.scope;
+    let drag = props.drag;
+    let lane = props.lane;
+    let mut range = use_signal(|| UsageRange::OneHour);
+    let current = *range.read();
     rsx! {
-        UsagePanelShell {
-            open,
-            trailing: rsx! {
-                button {
-                    r#type: "button",
-                    class: "link-back",
-                    "data-act": "usage-all",
-                    onclick: move |_| action.call(BoardAction::OpenKind("nodes")),
-                    "View all"
-                    svg { class: "icon", "aria-hidden": "true", use { href: "#i-arrow" } }
+        {panel(
+            WidgetId::Usage,
+            None,
+            rsx! {
+                div { class: "chip-row usage-ranges", role: "group", "aria-label": "Usage range",
+                    for value in UsageRange::ALL {
+                        button {
+                            r#type: "button",
+                            class: if current == value { "chip active" } else { "chip" },
+                            "data-range": "{value.id()}",
+                            "aria-pressed": if current == value { "true" } else { "false" },
+                            onclick: move |_| range.set(value),
+                            "{value.id()}"
+                        }
+                    }
                 }
+                UsageCharts { metrics: data.metrics.clone(), range: current, scope: scope.clone(), metric_detail }
             },
-            on_toggle: move |_| panel_state.write().toggle(),
-            {body}
-        }
+            drag,
+            lane,
+        )}
     }
 }
 
-fn problems(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
+fn problems(
+    data: &OverviewData,
+    action: EventHandler<BoardAction>,
+    drag: DragCtx,
+    lane: Option<Lane>,
+) -> Element {
     let rows = data.problems.clone();
     let head = (!rows.is_empty()).then(|| {
         rsx! {
@@ -580,7 +985,11 @@ fn problems(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                 r#type: "button",
                 class: "link-back",
                 "data-act": "problems-all",
-                onclick: move |_| action.call(BoardAction::OpenKind("pods")),
+                onclick: move |_| action.call(BoardAction::OpenFiltered {
+                    kind: "pods",
+                    filter: "problems-all".to_owned(),
+                    label: "Not running".to_owned(),
+                }),
                 "View all "
                 svg { class: "icon", use { href: "#i-arrow" } }
             }
@@ -591,6 +1000,8 @@ fn problems(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
             WidgetId::Problems,
             None,
             all_clear("No pending or failing pods"),
+            drag,
+            lane,
         );
     }
     rsx! {
@@ -613,12 +1024,25 @@ fn problems(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                     }
                 }
             },
+            drag,
+            lane,
         )}
     }
 }
 
-fn restarts(data: &OverviewData, threshold: u32, action: EventHandler<BoardAction>) -> Element {
-    let rows = data.restarts.clone();
+fn restarts(
+    data: &OverviewData,
+    threshold: u32,
+    action: EventHandler<BoardAction>,
+    drag: DragCtx,
+    lane: Option<Lane>,
+) -> Element {
+    let rows: Vec<_> = data
+        .restarts
+        .iter()
+        .filter(|row| row.restarts >= threshold)
+        .cloned()
+        .collect();
     let max = rows.first().map(|r| r.restarts).unwrap_or(1).max(1);
     let head = Some(rsx! {
         label { class: "thr",
@@ -641,7 +1065,9 @@ fn restarts(data: &OverviewData, threshold: u32, action: EventHandler<BoardActio
         return panel(
             WidgetId::Restarts,
             head,
-            all_clear("No pod has restarted that often"),
+            all_clear(&format!("No pod has restarted {threshold} times or more")),
+            drag,
+            lane,
         );
     }
     rsx! {
@@ -670,11 +1096,13 @@ fn restarts(data: &OverviewData, threshold: u32, action: EventHandler<BoardActio
                     }
                 }
             },
+            drag,
+            lane,
         )}
     }
 }
 
-fn capacity(data: &OverviewData) -> Element {
+fn capacity(data: &OverviewData, drag: DragCtx, lane: Option<Lane>) -> Element {
     rsx! {
         {panel(
             WidgetId::Capacity,
@@ -696,11 +1124,18 @@ fn capacity(data: &OverviewData) -> Element {
                     }
                 }
             },
+            drag,
+            lane,
         )}
     }
 }
 
-fn nodes(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
+fn nodes(
+    data: &OverviewData,
+    action: EventHandler<BoardAction>,
+    drag: DragCtx,
+    lane: Option<Lane>,
+) -> Element {
     let head = Some(rsx! { span { class: "muted-note", "CPU · Memory" } });
     rsx! {
         {panel(
@@ -715,15 +1150,23 @@ fn nodes(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                             "data-goto": "{node.id}",
                             onclick: move |_| action.call(BoardAction::Goto(node.id.clone())),
                             span { class: "mono", "{node.name}" }
-                            span { class: "hbar",
-                                span { class: "track",
-                                    span { class: "fill", style: "width:{node.cpu_pct}%" }
+                            if let Some(pct) = node.cpu_pct {
+                                span { class: "hbar", "data-metric": "cpu",
+                                    span { class: "track",
+                                        span { class: "fill", style: "width:{pct}%" }
+                                    }
                                 }
+                            } else {
+                                span { class: "muted-note", "data-unavailable": "cpu", "CPU —" }
                             }
-                            span { class: "hbar",
-                                span { class: "track",
-                                    span { class: "fill violet", style: "width:{node.mem_pct}%" }
+                            if let Some(pct) = node.mem_pct {
+                                span { class: "hbar", "data-metric": "memory",
+                                    span { class: "track",
+                                        span { class: "fill violet", style: "width:{pct}%" }
+                                    }
                                 }
+                            } else {
+                                span { class: "muted-note", "data-unavailable": "memory", "Memory —" }
                             }
                             span {
                                 class: if node.degraded { "pill warn" } else { "pill success" },
@@ -733,13 +1176,25 @@ fn nodes(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                     }
                 }
             },
+            drag,
+            lane,
         )}
     }
 }
 
-fn health(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
+fn health(
+    data: &OverviewData,
+    action: EventHandler<BoardAction>,
+    drag: DragCtx,
+    lane: Option<Lane>,
+) -> Element {
     let total: usize = data.pods_by_status.iter().map(|(_, n)| *n).sum();
-    let top = data.namespaces.first().map(|(_, n)| *n).unwrap_or(1).max(1);
+    let ranking = data.namespace_ranking();
+    let top = ranking
+        .first()
+        .map(|(_, cpu)| *cpu)
+        .unwrap_or(1.0)
+        .max(f64::MIN_POSITIVE);
     rsx! {
         {panel(
             WidgetId::Health,
@@ -766,22 +1221,28 @@ fn health(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                         }
                     }
                     div { class: "inspector-eyebrow", style: "margin-top:18px", "Top namespaces by CPU" }
-                    div { class: "rank-list", style: "margin-top:0",
-                        for (ns, count) in data.namespaces.clone() {
-                            {
-                                let href = namespace_pods_path(&ns);
-                                rsx! {
-                                    button {
-                                        r#type: "button",
-                                        class: "rank-row",
-                                        "data-ns-open": "{ns}",
-                                        onclick: move |_| action.call(BoardAction::Goto(href.clone())),
-                                        span { class: "mono", "{ns}" }
-                                        span { class: "hbar",
-                                            span { class: "track",
-                                                span {
-                                                    class: "fill",
-                                                    style: "width:{(count as f32 / top as f32 * 100.0).max(4.0):.0}%",
+                    if ranking.is_empty() {
+                        div { class: "empty-hint", "No CPU samples yet" }
+                    } else {
+                        div { class: "rank-list", style: "margin-top:0",
+                            for (ns, cpu) in ranking {
+                                {
+                                    let href = namespace_pods_path(&ns);
+                                    let pct = ((cpu / top) * 100.0).max(4.0);
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "rank-row",
+                                            "data-ns-open": "{ns}",
+                                            "data-cpu": "{cpu:.3}",
+                                            onclick: move |_| action.call(BoardAction::Goto(href.clone())),
+                                            span { class: "mono", "{ns}" }
+                                            span { class: "hbar",
+                                                span { class: "track",
+                                                    span {
+                                                        class: "fill",
+                                                        style: "width:{pct:.0}%",
+                                                    }
                                                 }
                                             }
                                         }
@@ -792,6 +1253,8 @@ fn health(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
                     }
                 }
             },
+            drag,
+            lane,
         )}
     }
 }
@@ -816,9 +1279,14 @@ fn namespace_pods_path(namespace: &str) -> String {
     format!("/workloads/pods?namespace={encoded}")
 }
 
-fn events(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
+fn events(
+    data: &OverviewData,
+    action: EventHandler<BoardAction>,
+    drag: DragCtx,
+    lane: Option<Lane>,
+) -> Element {
     rsx! {
-        EventsWidget { events: data.events.clone(), action }
+        EventsWidget { events: data.events.clone(), action, drag, lane }
     }
 }
 
@@ -826,11 +1294,15 @@ fn events(data: &OverviewData, action: EventHandler<BoardAction>) -> Element {
 struct EventsWidgetProps {
     events: Vec<EventRow>,
     action: EventHandler<BoardAction>,
+    drag: DragCtx,
+    lane: Option<Lane>,
 }
 
 #[component]
 fn EventsWidget(props: EventsWidgetProps) -> Element {
     let action = props.action;
+    let drag = props.drag;
+    let lane = props.lane;
     let mut filter = use_signal(|| EventFilter::All);
     let current = filter();
     let head = Some(rsx! {
@@ -862,7 +1334,13 @@ fn EventsWidget(props: EventsWidgetProps) -> Element {
         }
     });
     if props.events.is_empty() {
-        return panel(WidgetId::Events, head, all_clear("No events yet"));
+        return panel(
+            WidgetId::Events,
+            head,
+            all_clear("No events yet"),
+            drag,
+            lane,
+        );
     }
     let visible: Vec<EventRow> = props
         .events
@@ -871,7 +1349,13 @@ fn EventsWidget(props: EventsWidgetProps) -> Element {
         .cloned()
         .collect();
     if visible.is_empty() {
-        return panel(WidgetId::Events, head, all_clear("No warning events"));
+        return panel(
+            WidgetId::Events,
+            head,
+            all_clear("No warning events"),
+            drag,
+            lane,
+        );
     }
     rsx! {
         {panel(
@@ -886,6 +1370,8 @@ fn EventsWidget(props: EventsWidgetProps) -> Element {
                     }
                 }
             },
+            drag,
+            lane,
         )}
     }
 }
@@ -1008,7 +1494,7 @@ mod tests {
                 event(Some("pod/prod/api-2"), "Warning"),
                 event(None, "Normal"),
             ],
-            namespaces: vec![("prod".to_owned(), 2)],
+            namespaces: vec![("prod".to_owned(), 2.0)],
             ..OverviewData::default()
         };
         let html = render(data);
@@ -1018,5 +1504,138 @@ mod tests {
         assert!(html.contains("data-goto=\"pod/prod/api-2\""), "{html}");
         assert!(!html.contains("data-goto=\"\""), "{html}");
         assert!(html.contains("data-ns-open=\"prod\""), "{html}");
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct UsageChartsHarnessProps {
+        metrics: MetricsView,
+        range: UsageRange,
+    }
+
+    #[allow(non_snake_case)]
+    fn UsageChartsHarness(props: UsageChartsHarnessProps) -> Element {
+        let metric_detail = use_signal(|| None::<String>);
+        rsx! {
+            UsageCharts {
+                metrics: props.metrics.clone(),
+                range: props.range,
+                scope: "Cluster".to_owned(),
+                metric_detail,
+            }
+        }
+    }
+
+    fn render_usage(metrics: MetricsView, range: UsageRange) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            UsageChartsHarness,
+            UsageChartsHarnessProps { metrics, range },
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn usage_range_selection_changes_the_unavailable_state_instead_of_replotting_untimed_samples() {
+        use crate::metrics::MetricSource;
+
+        let metrics = MetricsView {
+            source: MetricSource::MetricsServer,
+            cpu: Series::with_samples([10, 20, 30]),
+            ..MetricsView::default()
+        };
+        let mut rendered = Vec::new();
+        for range in UsageRange::ALL {
+            let html = render_usage(metrics.clone(), range);
+            assert!(
+                !html.contains("class=\"line\""),
+                "untimed samples must not be plotted as a {} window: {html}",
+                range.id()
+            );
+            assert!(
+                html.contains(&format!("data-range=\"{}\"", range.id())),
+                "{html}"
+            );
+            assert!(
+                html.contains(&format!(
+                    "Samples have no timestamps, so the {} window cannot be selected.",
+                    range.id()
+                )),
+                "{html}"
+            );
+            assert!(html.contains("data-unavailable=\"timestamps\""), "{html}");
+            rendered.push(html);
+        }
+        assert_ne!(rendered[0], rendered[1]);
+        assert_ne!(rendered[1], rendered[2]);
+    }
+
+    #[test]
+    fn usage_window_names_the_honest_reason_a_range_is_unavailable() {
+        use crate::metrics::MetricSource;
+
+        let mut metrics = MetricsView {
+            source: MetricSource::MetricsServer,
+            ..MetricsView::default()
+        };
+        assert_eq!(
+            usage_window(&metrics, "cpu", UsageRange::OneHour),
+            Err(RangeUnavailable::NoSamples)
+        );
+        metrics.cpu = Series::with_samples([10, 20]);
+        for range in UsageRange::ALL {
+            assert_eq!(
+                usage_window(&metrics, "cpu", range),
+                Err(RangeUnavailable::NoTimestamps)
+            );
+        }
+        metrics.source = MetricSource::Absent;
+        assert_eq!(
+            usage_window(&metrics, "cpu", UsageRange::OneHour),
+            Err(RangeUnavailable::Source)
+        );
+    }
+
+    #[test]
+    fn head_touch_waits_for_long_press_but_grip_and_mouse_start_immediately() {
+        assert_eq!(drag_start_delay_ms(false, "touch"), 0);
+        assert_eq!(drag_start_delay_ms(false, "mouse"), 0);
+        assert_eq!(drag_start_delay_ms(true, "mouse"), 0);
+        assert_eq!(drag_start_delay_ms(true, "touch"), HEAD_TOUCH_LONG_PRESS_MS);
+    }
+
+    #[test]
+    fn same_lane_drop_falls_back_to_the_lane_the_drag_started_in() {
+        let state = DragState {
+            id: WidgetId::Usage,
+            pointer_id: 1,
+            start_x: 0.0,
+            start_y: 0.0,
+            x: 10.0,
+            y: 0.0,
+            touch: false,
+            active: true,
+            source_lane: Some(Lane::Right),
+        };
+        assert_eq!(
+            drop_outcome(Some(state), None, None),
+            Some((WidgetId::Usage, Lane::Right, None))
+        );
+        assert_eq!(
+            drop_outcome(Some(state), None, Some(WidgetId::Usage)),
+            Some((WidgetId::Usage, Lane::Right, None))
+        );
+        assert_eq!(
+            drop_outcome(Some(state), None, Some(WidgetId::Nodes)),
+            Some((WidgetId::Usage, Lane::Right, Some(WidgetId::Nodes)))
+        );
+        assert_eq!(
+            drop_outcome(Some(state), Some(Lane::Left), None),
+            Some((WidgetId::Usage, Lane::Left, None))
+        );
+        let inactive = DragState {
+            active: false,
+            ..state
+        };
+        assert_eq!(drop_outcome(Some(inactive), None, None), None);
     }
 }
