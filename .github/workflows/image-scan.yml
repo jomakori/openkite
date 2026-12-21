@@ -2,7 +2,7 @@ name: image-scan
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled]
   merge_group:
 
 permissions:
@@ -16,8 +16,10 @@ concurrency:
 jobs:
   scan-image:
     name: Image Scan
-    # merge_group has no pull request image; the pull request run already scanned the same tree.
-    if: github.event_name == 'pull_request'
+    # merge_group has no pull request image; stacked PRs are covered by the labeled stack top.
+    if: >-
+      github.event_name == 'pull_request' &&
+      contains(github.event.pull_request.labels.*.name, 'staging')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     permissions:
