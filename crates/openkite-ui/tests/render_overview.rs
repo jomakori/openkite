@@ -409,7 +409,7 @@ fn the_usage_panel_is_always_open_with_range_tabs() {
 }
 
 #[test]
-fn the_usage_panel_renders_four_cards_without_plotting_untimed_samples_as_a_range() {
+fn the_usage_panel_plots_non_empty_untimed_samples_instead_of_range_unavailable() {
     let mut d = data();
     d.metrics.source = openkite_ui::metrics::MetricSource::MetricsServer;
     d.metrics.cpu = openkite_ui::metrics::Series::with_samples([12u8, 30, 48]);
@@ -422,19 +422,24 @@ fn the_usage_panel_renders_four_cards_without_plotting_untimed_samples_as_a_rang
     assert_eq!(band.matches("chart-card").count(), 4, "{html}");
     assert_eq!(
         band.matches("class=\"line\"").count(),
-        0,
-        "untimed samples cannot be plotted as a range window: {html}"
+        2,
+        "CPU and Memory plot the samples they have: {html}"
     );
     assert!(
-        band.contains("data-unavailable=\"timestamps\""),
-        "CPU and Memory report the missing timestamps: {html}"
+        !band.contains("Range unavailable"),
+        "non-empty samples are not a range failure: {html}"
     );
     assert!(
-        band.contains("Samples have no timestamps, so the 1h window cannot be selected."),
-        "the selected range is named in the unavailable state: {html}"
+        !band.contains("data-unavailable=\"timestamps\""),
+        "the timestamps failure state is gone: {html}"
     );
     assert!(
-        html.contains("No samples yet") || band.contains("No samples yet"),
+        !band.contains("Samples have no timestamps"),
+        "the range hint is gone: {html}"
+    );
+    assert_eq!(
+        band.matches("No samples yet").count(),
+        2,
         "empty net/disk cards say so: {html}"
     );
     assert!(
