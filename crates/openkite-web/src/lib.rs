@@ -501,8 +501,10 @@ mod server {
         } else {
             format!("{props_script}\n{page_script}\n")
         };
+        let theme_css = openkite_ui::builtin_theme_css();
+        let theme_boot = openkite_ui::theme_boot_script();
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/search.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/shell.css?v={v}\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>{title}</title>\n<style id=\"ok-theme-css\">{theme_css}</style>\n<script id=\"ok-theme-boot\">{theme_boot}</script>\n<link rel=\"stylesheet\" href=\"/styles/console.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/search.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/shell.css?v={v}\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
         )
     }
 
