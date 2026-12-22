@@ -492,6 +492,7 @@ mod server {
     ) -> String {
         let body = body_inner;
         let script_tag = assets::script_tag();
+        let preload_tags = assets::preload_tags();
         let v = openkite_ui::VERSION;
         let shell_script = crate::wire_shell::shell_script();
         let menu_script = crate::wire_menu::menu_script();
@@ -504,7 +505,7 @@ mod server {
         let theme_css = openkite_ui::builtin_theme_css();
         let theme_boot = openkite_ui::theme_boot_script();
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>{title}</title>\n<style id=\"ok-theme-css\">{theme_css}</style>\n<script id=\"ok-theme-boot\">{theme_boot}</script>\n<link rel=\"stylesheet\" href=\"/styles/console.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/search.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/shell.css?v={v}\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>{title}</title>\n{preload_tags}<style id=\"ok-theme-css\">{theme_css}</style>\n<script id=\"ok-theme-boot\">{theme_boot}</script>\n<link rel=\"stylesheet\" href=\"/styles/console.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/search.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/shell.css?v={v}\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
         )
     }
 
@@ -1006,6 +1007,45 @@ mod server {
                 .await
                 .unwrap();
             assert_eq!(missing_response.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[cfg(feature = "hydrate")]
+        #[tokio::test]
+        async fn hydrate_build_preloads_hydration_assets_in_head() {
+            let router = router(Arc::new(Live::unavailable()));
+            let page = router
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = page.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+
+            let head_start = html.find("<head>").expect("document must open <head>");
+            let head_end = html.find("</head>").expect("document must close </head>");
+            let head = &html[head_start..head_end];
+            let v = openkite_ui::VERSION;
+
+            let modulepreload =
+                format!("<link rel=\"modulepreload\" href=\"/assets/openkite.js?v={v}\">");
+            let wasm_preload = format!(
+                "<link rel=\"preload\" href=\"/assets/openkite_bg.wasm?v={v}\" as=\"fetch\" type=\"application/wasm\" crossorigin=\"anonymous\">"
+            );
+            assert!(
+                head.contains(&modulepreload),
+                "head must modulepreload the hydration JS: {head}"
+            );
+            assert!(
+                head.contains(&wasm_preload),
+                "head must preload the WASM bundle: {head}"
+            );
+            assert!(
+                head.contains("as=\"fetch\""),
+                "WASM preload must use fetch mode: {head}"
+            );
+            assert!(
+                head.contains("type=\"application/wasm\""),
+                "WASM preload must declare the wasm MIME type: {head}"
+            );
         }
 
         #[cfg(feature = "hydrate")]

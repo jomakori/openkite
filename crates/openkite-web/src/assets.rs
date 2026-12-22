@@ -58,6 +58,15 @@ pub async fn serve(
     }
 }
 
+/// Preload tags for the hydration assets, injected into `<head>`.
+#[cfg(feature = "hydrate")]
+pub fn preload_tags() -> String {
+    let v = openkite_ui::VERSION;
+    format!(
+        "<link rel=\"modulepreload\" href=\"/assets/openkite.js?v={v}\">\n<link rel=\"preload\" href=\"/assets/openkite_bg.wasm?v={v}\" as=\"fetch\" type=\"application/wasm\" crossorigin=\"anonymous\">"
+    )
+}
+
 /// `<script>` tag to inject just before `</body>` so the page hydrates: a
 /// boot module that imports the wasm-bindgen loader and calls its default
 /// export to actually run `#[wasm_bindgen(start)]` — `--target web` emits an
@@ -75,5 +84,11 @@ pub fn script_tag() -> String {
 /// with no reference to an asset route that doesn't exist.
 #[cfg(not(feature = "hydrate"))]
 pub fn script_tag() -> &'static str {
+    ""
+}
+
+/// Empty when the feature is off, so SSR-only pages preload nothing.
+#[cfg(not(feature = "hydrate"))]
+pub fn preload_tags() -> &'static str {
     ""
 }
