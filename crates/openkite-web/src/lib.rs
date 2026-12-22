@@ -228,20 +228,52 @@ mod server {
         ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG)
     }
 
-    async fn styles() -> impl IntoResponse {
-        ([(header::CONTENT_TYPE, "text/css")], CONSOLE_CSS)
+    async fn styles(
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> impl IntoResponse {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css"),
+                (header::CACHE_CONTROL, assets::cache_control(&uri)),
+            ],
+            CONSOLE_CSS,
+        )
     }
 
-    async fn chart_styles() -> impl IntoResponse {
-        ([(header::CONTENT_TYPE, "text/css")], CHARTS_CSS)
+    async fn chart_styles(
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> impl IntoResponse {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css"),
+                (header::CACHE_CONTROL, assets::cache_control(&uri)),
+            ],
+            CHARTS_CSS,
+        )
     }
 
-    async fn search_styles() -> impl IntoResponse {
-        ([(header::CONTENT_TYPE, "text/css")], SEARCH_CSS)
+    async fn search_styles(
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> impl IntoResponse {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css"),
+                (header::CACHE_CONTROL, assets::cache_control(&uri)),
+            ],
+            SEARCH_CSS,
+        )
     }
 
-    async fn shell_styles() -> impl IntoResponse {
-        ([(header::CONTENT_TYPE, "text/css")], SHELL_CSS)
+    async fn shell_styles(
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> impl IntoResponse {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css"),
+                (header::CACHE_CONTROL, assets::cache_control(&uri)),
+            ],
+            SHELL_CSS,
+        )
     }
 
     async fn overview(State(state): State<AppState>) -> impl IntoResponse {
@@ -740,6 +772,34 @@ mod server {
             let status = response.status();
             let body = response.into_body().collect().await.unwrap().to_bytes();
             (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+
+        async fn cache_control_of(uri: &str) -> (StatusCode, Option<String>) {
+            let response = router(Arc::new(Live::unavailable()))
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let value = response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            (status, value)
+        }
+
+        #[tokio::test]
+        async fn stylesheet_cache_headers_follow_the_asset_version() {
+            let (status, cache) = cache_control_of("/styles/console.css?v=test").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                cache.as_deref(),
+                Some("public, max-age=31536000, immutable")
+            );
+
+            let (status, cache) = cache_control_of("/styles/console.css").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(cache.as_deref(), Some("public, max-age=14400"));
         }
 
         #[tokio::test]

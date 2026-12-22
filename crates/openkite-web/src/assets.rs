@@ -28,6 +28,23 @@ pub fn find(path: &str) -> Option<&'static [u8]> {
         .map(|(_, bytes)| *bytes)
 }
 
+/// Cache-Control for response assets. A non-empty `v` query parameter marks
+/// the request as versioned by the HTML, so it can be cached immutably for a
+/// year; unversioned requests keep the platform's 4-hour default.
+pub fn cache_control(uri: &axum::http::Uri) -> &'static str {
+    let versioned = uri.query().is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            key == "v" && !value.is_empty()
+        })
+    });
+    if versioned {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=14400"
+    }
+}
+
 /// Content-type for a baked-in asset, inferred from its extension.
 #[cfg(feature = "hydrate")]
 pub fn content_type(path: &str) -> &'static str {
@@ -44,13 +61,17 @@ pub fn content_type(path: &str) -> &'static str {
 /// the manifest knows about with the matching content type, or 404s.
 #[cfg(feature = "hydrate")]
 pub async fn serve(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     axum::extract::Path(path): axum::extract::Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
     match find(&path) {
         Some(bytes) => (
-            [(axum::http::header::CONTENT_TYPE, content_type(&path))],
+            [
+                (axum::http::header::CONTENT_TYPE, content_type(&path)),
+                (axum::http::header::CACHE_CONTROL, cache_control(&uri)),
+            ],
             bytes,
         )
             .into_response(),
@@ -91,4 +112,34 @@ pub fn script_tag() -> &'static str {
 #[cfg(not(feature = "hydrate"))]
 pub fn preload_tags() -> &'static str {
     ""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_control;
+    use axum::http::Uri;
+
+    #[test]
+    fn versioned_asset_is_immutable() {
+        let uri: Uri = "/assets/openkite.js?v=0.0.0-pr.418+abc".parse().unwrap();
+        assert_eq!(cache_control(&uri), "public, max-age=31536000, immutable");
+    }
+
+    #[test]
+    fn empty_version_keeps_default_cache() {
+        let uri: Uri = "/assets/openkite.js?v=".parse().unwrap();
+        assert_eq!(cache_control(&uri), "public, max-age=14400");
+    }
+
+    #[test]
+    fn unversioned_asset_keeps_default_cache() {
+        let uri: Uri = "/assets/openkite.js".parse().unwrap();
+        assert_eq!(cache_control(&uri), "public, max-age=14400");
+    }
+
+    #[test]
+    fn unrelated_query_keeps_default_cache() {
+        let uri: Uri = "/assets/openkite.js?x=1".parse().unwrap();
+        assert_eq!(cache_control(&uri), "public, max-age=14400");
+    }
 }
