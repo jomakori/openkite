@@ -119,7 +119,20 @@ pub fn TableView(props: TableViewProps) -> Element {
         }
         initial
     });
-    let mut inspector = use_signal(InspectorState::default);
+    let initial_range = openkite_ui::preferred_range();
+    let mut inspector = use_signal(move || InspectorState {
+        range: initial_range,
+        ..Default::default()
+    });
+    // Settings changes the default window without a reload; apply it while no
+    // object is open so the next selection starts at the chosen range.
+    use_effect(move || {
+        let preferred = openkite_ui::preferred_range();
+        let mut next = inspector();
+        if next.open.is_none() && next.set_range(preferred) {
+            inspector.set(next);
+        }
+    });
     let mut scroll_top = use_signal(|| 0.0f64);
 
     use_effect(move || {

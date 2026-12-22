@@ -88,7 +88,8 @@ pub use search_sheet::{Chip, Group as SearchGroup, Key as SearchKey, Scope, Shee
 pub use search_sheet_view::{SearchSheet, SearchSheetProps};
 // `Density` already names the table row density, so the settings one stays qualified.
 pub use settings::{
-    builtin_themes, parse_zed_theme, Appearance, Settings, Theme, ThemeError, SHORTCUTS, TOKENS,
+    builtin_themes, parse_zed_theme, preferred_range, set_preferred_range, Appearance, Settings,
+    Theme, ThemeError, SHORTCUTS, TOKENS,
 };
 pub use settings_view::{SettingsSheet, SettingsSheetProps, ThemeScope, ThemeScopeProps};
 pub use table::{columns, Column, Density, Row, RowEffect, RowPart, Sort, SortDir, TableState};

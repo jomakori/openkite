@@ -83,6 +83,88 @@ pub fn shell_script() -> String {
     return closed;
   }
 
+  // ---- back history ------------------------------------------------------
+  // Rust owns the stack. Route anchors click the hidden hydrated bridge so the
+  // shell signal records the page being left, and Alt+Left presses its Back button.
+
+  function liveRoot() {
+    return document.querySelector(LIVE_ROOT) || document;
+  }
+
+  function recordHistoryClick(event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var anchor = event.target.closest ? event.target.closest('a[href]') : null;
+    if (!anchor || anchor.hasAttribute('download')) return;
+    if (anchor.getAttribute('aria-disabled') === 'true') return;
+    var target = anchor.getAttribute('target');
+    if (target && target !== '_self') return;
+    var href = anchor.getAttribute('href');
+    if (!href || href.charAt(0) === '#') return;
+    var url;
+    try {
+      url = new URL(href, window.location.href);
+    } catch (err) {
+      return;
+    }
+    if (url.origin !== window.location.origin) return;
+    if (url.pathname === window.location.pathname) return;
+    var bridge = liveRoot().querySelector('#navHistoryBridge');
+    if (bridge) bridge.click();
+  }
+
+  function backInHistory() {
+    var back = liveRoot().querySelector('#navBack');
+    if (!back || back.disabled || back.getAttribute('aria-disabled') === 'true') return false;
+    back.click();
+    return true;
+  }
+
+  function closeSettingsDialog() {
+    var root = liveRoot();
+    var scrim = root.querySelector('[data-settings="scrim"]');
+    if (!scrim) return false;
+    var close = scrim.querySelector('[data-action="close-settings"]');
+    if (!close) return false;
+    close.click();
+    return true;
+  }
+
+  function trapSettingsTab(event) {
+    var scrim = liveRoot().querySelector('[data-settings="scrim"]');
+    if (!scrim) return false;
+    var pane = scrim.querySelector('[data-settings="pane"]');
+    if (!pane) return false;
+    var nodes = [].slice.call(pane.querySelectorAll(FOCUSABLE)).filter(function (el) {
+      return !el.closest('[hidden]');
+    });
+    if (!nodes.length) {
+      event.preventDefault();
+      pane.focus();
+      return true;
+    }
+    var first = nodes[0];
+    var last = nodes[nodes.length - 1];
+    if (!pane.contains(document.activeElement)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (event.shiftKey && (document.activeElement === first || document.activeElement === pane)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+    return true;
+  }
+
+  function menuToggleState() {
+    [].slice.call(document.querySelectorAll('.menu-toggle')).forEach(function (toggle) {
+      toggle.setAttribute('aria-expanded', isOpen(drawerOf(toggle)) ? 'true' : 'false');
+    });
+  }
+
+  document.addEventListener('click', recordHistoryClick);
+
   document.addEventListener('click', function (event) {
     var toggle = event.target.closest('.menu-toggle');
     if (toggle) {
@@ -100,14 +182,15 @@ pub fn shell_script() -> String {
       return;
     }
     // Nav groups: the header is a button carrying aria-expanded, the list follows it.
-    // Collapsing hides the list, which the sheet styles as .nav-items[hidden]{display:none}.
+    // Collapsing hides the list, which the sheet styles as .nav-items[hidden] and
+    // .nav-cards[hidden] {display:none}; the default Tree-grid layout renders .nav-cards.
     var group = event.target.closest('.nav-group');
     if (group) {
-      var grid = group.nextElementSibling;
-      if (grid && grid.classList.contains('nav-items')) {
+      var content = group.nextElementSibling;
+      if (content && (content.classList.contains('nav-items') || content.classList.contains('nav-cards'))) {
         var closed = group.getAttribute('aria-expanded') !== 'false';
         group.setAttribute('aria-expanded', closed ? 'false' : 'true');
-        grid.hidden = closed;
+        content.hidden = closed;
       }
       return;
     }
@@ -117,7 +200,28 @@ pub fn shell_script() -> String {
   });
 
   document.addEventListener('keydown', function (event) {
+    if (event.defaultPrevented) return;
+    if (event.altKey && event.key === 'ArrowLeft') {
+      var active = document.activeElement;
+      var tag = active && active.tagName ? active.tagName.toLowerCase() : '';
+      var editing = tag === 'input' || tag === 'textarea' || tag === 'select' ||
+        !!(active && active.isContentEditable);
+      var settingsOpen = !!liveRoot().querySelector('[data-settings="scrim"]');
+      if (!editing && !settingsOpen && backInHistory()) event.preventDefault();
+      return;
+    }
+    if (event.key === 'Tab') {
+      if (trapSettingsTab(event)) {
+        if (event.defaultPrevented) return;
+      }
+    }
     if (event.key !== 'Escape') return;
+    // The settings dialog is modal: it takes the first Escape, wherever focus is,
+    // before the popup layer or the drawer gets a turn.
+    if (closeSettingsDialog()) {
+      event.preventDefault();
+      return;
+    }
     if (closeAll(true)) event.preventDefault();
   });
 
@@ -182,8 +286,10 @@ pub fn shell_script() -> String {
   });
 
   // Hydration swaps the SSR chrome for the live tree, so a rail opened against the copy
-  // that just left the document would keep the page scroll-locked for nothing.
-  document.addEventListener('ok:hydrated', function () { closeAll(false); });
+  // that just left the document would keep the page scroll-locked for nothing. The live
+  // toggle is also a fresh node: give it its initial aria-expanded state here.
+  document.addEventListener('ok:hydrated', function () { closeAll(false); menuToggleState(); });
+  menuToggleState();
 })();
 </script>"#
         .to_string()
@@ -207,7 +313,8 @@ mod tests {
         let script = shell_script();
         assert!(script.contains("'.nav-group'"));
         assert!(script.contains("classList.contains('nav-items')"));
-        assert!(script.contains("grid.hidden = closed"));
+        assert!(script.contains("classList.contains('nav-cards')"));
+        assert!(script.contains("content.hidden = closed"));
     }
 
     #[test]
@@ -237,5 +344,73 @@ mod tests {
         ] {
             assert!(script.contains(needle), "drawer script lost {needle}");
         }
+    }
+
+    #[test]
+    fn the_shell_history_script_drives_the_hydrated_bridge_and_back_button() {
+        let script = shell_script();
+        for needle in [
+            "function recordHistoryClick(event)",
+            "function backInHistory()",
+            "anchor.hasAttribute('download')",
+            "target !== '_self'",
+            "url.origin !== window.location.origin",
+            "url.pathname === window.location.pathname",
+            "'#navHistoryBridge'",
+            "bridge.click()",
+            "'#navBack'",
+            "back.disabled",
+            "back.click()",
+            "event.altKey && event.key === 'ArrowLeft'",
+            "if (event.defaultPrevented) return;",
+            "tag === 'input' || tag === 'textarea' || tag === 'select'",
+            "active.isContentEditable",
+            "settingsOpen && backInHistory()",
+        ] {
+            assert!(
+                script.contains(needle),
+                "shell history script lost {needle}"
+            );
+        }
+        for stale in [
+            "localStorage",
+            "openkite-navhistory",
+            "readHistory",
+            "writeHistory",
+            "pushHistory",
+            "currentHistoryEntry",
+            "window.location.assign(entry.path)",
+        ] {
+            assert!(
+                !script.contains(stale),
+                "shell history script kept stale JS history {stale}"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_closes_the_settings_dialog_before_the_popup_layer() {
+        let script = shell_script();
+        for needle in [
+            "function closeSettingsDialog()",
+            "[data-settings=\"scrim\"]",
+            "[data-action=\"close-settings\"]",
+            "close.click()",
+        ] {
+            assert!(
+                script.contains(needle),
+                "settings escape wiring lost {needle}"
+            );
+        }
+        let settings = script
+            .find("if (closeSettingsDialog())")
+            .expect("the settings dialog is checked for Escape");
+        let popups = script
+            .find("if (closeAll(true)) event.preventDefault();")
+            .expect("the popup layer still closes on Escape");
+        assert!(
+            settings < popups,
+            "the modal dialog must take Escape before popups"
+        );
     }
 }

@@ -45,8 +45,12 @@ fn main() {
             initial_settings: None,
             system: openkite_ui::Appearance::Dark,
             initial_nav_layout: openkite_ui::NavLayout::Nested,
+            initial_history: Vec::new(),
             on_settings_change: None,
             on_nav_layout_change: None,
+            on_history_change: None,
+            on_navigate: None,
+            on_overview_customize: None,
             children: rsx! {
                 div { class: "page-head", h1 { "Pods" } }
                 div { class: "card", "Page body rendered by the routed surface." }

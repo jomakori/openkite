@@ -6,7 +6,7 @@ use openkite_ui::settings::{
     builtin_themes, parse_zed_theme, Appearance, Density, Preference, Settings,
 };
 use openkite_ui::settings_view::{SettingsSheet, ThemeScope};
-use openkite_ui::NavLayout;
+use openkite_ui::{NavLayout, Range};
 
 #[derive(Props, Clone, PartialEq)]
 struct HarnessProps {
@@ -42,6 +42,8 @@ fn Harness(props: HarnessProps) -> Element {
                 on_remove_kubeconfig: move |_path: String| {},
                 on_namespace: Some(EventHandler::new(|_namespace: Option<String>| {})),
                 on_nav_layout: Some(EventHandler::new(|_layout: NavLayout| {})),
+                on_range: Some(EventHandler::new(|_range: Range| {})),
+                on_overview_customize: Some(EventHandler::new(|_| {})),
                 on_close: move |_| {},
             }
         }
@@ -67,33 +69,59 @@ fn render_with(settings: Settings, system: Appearance, open: bool) -> String {
     dioxus_ssr::render(&dom)
 }
 
+fn tag_containing<'a>(html: &'a str, needle: &str) -> &'a str {
+    let at = html
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing markup {needle} in {html}"));
+    let start = html[..at].rfind('<').expect("tag opens before attribute");
+    let end = html[at..].find('>').expect("tag closes") + at;
+    &html[start..=end]
+}
+
 #[test]
 fn a_closed_sheet_renders_nothing() {
     let html = render(Settings::default(), false);
-    assert!(!html.contains("pane-body"), "{html}");
+    assert!(!html.contains("modal-body"), "{html}");
+    assert!(!html.contains("setDlgScrim"), "{html}");
     assert!(!html.contains("Settings"), "{html}");
 }
 
 #[test]
-fn the_sheet_is_a_pane_on_the_right_edge() {
+fn the_sheet_is_a_centered_wide_modal_dialog() {
     let html = render(Settings::default(), true);
-    assert!(html.contains(r#"class="set-pane""#), "{html}");
+    assert!(html.contains(r#"id="setDlgScrim""#), "{html}");
+    assert!(html.contains(r#"class="dlg-scrim""#), "{html}");
+    assert!(html.contains(r#"class="dlg modal""#), "{html}");
+    assert!(
+        !html.contains(r#"id="dlgScrim""#),
+        "the table confirm owns #dlgScrim"
+    );
     assert!(html.contains(r#"role="dialog""#), "{html}");
     assert!(html.contains(r#"aria-modal="true""#), "{html}");
-    assert!(html.contains(r#"aria-label="Settings""#), "{html}");
-    assert!(html.contains("pane-head"), "{html}");
-    assert!(html.contains("pane-body"), "{html}");
-    assert!(html.contains("pane-foot"), "{html}");
-    // The centred modal chrome is gone with it.
-    assert!(!html.contains("dlg wide modal"), "{html}");
-    assert!(!html.contains("modal-actions"), "{html}");
+    assert!(
+        !html.contains(r#"aria-label="Settings""#),
+        "the heading names the dialog; no duplicate aria-label: {html}"
+    );
+    assert!(html.contains(r#"aria-labelledby="setDlgTitle""#), "{html}");
+    assert!(html.contains("modal-head"), "{html}");
+    assert!(html.contains("modal-body"), "{html}");
+    assert!(html.contains("modal-actions"), "{html}");
+    assert!(html.contains(r#"data-action="close-settings""#), "{html}");
+    // The right-hand sheet is gone with the mockup deviation.
+    assert!(!html.contains("set-pane"), "{html}");
+    assert!(!html.contains("pane-head"), "{html}");
+    assert!(!html.contains("pane-body"), "{html}");
+    assert!(!html.contains("pane-foot"), "{html}");
 }
 
 #[test]
-fn the_pane_takes_focus_so_the_keyboard_can_close_it() {
+fn the_modal_takes_focus_so_the_keyboard_can_close_it() {
     let html = render(Settings::default(), true);
     assert!(html.contains(r#"tabindex="-1""#), "{html}");
-    assert!(html.contains(r#"autofocus="true""#), "{html}");
+    assert!(
+        !html.contains("autofocus"),
+        "focus is taken by the client effect, not an invalid div attribute: {html}"
+    );
     assert!(html.contains(r#"data-settings="pane""#), "{html}");
     assert!(html.contains(r#"data-settings="scrim""#), "{html}");
     assert!(html.contains(r#"aria-label="Close settings""#), "{html}");
@@ -142,8 +170,8 @@ fn all_twenty_four_themes_are_offered_in_one_list() {
     }
     assert_eq!(html.matches("theme-row").count(), 24, "{html}");
     assert!(!html.contains("theme-group"), "one flat list, no groups");
-    // Appearance, one theme, one density, one sidebar layout.
-    assert_eq!(html.matches(r#"aria-pressed="true""#).count(), 4, "{html}");
+    // Appearance, one theme, one density, one sidebar layout, one time range.
+    assert_eq!(html.matches(r#"aria-pressed="true""#).count(), 5, "{html}");
     assert!(html.contains(r#"class="theme-row on""#), "{html}");
 }
 
@@ -252,6 +280,36 @@ fn kubeconfig_paths_are_listed_and_removable() {
         html.contains(r#"placeholder="~/.kube/prod.yaml""#),
         "{html}"
     );
+}
+
+#[test]
+fn settings_offer_the_default_time_range_and_overview_customize() {
+    let html = render(Settings::default(), true);
+    assert!(html.contains("set-range"), "{html}");
+    assert!(html.contains("Default time range"), "{html}");
+    for id in ["15m", "1h", "6h", "24h"] {
+        assert!(
+            html.contains(&format!(r#"data-default-range="{id}""#)),
+            "missing range {id}: {html}"
+        );
+    }
+    let hour = tag_containing(&html, r#"data-default-range="1h""#);
+    assert!(hour.contains(r#"aria-pressed="true""#), "{hour}");
+    let fifteen = tag_containing(&html, r#"data-default-range="15m""#);
+    assert!(fifteen.contains(r#"aria-pressed="false""#), "{fifteen}");
+
+    assert!(html.contains("set-overview"), "{html}");
+    assert!(html.contains("Customize overview…"), "{html}");
+    let customize = tag_containing(&html, r#"data-overview-customize="true""#);
+    assert!(customize.contains("btn-primary"), "{customize}");
+
+    let mut settings = Settings::default();
+    settings.set_default_range(Range::OneDay);
+    let chosen = render(settings, true);
+    let day = tag_containing(&chosen, r#"data-default-range="24h""#);
+    assert!(day.contains(r#"aria-pressed="true""#), "{day}");
+    let hour = tag_containing(&chosen, r#"data-default-range="1h""#);
+    assert!(hour.contains(r#"aria-pressed="false""#), "{hour}");
 }
 
 #[test]
@@ -455,10 +513,10 @@ fn navigation_section_lists_namespaces_and_renamed_layouts() {
     assert!(html.contains(r#"value="prod""#), "{html}");
     assert!(html.contains(r#"data-layout="tree""#), "{html}");
     assert!(html.contains(r#"data-layout="grid""#), "{html}");
-    assert!(html.contains(">Nested<"), "{html}");
-    assert!(html.contains(">Grid<"), "{html}");
-    assert!(!html.contains("Tree-grid"), "{html}");
-    assert!(!html.contains(">Tree<"), "{html}");
+    assert!(html.contains(">Tree<"), "{html}");
+    assert!(html.contains(">Tree-grid<"), "{html}");
+    assert!(!html.contains(">Nested<"), "{html}");
+    assert!(!html.contains(">Grid<"), "{html}");
 }
 
 #[test]

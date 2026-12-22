@@ -364,6 +364,11 @@ impl Range {
         }
     }
 
+    /// Parses the wire id; absent or retired values fall back to `None`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|range| range.id() == id)
+    }
+
     pub fn label(self) -> &'static str {
         self.id()
     }
@@ -810,6 +815,8 @@ mod tests {
     fn ranges_read_as_their_chip_labels() {
         assert_eq!(Range::ALL.map(Range::id), ["15m", "1h", "6h", "24h"]);
         assert_eq!(Range::default(), Range::OneHour);
+        assert_eq!(Range::from_id("6h"), Some(Range::SixHours));
+        assert_eq!(Range::from_id("nope"), None);
         assert_eq!(Range::FifteenMinutes.window().as_secs(), 900);
         assert_eq!(Range::OneDay.window().as_secs(), 86_400);
     }

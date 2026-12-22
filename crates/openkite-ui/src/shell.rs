@@ -2,12 +2,15 @@
 
 use dioxus::prelude::*;
 
+use crate::inspector::Range;
 use crate::namespace_filter::{namespace_filter, set_namespace_filter};
 use crate::nav::{build_nav, entry_for_path, CatalogueKind, NavEntry, NavGroup, CATALOGUE, VIEWS};
 use crate::search_sheet::{self, Key as SheetKey, Scope};
 use crate::search_sheet_view::{SearchSheet, SearchSheetProps};
-use crate::settings::{builtin_themes, parse_zed_theme, Appearance, Settings};
-use crate::settings_view::{SettingsSheet, ThemeScope};
+use crate::settings::{
+    builtin_themes, parse_zed_theme, set_preferred_range, Appearance, Preference, Settings, Theme,
+};
+use crate::settings_view::{palette, SettingsSheet, ThemeScope};
 use crate::version_label;
 
 /// Per-kind row counts behind the nav badges; filled from the cluster, never guessed.
@@ -74,9 +77,9 @@ impl Connection {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum NavLayout {
     /// One full-width row per resource.
-    #[default]
     Nested,
     /// Compact two-column tiles.
+    #[default]
     Grid,
 }
 
@@ -89,20 +92,126 @@ impl NavLayout {
         }
     }
 
-    /// Visible label in the settings selector.
+    /// Visible label in the sidebar switch and settings selector.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Nested => "Nested",
-            Self::Grid => "Grid",
+            Self::Nested => "Tree",
+            Self::Grid => "Tree-grid",
         }
     }
 
     /// Reads a stored value, mapping older names onto the current choices.
     pub fn from_stored(value: &str) -> Self {
         match value {
+            "tree" | "nested" => Self::Nested,
             "grid" | "tree-grid" | "grid-tiles" => Self::Grid,
-            _ => Self::Nested,
+            _ => Self::default(),
         }
+    }
+}
+
+/// One page in the shell's back history.
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HistoryEntry {
+    pub path: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl HistoryEntry {
+    pub fn new(path: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// The shell's back stack: capped, newest last, never the page you are on.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct NavigationHistory {
+    entries: Vec<HistoryEntry>,
+}
+
+impl NavigationHistory {
+    /// The same cap the prototype's `navPush` keeps.
+    pub const CAP: usize = 25;
+
+    pub fn from_entries(entries: impl IntoIterator<Item = HistoryEntry>) -> Self {
+        let mut history = Self::default();
+        for entry in entries {
+            history.push(entry);
+        }
+        history
+    }
+
+    /// Reads the persisted stack, treating missing labels as the path and broken storage as empty.
+    pub fn from_stored(raw: &str) -> Self {
+        let Ok(entries) = serde_json::from_str::<Vec<HistoryEntry>>(raw) else {
+            return Self::default();
+        };
+        Self::from_entries(entries.into_iter().map(|mut entry| {
+            if entry.label.trim().is_empty() {
+                entry.label = entry.path.clone();
+            }
+            entry
+        }))
+    }
+
+    /// Serializes the stack as the entry list localStorage holds.
+    pub fn to_stored(&self) -> String {
+        serde_json::to_string(self.entries()).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// Adds the page being left, dropping identical consecutive entries.
+    pub fn push(&mut self, entry: HistoryEntry) {
+        if entry.path.trim().is_empty() {
+            return;
+        }
+        if let Some(same) = self
+            .entries
+            .last_mut()
+            .filter(|last| last.path == entry.path)
+        {
+            if !entry.label.trim().is_empty() {
+                same.label = entry.label;
+            }
+            return;
+        }
+        self.entries.push(entry);
+        if self.entries.len() > Self::CAP {
+            let excess = self.entries.len() - Self::CAP;
+            self.entries.drain(0..excess);
+        }
+    }
+
+    /// Records the page being left under its own path and visible label.
+    pub fn visit(&mut self, path: &str, label: &str) {
+        if path.trim().is_empty() {
+            return;
+        }
+        self.push(HistoryEntry::new(path, label));
+    }
+
+    /// Pops the destination Back should open next.
+    pub fn back(&mut self) -> Option<HistoryEntry> {
+        self.entries.pop()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn entries(&self) -> &[HistoryEntry] {
+        &self.entries
+    }
+
+    pub fn last(&self) -> Option<&HistoryEntry> {
+        self.entries.last()
     }
 }
 
@@ -234,15 +343,27 @@ pub struct AppShellProps {
     /// The platform appearance, used when the preference is `System`.
     #[props(default = Appearance::Dark)]
     pub system: Appearance,
-    /// Layout loaded from persistence; the nested rows by default.
+    /// Layout loaded from persistence; Tree-grid by default.
     #[props(default)]
     pub initial_nav_layout: NavLayout,
+    /// Back history loaded from persistence; empty on a fresh visit.
+    #[props(default)]
+    pub initial_history: Vec<HistoryEntry>,
     /// Called with the full settings object after any settings change, so the host persists it.
     #[props(default)]
     pub on_settings_change: Option<EventHandler<Settings>>,
     /// Called with the selected sidebar layout after a change, so the host persists it.
     #[props(default)]
     pub on_nav_layout_change: Option<EventHandler<NavLayout>>,
+    /// Called with the remaining stack whenever navigation changes it.
+    #[props(default)]
+    pub on_history_change: Option<EventHandler<Vec<HistoryEntry>>>,
+    /// Opens a destination programmatically; Back uses it with the popped path.
+    #[props(default)]
+    pub on_navigate: Option<EventHandler<String>>,
+    /// Closes Settings and enters the overview board's customize mode.
+    #[props(default)]
+    pub on_overview_customize: Option<EventHandler<()>>,
     /// Log/terminal dock, rendered as a sibling of `#page-body` so hydration's
     /// `#page-body` innerHTML copy never duplicates it.
     pub dock: Element,
@@ -264,10 +385,85 @@ pub fn AppShell(props: AppShellProps) -> Element {
     } = props;
     let kinds = props.kinds.unwrap_or_else(|| CATALOGUE.to_vec());
     let groups: Vec<NavGroup> = build_nav(&kinds, VIEWS);
-    let trail: Vec<String> = match entry_for_path(&groups, &active_path) {
-        Some((group, entry)) => vec![group.title.to_owned(), entry.label.clone()],
-        None => vec!["Overview".to_owned()],
+    let (section_label, current_label, current_entries) =
+        match entry_for_path(&groups, &active_path) {
+            Some((group, entry)) => (
+                group.title.to_owned(),
+                entry.label.clone(),
+                group
+                    .sidebar_entries()
+                    .map(|item| {
+                        (
+                            item.label.clone(),
+                            item.path.clone(),
+                            item.path == active_path,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            None => (
+                "Cluster".to_owned(),
+                "Overview".to_owned(),
+                vec![(
+                    "Overview".to_owned(),
+                    "/overview".to_owned(),
+                    active_path == "/overview" || active_path == "/",
+                )],
+            ),
+        };
+    let crumb_sections: Vec<(String, String, bool)> = groups
+        .iter()
+        .filter_map(|group| {
+            group.sidebar_entries().next().map(|first| {
+                (
+                    group.title.to_owned(),
+                    first.path.clone(),
+                    group.title == section_label,
+                )
+            })
+        })
+        .collect();
+
+    let mut history = use_signal(|| NavigationHistory::from_entries(props.initial_history.clone()));
+    let persist_history = props.on_history_change;
+    let navigate = props.on_navigate;
+    let current_path = active_path.clone();
+    let current_history_label = current_label.clone();
+    let leave_path = current_path.clone();
+    let leave_label = current_history_label.clone();
+    let record_leave = EventHandler::new(move |_: ()| {
+        history.write().visit(&leave_path, &leave_label);
+        if let Some(handler) = persist_history {
+            handler.call(history.read().entries().to_vec());
+        }
+    });
+    let record_visit = EventHandler::new(move |destination: String| {
+        if destination == current_path {
+            return;
+        }
+        record_leave.call(());
+    });
+    let back_entry = history.read().last().cloned();
+    let back_label = match &back_entry {
+        Some(entry) => format!("Back to {}", entry.label),
+        None => "Back".to_owned(),
     };
+    let back_title = match &back_entry {
+        Some(entry) => format!("Back to {} (Alt+←)", entry.label),
+        None => "Back (Alt+←)".to_owned(),
+    };
+    let back_disabled = back_entry.is_none();
+    let on_back = EventHandler::new(move |_: ()| {
+        let Some(entry) = history.write().back() else {
+            return;
+        };
+        if let Some(handler) = persist_history {
+            handler.call(history.read().entries().to_vec());
+        }
+        if let Some(handler) = navigate {
+            handler.call(entry.path);
+        }
+    });
 
     let notify_settings = props.on_settings;
     let mut settings_open = use_signal(|| false);
@@ -295,6 +491,22 @@ pub fn AppShell(props: AppShellProps) -> Element {
     let on_preference = EventHandler::new(move |preference: crate::settings::Preference| {
         let mut next = settings.read().clone();
         next.preference = preference;
+        commit_settings.call(next);
+    });
+    let on_default_range = EventHandler::new(move |range: Range| {
+        set_preferred_range(range);
+        let mut next = settings.read().clone();
+        next.set_default_range(range);
+        commit_settings.call(next);
+    });
+    let resolved_appearance = settings.read().appearance(system);
+    let (flip_label, flip_target) = match resolved_appearance {
+        Appearance::Dark => ("Switch to light mode", Preference::Light),
+        Appearance::Light => ("Switch to dark mode", Preference::Dark),
+    };
+    let on_theme_flip = EventHandler::new(move |_: ()| {
+        let mut next = settings.read().clone();
+        next.preference = flip_target;
         commit_settings.call(next);
     });
     let on_density = EventHandler::new(move |density: crate::settings::Density| {
@@ -339,6 +551,42 @@ pub fn AppShell(props: AppShellProps) -> Element {
     let on_namespace = EventHandler::new(move |namespace: Option<String>| {
         set_namespace_filter(namespace);
     });
+    let overview_customize = props.on_overview_customize;
+    let on_overview_customize = EventHandler::new(move |_: ()| {
+        close_settings.call(());
+        record_visit.call("/overview".to_owned());
+        if let Some(handler) = overview_customize {
+            handler.call(());
+        }
+    });
+    let popup_settings = settings();
+    let mut menu_themes: Vec<Theme> = builtin_themes();
+    for chosen in [
+        popup_settings.theme_for(Appearance::Light),
+        popup_settings.theme_for(Appearance::Dark),
+    ] {
+        if !menu_themes.iter().any(|theme| theme.id == chosen.id) {
+            menu_themes.push(chosen);
+        }
+    }
+    menu_themes.sort_by(|left, right| left.name.cmp(&right.name));
+    let light_themes: Vec<Theme> = menu_themes
+        .iter()
+        .filter(|theme| theme.appearance == Appearance::Light)
+        .cloned()
+        .collect();
+    let dark_themes: Vec<Theme> = menu_themes
+        .iter()
+        .filter(|theme| theme.appearance == Appearance::Dark)
+        .cloned()
+        .collect();
+    let active_light = popup_settings.theme_for(Appearance::Light);
+    let active_dark = popup_settings.theme_for(Appearance::Dark);
+    let appearance_note = match popup_settings.preference {
+        Preference::System => "Follows your device. Pick a theme for each.".to_owned(),
+        Preference::Light => "Always light.".to_owned(),
+        Preference::Dark => "Always dark.".to_owned(),
+    };
     let selected_namespace = namespace_filter();
     let mut namespaces: Vec<String> = resources
         .iter()
@@ -397,12 +645,12 @@ pub fn AppShell(props: AppShellProps) -> Element {
     let on_key = EventHandler::new(move |key: SheetKey| {
         let pressed = sheet.write().press(key);
         if let Some(row) = pressed {
-            run_row(row, sheet, &key_path);
+            run_row(row, sheet, &key_path, Some(record_visit));
         }
     });
     let accept_path = active_path.clone();
     let on_accept = EventHandler::new(move |row: search_sheet::Row| {
-        run_row(row, sheet, &accept_path);
+        run_row(row, sheet, &accept_path, Some(record_visit));
     });
 
     let sheet_view = {
@@ -444,6 +692,8 @@ pub fn AppShell(props: AppShellProps) -> Element {
             on_remove_kubeconfig,
             on_namespace: Some(on_namespace),
             on_nav_layout: Some(on_nav_layout),
+            on_range: Some(on_default_range),
+            on_overview_customize: Some(on_overview_customize),
             on_close: close_settings,
         }
     };
@@ -456,10 +706,47 @@ pub fn AppShell(props: AppShellProps) -> Element {
                     span { class: "brand-mark", Icon { name: "kite" } }
                     span { class: "brand-word", "Open" strong { "Kite" } }
                 }
-                button { class: "cluster-btn", r#type: "button", aria_label: "Switch cluster",
-                    Icon { name: "cluster" }
-                    span { class: "cluster-text", "{cluster}" }
+                button {
+                    id: "clusterBtn",
+                    class: "cluster-btn",
+                    r#type: "button",
+                    aria_haspopup: "menu",
+                    aria_controls: "clusterMenu",
+                    aria_label: "Switch cluster",
+                    title: "Cluster and connection status",
+                    "data-menu-trigger": "clusterMenu",
+                    span { class: "status-line", span { class: "dot {connection.tone()}" } }
+                    span { class: "cluster-text",
+                        span { id: "clusterName", "{cluster}" }
+                        small { id: "clusterMeta", "{connection.label()}" }
+                    }
                     Icon { name: "chevron" }
+                }
+                div { class: "nav-controls", id: "navControls", "data-od-id": "menu-controls",
+                    "data-history-path": "{active_path}",
+                    "data-history-label": "{current_label}",
+                    div { class: "seg-icons", role: "group", "aria-label": "Menu layout",
+                        button {
+                            class: "seg-ic",
+                            r#type: "button",
+                            "data-layout": "tree",
+                            "aria-pressed": if layout == NavLayout::Nested { "true" } else { "false" },
+                            "aria-label": "Tree layout",
+                            title: "Tree",
+                            onclick: move |_| on_nav_layout.call(NavLayout::Nested),
+                            Icon { name: "tree" }
+                        }
+                        button {
+                            class: "seg-ic",
+                            r#type: "button",
+                            "data-layout": "grid",
+                            "aria-pressed": if layout == NavLayout::Grid { "true" } else { "false" },
+                            "aria-label": "Tree-grid layout",
+                            title: "Tree-grid",
+                            onclick: move |_| on_nav_layout.call(NavLayout::Grid),
+                            Icon { name: "treegrid" }
+                        }
+                    }
                 }
                 nav { class: "nav", aria_label: "Resource navigation",
                     for group in groups.iter() {
@@ -536,20 +823,60 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         class: "icon-btn menu-toggle",
                         r#type: "button",
                         aria_label: "Toggle navigation",
-                        aria_expanded: "false",
                         aria_haspopup: "true",
                         Icon { name: "menu" }
                     }
-                    div { class: "breadcrumbs",
-                        button { class: "crumb-cluster", r#type: "button", aria_label: "Cluster overview",
+                    button {
+                        id: "navBack",
+                        class: "icon-btn nav-back",
+                        r#type: "button",
+                        disabled: back_disabled,
+                        aria_label: "{back_label}",
+                        title: "{back_title}",
+                        "data-back-path": back_entry.as_ref().map(|entry| entry.path.clone()).unwrap_or_default(),
+                        onclick: move |_| on_back.call(()),
+                        Icon { name: "arrow" }
+                    }
+                    div { class: "breadcrumbs", id: "breadcrumbs",
+                        button {
+                            id: "crumbCluster",
+                            class: if section_label == "Cluster" { "crumb-cluster active" } else { "crumb-cluster" },
+                            r#type: "button",
+                            aria_haspopup: "menu",
+                            aria_controls: "clusterMenu",
+                            aria_label: "Open cluster overview for {cluster}",
+                            title: "Cluster overview for {cluster}",
+                            "data-menu-trigger": "clusterMenu",
                             span { class: "dot {connection.tone()}" }
-                            span { "{cluster}" }
-                            Icon { name: "chevron" }
+                            span { id: "crumbClusterName", "{cluster}" }
+                            svg { class: "icon dd", "aria-hidden": "true", use { href: "#i-chevron" } }
                         }
-                        span { class: "crumb-trail",
-                            for crumb in trail.iter() {
-                                Icon { name: "chevron" }
-                                span { class: "crumb", "{crumb}" }
+                        span { class: "crumb-trail", id: "crumbTrail",
+                            svg { class: "icon sep", "aria-hidden": "true", use { href: "#i-chevron" } }
+                            button {
+                                id: "crumbSectionBtn",
+                                class: "crumb-btn",
+                                r#type: "button",
+                                aria_haspopup: "menu",
+                                aria_controls: "crumbMenu",
+                                aria_label: "Switch category",
+                                title: "Switch category",
+                                "data-menu-trigger": "crumbMenu",
+                                span { id: "crumbSection", "{section_label}" }
+                                svg { class: "icon dd", "aria-hidden": "true", use { href: "#i-chevron" } }
+                            }
+                            svg { class: "icon sep", "aria-hidden": "true", use { href: "#i-chevron" } }
+                            button {
+                                id: "crumbCurrentBtn",
+                                class: "crumb-btn",
+                                r#type: "button",
+                                aria_haspopup: "menu",
+                                aria_controls: "crumbMenu",
+                                aria_label: "Switch resource",
+                                title: "Switch resource",
+                                "data-menu-trigger": "crumbMenu",
+                                span { class: "current", id: "crumbCurrent", "{current_label}" }
+                                svg { class: "icon dd", "aria-hidden": "true", use { href: "#i-chevron" } }
                             }
                         }
                     }
@@ -558,6 +885,31 @@ pub fn AppShell(props: AppShellProps) -> Element {
                             namespaces,
                             selected: selected_namespace,
                             on_namespace,
+                        }
+                        div { class: "theme-split", role: "group", "aria-label": "Theme",
+                            button {
+                                id: "themeFlip",
+                                class: "icon-btn theme-toggle theme-flip",
+                                r#type: "button",
+                                "data-theme-flip": "true",
+                                aria_label: "{flip_label}",
+                                title: "{flip_label}",
+                                onclick: move |_| on_theme_flip.call(()),
+                                svg { class: "icon moon", "aria-hidden": "true", use { href: "#i-moon" } }
+                                svg { class: "icon sun", "aria-hidden": "true", use { href: "#i-sun" } }
+                            }
+                            button {
+                                id: "themeToggle",
+                                class: "icon-btn theme-more",
+                                r#type: "button",
+                                "data-theme-toggle": "true",
+                                aria_haspopup: "dialog",
+                                aria_controls: "themeMenu",
+                                aria_label: "Choose a theme",
+                                title: "Choose a theme",
+                                "data-menu-trigger": "themeMenu",
+                                Icon { name: "chevron" }
+                            }
                         }
                         SearchOrb { open: search_open, on_open: open_search }
                         button {
@@ -608,6 +960,228 @@ pub fn AppShell(props: AppShellProps) -> Element {
             }
             {sheet_view}
             {settings_view}
+            button {
+                class: "menu-scrim",
+                r#type: "button",
+                "aria-label": "Close cluster menu",
+                "data-menu-scrim": "clusterMenu",
+                hidden: true,
+            }
+            div {
+                id: "clusterMenu",
+                class: "menu-pop cluster-menu",
+                role: "menu",
+                "aria-label": "Clusters",
+                "data-menu-pop": "clusterBtn",
+                hidden: true,
+                div { class: "cm-search",
+                    label { class: "search-field",
+                        Icon { name: "search" }
+                        input {
+                            r#type: "search",
+                            id: "clusterSearch",
+                            "data-cluster-search": "",
+                            placeholder: "Search clusters…",
+                            "aria-label": "Search clusters",
+                            "autocomplete": "off",
+                        }
+                    }
+                }
+                div { class: "cm-list",
+                    div { class: "menu-group", "Current context" }
+                    button {
+                        class: "cm-item",
+                        r#type: "button",
+                        role: "menuitemradio",
+                        "aria-checked": "true",
+                        "data-cluster": "{cluster}",
+                        "data-cluster-filter": "{cluster} {connection.label()}",
+                        "data-menu-close": "",
+                        span { class: "dot {connection.tone()}" }
+                        span { class: "cm-text",
+                            b { "{cluster}" }
+                            small { "{connection.label()}" }
+                        }
+                        Icon { name: "check" }
+                    }
+                    p { class: "muted-note cm-empty", "data-cluster-empty": "", hidden: true }
+                }
+                div { class: "cm-foot",
+                    a {
+                        class: "cm-act",
+                        href: "/overview",
+                        "data-menu-close": "overview",
+                        Icon { name: "cluster" }
+                        span { "Open cluster overview" }
+                    }
+                    button {
+                        class: "cm-act",
+                        r#type: "button",
+                        "data-menu-close": "",
+                        onclick: move |_| open_settings.call(()),
+                        Icon { name: "settings" }
+                        span { "Manage kubeconfig paths…" }
+                    }
+                }
+            }
+            button {
+                class: "menu-scrim",
+                r#type: "button",
+                "aria-label": "Close theme menu",
+                "data-menu-scrim": "themeMenu",
+                hidden: true,
+            }
+            div {
+                id: "themeMenu",
+                class: "menu-pop theme-menu",
+                role: "dialog",
+                "aria-label": "Appearance",
+                "data-menu-pop": "themeToggle",
+                hidden: true,
+                div { class: "tm-head",
+                    b { "Appearance" }
+                    small { "{appearance_note}" }
+                }
+                div { class: "seg tm-seg", role: "group", "aria-label": "Mode",
+                    for (option, mode_icon) in [
+                        (Preference::System, "dock"),
+                        (Preference::Light, "sun"),
+                        (Preference::Dark, "moon"),
+                    ] {
+                        button {
+                            key: "{option.as_str()}",
+                            r#type: "button",
+                            "data-tm-mode": "{option.as_str()}",
+                            "aria-pressed": if popup_settings.preference == option { "true" } else { "false" },
+                            onclick: move |_| on_preference.call(option),
+                            Icon { name: mode_icon }
+                            span { "{option.label()}" }
+                        }
+                    }
+                }
+                div { class: "tm-cols", "data-mode": "{popup_settings.preference.as_str()}",
+                    if popup_settings.preference != Preference::Dark {
+                        section { class: "tm-col", "data-variant": "light", role: "radiogroup", "aria-label": "Light themes",
+                            h5 { "Light"
+                                if resolved_appearance == Appearance::Light {
+                                    span { class: "tm-live", "in use" }
+                                }
+                            }
+                            for theme in light_themes.iter() {
+                                button {
+                                    key: "light-{theme.id}",
+                                    class: "tm-row",
+                                    r#type: "button",
+                                    role: "radio",
+                                    "aria-checked": if theme.id == active_light.id { "true" } else { "false" },
+                                    "data-tm-pal": "{theme.id}",
+                                    "data-tm-variant": "light",
+                                    onclick: {
+                                        let id = theme.id.clone();
+                                        move |_| on_theme.call(id.clone())
+                                    },
+                                    span { class: "tm-sw", "aria-hidden": "true",
+                                        for color in palette(theme) {
+                                            i { style: "background:{color}" }
+                                        }
+                                    }
+                                    span { class: "tm-name", "{theme.name}" }
+                                    span { class: "tm-tick", "aria-hidden": "true" }
+                                }
+                            }
+                        }
+                    }
+                    if popup_settings.preference != Preference::Light {
+                        section { class: "tm-col", "data-variant": "dark", role: "radiogroup", "aria-label": "Dark themes",
+                            h5 { "Dark"
+                                if resolved_appearance == Appearance::Dark {
+                                    span { class: "tm-live", "in use" }
+                                }
+                            }
+                            for theme in dark_themes.iter() {
+                                button {
+                                    key: "dark-{theme.id}",
+                                    class: "tm-row",
+                                    r#type: "button",
+                                    role: "radio",
+                                    "aria-checked": if theme.id == active_dark.id { "true" } else { "false" },
+                                    "data-tm-pal": "{theme.id}",
+                                    "data-tm-variant": "dark",
+                                    onclick: {
+                                        let id = theme.id.clone();
+                                        move |_| on_theme.call(id.clone())
+                                    },
+                                    span { class: "tm-sw", "aria-hidden": "true",
+                                        for color in palette(theme) {
+                                            i { style: "background:{color}" }
+                                        }
+                                    }
+                                    span { class: "tm-name", "{theme.name}" }
+                                    span { class: "tm-tick", "aria-hidden": "true" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            button {
+                class: "menu-scrim",
+                r#type: "button",
+                "aria-label": "Close breadcrumb menu",
+                "data-menu-scrim": "crumbMenu",
+                hidden: true,
+            }
+            nav {
+                id: "crumbMenu",
+                class: "menu-pop crumb-menu",
+                role: "menu",
+                "aria-label": "Breadcrumb options",
+                "data-menu-pop": "crumbSectionBtn",
+                hidden: true,
+                div { class: "menu-group", "Category" }
+                for (title, path, current) in crumb_sections.iter() {
+                    a {
+                        key: "section-{title}",
+                        class: "rm-item",
+                        href: "{path}",
+                        role: "menuitemradio",
+                        "aria-checked": if *current { "true" } else { "false" },
+                        "data-crumb-section": "{title}",
+                        "data-menu-close": "",
+                        span { class: "rm-text", "{title}" }
+                        if *current {
+                            Icon { name: "check" }
+                        }
+                    }
+                }
+                div { class: "menu-group", "{section_label}" }
+                for (label, path, current) in current_entries.iter() {
+                    a {
+                        key: "current-{label}",
+                        class: "rm-item",
+                        href: "{path}",
+                        role: "menuitemradio",
+                        "aria-checked": if *current { "true" } else { "false" },
+                        "data-crumb-current": "{label}",
+                        "data-menu-close": "",
+                        span { class: "rm-text", "{label}" }
+                        if *current {
+                            Icon { name: "check" }
+                        }
+                    }
+                }
+            }
+            // Route anchors are full document loads. The shell script clicks this hidden
+            // bridge when one is followed so Rust records the page being left and owns
+            // the only write to the persisted nav history.
+            button {
+                id: "navHistoryBridge",
+                r#type: "button",
+                hidden: true,
+                tabindex: "-1",
+                "aria-hidden": "true",
+                onclick: move |_| record_leave.call(()),
+            }
         }
         }
     }
@@ -659,7 +1233,6 @@ fn NsPill(
                 id: "nsPillBtn",
                 r#type: "button",
                 "aria-haspopup": "menu",
-                "aria-expanded": "false",
                 "aria-controls": "nsMenu",
                 "aria-label": "{aria_label}",
                 title: "{title}",
@@ -761,16 +1334,31 @@ fn NsPill(
 }
 
 /// Runs one accepted row: closes the sheet first, then selects the object or takes the route.
-fn run_row(row: search_sheet::Row, mut sheet: Signal<search_sheet::Sheet>, current: &str) {
+fn run_row(
+    row: search_sheet::Row,
+    mut sheet: Signal<search_sheet::Sheet>,
+    current: &str,
+    on_visit: Option<EventHandler<String>>,
+) {
     sheet.write().close();
     match row.act() {
         search_sheet::Act::Reload => open_target(search_sheet::RELOAD),
-        search_sheet::Act::Navigate { href } => open_target(&href),
+        search_sheet::Act::Navigate { href } => {
+            if let Some(handler) = on_visit {
+                handler.call(page_of(&href).to_owned());
+            }
+            open_target(&href);
+        }
         search_sheet::Act::Inspect {
             href,
             namespace,
             name,
-        } => inspect_object(&href, current, &namespace, &name),
+        } => {
+            if let Some(handler) = on_visit {
+                handler.call(page_of(&href).to_owned());
+            }
+            inspect_object(&href, current, &namespace, &name);
+        }
     }
 }
 
@@ -898,6 +1486,69 @@ mod tests {
     fn connection_states_carry_a_tone() {
         assert_eq!(Connection::Live.tone(), "ok");
         assert_eq!(Connection::Offline.label(), "Disconnected");
+    }
+
+    #[test]
+    fn nav_layout_defaults_to_tree_grid_and_reads_legacy_names() {
+        assert_eq!(NavLayout::default(), NavLayout::Grid);
+        assert_eq!(NavLayout::default().label(), "Tree-grid");
+        assert_eq!(NavLayout::Nested.label(), "Tree");
+        assert_eq!(NavLayout::from_stored("tree"), NavLayout::Nested);
+        assert_eq!(NavLayout::from_stored("grid"), NavLayout::Grid);
+        assert_eq!(NavLayout::from_stored("tree-grid"), NavLayout::Grid);
+        assert_eq!(NavLayout::from_stored("nested"), NavLayout::Nested);
+        assert_eq!(NavLayout::from_stored("retired"), NavLayout::Grid);
+    }
+
+    #[test]
+    fn history_caps_at_twenty_five_and_folds_the_current_page() {
+        let mut history = NavigationHistory::default();
+        for index in 0..30 {
+            history.visit(&format!("/p{index}"), &format!("Page {index}"));
+        }
+        assert_eq!(history.len(), NavigationHistory::CAP);
+        assert_eq!(history.entries().first().unwrap().path, "/p5");
+        let last = history.last().cloned().unwrap();
+        history.visit(&last.path, "Renamed");
+        assert_eq!(history.len(), NavigationHistory::CAP);
+        assert_eq!(history.last().unwrap().label, "Renamed");
+        history.visit("  ", "Ignored");
+        assert_eq!(history.len(), NavigationHistory::CAP);
+    }
+
+    #[test]
+    fn history_pops_destinations_until_empty() {
+        let mut history = NavigationHistory::default();
+        history.visit("/overview", "Overview");
+        history.visit("/workloads/pods", "Pods");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.back().unwrap().path, "/workloads/pods");
+        assert_eq!(history.back().unwrap().path, "/overview");
+        assert!(history.is_empty());
+        assert!(history.back().is_none());
+    }
+
+    #[test]
+    fn history_stored_roundtrip_and_legacy_fallback_preserve_labels() {
+        let mut history = NavigationHistory::default();
+        history.visit("/overview", "Overview");
+        history.visit("/workloads/pods", "Pods");
+        let encoded = history.to_stored();
+        let decoded = NavigationHistory::from_stored(&encoded);
+        assert_eq!(decoded.entries(), history.entries());
+        assert_eq!(decoded.last().unwrap().label, "Pods");
+
+        // Legacy rows without a label (or an empty label) fall back to the path.
+        let legacy = NavigationHistory::from_stored(
+            r#"[{"path":"/overview"},{"path":"/workloads/pods","label":""}]"#,
+        );
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy.entries()[0].label, "/overview");
+        assert_eq!(legacy.entries()[1].label, "/workloads/pods");
+
+        // Garbage storage reads as an empty stack rather than panicking.
+        assert!(NavigationHistory::from_stored("not json").is_empty());
+        assert!(NavigationHistory::from_stored("[]").is_empty());
     }
 
     #[test]

@@ -34,13 +34,22 @@ pub fn menu_script() -> String {
   }
 
   function panelOf(trigger) {
+    var controls = trigger.getAttribute('aria-controls');
+    if (controls) {
+      var byId = rootOf(trigger).querySelector('[data-menu-pop][id="' + controls + '"]');
+      if (byId) return byId;
+    }
     if (!trigger.id) return null;
     return rootOf(trigger).querySelector('[data-menu-pop="' + trigger.id + '"]');
   }
 
+  function triggersOf(panel) {
+    if (!panel.id) return [];
+    return [].slice.call(rootOf(panel).querySelectorAll('[data-menu-trigger][aria-controls="' + panel.id + '"], [data-menu-trigger="' + panel.id + '"]'));
+  }
+
   function triggerOf(panel) {
-    if (!panel.id) return null;
-    return rootOf(panel).querySelector('[data-menu-trigger="' + panel.id + '"]');
+    return triggersOf(panel)[0] || null;
   }
 
   function scrimOf(panel) {
@@ -62,14 +71,13 @@ pub fn menu_script() -> String {
 
   function closePanel(panel, restoreFocus) {
     if (!isOpen(panel)) return false;
-    var trigger = triggerOf(panel);
+    var trigger = panel._okOpenTrigger || triggerOf(panel);
     var scrim = scrimOf(panel);
     panel.hidden = true;
+    panel._okOpenTrigger = null;
     if (scrim) scrim.hidden = true;
-    if (trigger) {
-      trigger.setAttribute('aria-expanded', 'false');
-      if (restoreFocus) trigger.focus();
-    }
+    triggersOf(panel).forEach(function (node) { node.setAttribute('aria-expanded', 'false'); });
+    if (trigger && restoreFocus) trigger.focus();
     return true;
   }
 
@@ -79,6 +87,15 @@ pub fn menu_script() -> String {
       if (closePanel(panel, restoreFocus)) closed = true;
     });
     return closed;
+  }
+
+  // The markup leaves aria-expanded to this script, so a Dioxus rerender replaces the
+  // trigger with a fresh node that carries no stale closed state. Seed it from the panel.
+  function initExpanded() {
+    [].slice.call(document.querySelectorAll('[data-menu-trigger]')).forEach(function (trigger) {
+      var panel = panelOf(trigger);
+      trigger.setAttribute('aria-expanded', panel && isOpen(panel) ? 'true' : 'false');
+    });
   }
 
   // Hang the panel under the trigger, right-aligned, clamped to the viewport, and flip
@@ -271,6 +288,12 @@ pub fn menu_script() -> String {
   }
 
   function prepare(panel) {
+    if (panel.id === 'clusterMenu') {
+      var clusterSearch = panel.querySelector('[data-cluster-search]');
+      if (clusterSearch) clusterSearch.value = '';
+      filterClusters(panel, '');
+      return;
+    }
     if (!panel.querySelector('[data-col-list]')) return;
     sync(panel);
     applyHidden(hiddenIds());
@@ -350,9 +373,17 @@ pub fn menu_script() -> String {
     closeAll(false);
     prepare(panel);
     place(panel, trigger);
+    panel._okOpenTrigger = trigger;
     var scrim = scrimOf(panel);
     if (scrim) scrim.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
+    triggersOf(panel).forEach(function (node) { node.setAttribute('aria-expanded', 'true'); });
+    if (panel.id === 'themeMenu') {
+      var picked = panel.querySelector('.tm-row[aria-checked="true"]');
+      if (picked) { picked.focus(); return; }
+      focusFirst(panel);
+      return;
+    }
     if (panel.id === 'nsMenu' && window.matchMedia && window.matchMedia('(hover:hover)').matches) {
       var search = panel.querySelector('[data-ns-search]');
       if (search) {
@@ -360,10 +391,21 @@ pub fn menu_script() -> String {
         return;
       }
     }
+    if (panel.id === 'clusterMenu' && window.matchMedia && window.matchMedia('(hover:hover)').matches) {
+      var clusterSearch = panel.querySelector('[data-cluster-search]');
+      if (clusterSearch) {
+        clusterSearch.focus();
+        return;
+      }
+    }
     focusFirst(panel);
   }
 
   function onPanelClick(panel, target) {
+    if (target.closest('[data-menu-close]')) {
+      closePanel(panel, true);
+      return true;
+    }
     var nsItem = target.closest('[data-nsm]');
     if (nsItem) {
       closePanel(panel, true);
@@ -407,11 +449,31 @@ pub fn menu_script() -> String {
     }
   }
 
+  function filterClusters(panel, value) {
+    var q = (value || '').trim().toLowerCase();
+    var shown = 0;
+    [].slice.call(panel.querySelectorAll('[data-cluster-filter]')).forEach(function (item) {
+      var hit = !q || item.getAttribute('data-cluster-filter').toLowerCase().indexOf(q) >= 0;
+      item.hidden = !hit;
+      if (hit) shown += 1;
+    });
+    [].slice.call(panel.querySelectorAll('.cm-list .menu-group')).forEach(function (group) {
+      group.hidden = shown === 0;
+    });
+    var empty = panel.querySelector('[data-cluster-empty]');
+    if (empty) {
+      empty.hidden = shown > 0;
+      if (!shown) empty.textContent = 'No clusters match “' + value.trim() + '”.';
+    }
+  }
+
   document.addEventListener('input', function (event) {
     var search = event.target;
-    if (!search || search.id !== 'nsmSearch') return;
+    if (!search) return;
     var panel = search.closest('[data-menu-pop]');
-    if (panel && panel.id === 'nsMenu') filterNamespaces(panel, search.value);
+    if (!panel) return;
+    if (search.id === 'nsmSearch' && panel.id === 'nsMenu') filterNamespaces(panel, search.value);
+    if (search.id === 'clusterSearch' && panel.id === 'clusterMenu') filterClusters(panel, search.value);
   });
 
   document.addEventListener('click', function (event) {
@@ -456,7 +518,7 @@ pub fn menu_script() -> String {
     }
     var panel = event.target.closest('[data-menu-pop]');
     if (!panel || !isOpen(panel)) return;
-    var trigger = triggerOf(panel);
+    var trigger = panel._okOpenTrigger || triggerOf(panel);
     if (event.key === 'Tab') {
       event.preventDefault();
       closePanel(panel, true);
@@ -486,8 +548,8 @@ pub fn menu_script() -> String {
     if (event.target.closest('[data-menu-scrim]')) return;
     openPanels().forEach(function (panel) {
       if (panel.contains(event.target)) return;
-      var trigger = triggerOf(panel);
-      if (trigger && trigger.contains(event.target)) return;
+      var onTrigger = triggersOf(panel).some(function (trigger) { return trigger.contains(event.target); });
+      if (onTrigger) return;
       closePanel(panel, false);
     });
   }, true);
@@ -503,6 +565,7 @@ pub fn menu_script() -> String {
   // opened against a node that just left the document so nothing floats over the page.
   document.addEventListener('ok:hydrated', function () {
     closeAll(false);
+    initExpanded();
     [].slice.call(document.querySelectorAll('[data-menu-pop]')).forEach(function (panel) {
       if (panel.querySelector('[data-col-list]')) sync(panel);
     });
@@ -513,6 +576,7 @@ pub fn menu_script() -> String {
   [].slice.call(document.querySelectorAll('[data-menu-pop]')).forEach(function (panel) {
     if (panel.querySelector('[data-col-list]')) sync(panel);
   });
+  initExpanded();
 })();
 </script>"#
         .to_string()
@@ -538,6 +602,8 @@ mod tests {
             "trigger.focus()",
             "aria-expanded', 'false'",
             "trigger.setAttribute('aria-expanded', 'true')",
+            "function initExpanded()",
+            "initExpanded();",
         ] {
             assert!(js.contains(needle), "menu script lost {needle}");
         }
@@ -575,6 +641,29 @@ mod tests {
             "toggleItem.hasAttribute('data-col')",
         ] {
             assert!(js.contains(needle), "namespace filter script lost {needle}");
+        }
+    }
+
+    #[test]
+    fn script_covers_the_cluster_menu_and_shared_breadcrumb_triggers() {
+        let js = menu_script();
+        for needle in [
+            "function triggersOf(panel)",
+            "trigger.getAttribute('aria-controls')",
+            "triggersOf(panel).forEach",
+            "triggersOf(panel).some",
+            "panel._okOpenTrigger",
+            "target.closest('[data-menu-close]')",
+            "function filterClusters(panel, value)",
+            "data-cluster-filter",
+            "No clusters match “' + value.trim() + '”.'",
+            "if (panel.id === 'clusterMenu')",
+            "if (search.id === 'clusterSearch' && panel.id === 'clusterMenu')",
+        ] {
+            assert!(
+                js.contains(needle),
+                "cluster/breadcrumb menu script lost {needle}"
+            );
         }
     }
 
