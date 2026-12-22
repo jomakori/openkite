@@ -237,6 +237,13 @@
   }
 }
 
+@media (max-width: 767px) {
+  /* console.css hides .topbar-extra on phones; .theme-split would otherwise win on order */
+  .theme-split.topbar-extra {
+    display: none;
+  }
+}
+
 @media (max-width: 560px) {
   .tm-cols[data-mode="system"] {
     gap: 6px;
