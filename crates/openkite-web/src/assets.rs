@@ -64,8 +64,11 @@ pub async fn serve(
 /// ES module that never initializes itself, it only exports `init`/
 /// `initSync` for the page to call.
 #[cfg(feature = "hydrate")]
-pub fn script_tag() -> &'static str {
-    "<script type=\"module\">import init from \"/assets/openkite.js\"; init().catch(e => console.error(\"openkite hydration failed\", e));</script>"
+pub fn script_tag() -> String {
+    let v = openkite_ui::VERSION;
+    format!(
+        "<script type=\"module\">import init from \"/assets/openkite.js?v={v}\"; init(\"/assets/openkite_bg.wasm?v={v}\").catch(e => console.error(\"openkite hydration failed\", e));</script>"
+    )
 }
 
 /// Empty when the feature is off, so default builds serve plain SSR HTML

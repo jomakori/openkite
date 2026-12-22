@@ -492,6 +492,7 @@ mod server {
     ) -> String {
         let body = body_inner;
         let script_tag = assets::script_tag();
+        let v = openkite_ui::VERSION;
         let shell_script = crate::wire_shell::shell_script();
         let menu_script = crate::wire_menu::menu_script();
         let inspector_script = crate::wire_inspector::inspector_script();
@@ -501,7 +502,7 @@ mod server {
             format!("{props_script}\n{page_script}\n")
         };
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n<link rel=\"stylesheet\" href=\"/styles/search.css\">\n<link rel=\"stylesheet\" href=\"/styles/shell.css\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/search.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/shell.css?v={v}\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
         )
     }
 
@@ -1059,7 +1060,10 @@ mod server {
                 "#ok-shell-root must come after the #ok-shell chrome it wraps"
             );
             assert!(
-                html.contains("import init from \"/assets/openkite.js\""),
+                html.contains(&format!(
+                    "import init from \"/assets/openkite.js?v={}\"",
+                    openkite_ui::VERSION
+                )),
                 "document must boot the wasm module via an explicit init() call: {html}"
             );
         }
@@ -1094,7 +1098,10 @@ mod server {
                 "hydrate reads exactly one payload, so /events must ship exactly one"
             );
             assert!(
-                html.contains("import init from \"/assets/openkite.js\""),
+                html.contains(&format!(
+                    "import init from \"/assets/openkite.js?v={}\"",
+                    openkite_ui::VERSION
+                )),
                 "the events page must boot the wasm module"
             );
             assert!(
