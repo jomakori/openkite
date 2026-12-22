@@ -2,7 +2,9 @@
 
 use dioxus::prelude::*;
 use openkite_ui::nav::CATALOGUE;
-use openkite_ui::table::{columns, key_opens_row, Density, Row, Sort, SortDir, TableState};
+use openkite_ui::table::{
+    columns, key_opens_row, row_actions, Density, Row, Sort, SortDir, TableState,
+};
 use openkite_ui::table_view::ResourceTable;
 
 fn pod(name: &str, namespace: &str, status: &str, age: &str, restarts: &str) -> Row {
@@ -387,11 +389,19 @@ fn every_catalogue_kind_gets_a_row_with_the_open_contract() {
             "{}: no checkbox control",
             kind.key.as_ref()
         );
-        assert!(
-            html.contains("data-part=\"action\""),
-            "{}: no row action",
-            kind.key.as_ref()
-        );
+        if row_actions(kind.key.as_ref()).is_empty() {
+            assert!(
+                !html.contains("data-part=\"action\""),
+                "{}: offers actions the catalogue forbids",
+                kind.key.as_ref()
+            );
+        } else {
+            assert!(
+                html.contains("data-part=\"action\""),
+                "{}: no row action",
+                kind.key.as_ref()
+            );
+        }
         assert_eq!(html.matches("data-id=").count(), 1, "{}", kind.key.as_ref());
         // The header must come from the kind's own column set, not a fixed list.
         let cols = columns(kind.key.as_ref());

@@ -64,6 +64,15 @@ pub struct ThemeScopeProps {
 pub fn ThemeScope(props: ThemeScopeProps) -> Element {
     let settings = props.settings.clone();
     let theme = settings.theme(props.system);
+    let imported_active = settings
+        .imported
+        .as_ref()
+        .is_some_and(|imported| imported.id == theme.id);
+    let scope_style = if imported_active {
+        settings.css_vars(props.system)
+    } else {
+        String::new()
+    };
     // The appearance selectors key off the document root; keep it in step with the
     // scope so a light preset is not stuck under the server-rendered dark defaults.
     // Props are not reactive, so mirror the resolved theme into a signal the effect reads.
@@ -75,7 +84,7 @@ pub fn ThemeScope(props: ThemeScopeProps) -> Element {
     use_effect(move || {
         let (id, appearance) = applied();
         let script = format!(
-            "const root=document.documentElement;root.dataset.theme={:?};root.dataset.appearance={:?};",
+            "const root=document.documentElement;root.dataset.theme={:?};root.dataset.appearance={:?};root.removeAttribute('style');",
             id,
             appearance.as_str()
         );
@@ -83,14 +92,27 @@ pub fn ThemeScope(props: ThemeScopeProps) -> Element {
             let _ = dioxus::document::eval(&script).await;
         });
     });
-    rsx! {
-        div {
-            class: "theme-scope",
-            "data-theme": "{theme.id}",
-            "data-appearance": "{theme.appearance.as_str()}",
-            "data-density": "{settings.density.as_str()}",
-            style: settings.css_vars(props.system),
-            {props.children}
+    // Built-in presets paint from `html[data-theme]` rules emitted in the document
+    // head; the wrapper only carries the density, plus an inline style for a custom
+    // imported theme (the one case the head CSS cannot know about).
+    let density = settings.density.as_str();
+    let children = props.children;
+    if imported_active {
+        rsx! {
+            div {
+                class: "theme-scope",
+                "data-density": "{density}",
+                style: "{scope_style}",
+                {children}
+            }
+        }
+    } else {
+        rsx! {
+            div {
+                class: "theme-scope",
+                "data-density": "{density}",
+                {children}
+            }
         }
     }
 }

@@ -14,12 +14,28 @@ ARG OPENKITE_VERSION
 ENV OPENKITE_VERSION=${OPENKITE_VERSION}
 WORKDIR /src
 COPY . .
+# Binaryen pinned for the wasm-opt -Oz pass over the hydration bundle.
+ARG TARGETARCH
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+        amd64) binarch=x86_64; sha=1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd ;; \
+        arm64) binarch=aarch64; sha=9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df ;; \
+        *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/binaryen.tar.gz "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-${binarch}-linux.tar.gz"; \
+    echo "${sha}  /tmp/binaryen.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/binaryen; \
+    tar -xzf /tmp/binaryen.tar.gz -C /opt/binaryen --strip-components=1; \
+    ln -s /opt/binaryen/bin/wasm-opt /usr/local/bin/wasm-opt; \
+    rm /tmp/binaryen.tar.gz
 RUN rustup target add wasm32-unknown-unknown \
     && cargo install wasm-bindgen-cli --version 0.2.130 --locked \
     && cargo build --release -p openkite-web --target wasm32-unknown-unknown --features hydrate \
     && mkdir -p /assets \
     && wasm-bindgen --target web --out-dir /assets --out-name openkite --no-typescript \
-        target/wasm32-unknown-unknown/release/openkite_web.wasm
+        target/wasm32-unknown-unknown/release/openkite_web.wasm \
+    && wasm-opt -Oz --enable-bulk-memory-opt --enable-nontrapping-float-to-int /assets/openkite_bg.wasm -o /assets/openkite_bg.opt.wasm \
+    && mv /assets/openkite_bg.opt.wasm /assets/openkite_bg.wasm
 
 FROM rust:1.100-bookworm AS build
 ARG OPENKITE_VERSION

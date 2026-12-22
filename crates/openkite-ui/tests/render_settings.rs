@@ -1,9 +1,13 @@
 //! The settings sheet: it renders the picker, applies density, and a switch
 //! changes the tokens the surfaces below it paint with — without a reload.
 
+use std::io::Write;
+use std::process::{Command, Stdio};
+
 use dioxus::prelude::*;
 use openkite_ui::settings::{
-    builtin_themes, parse_zed_theme, Appearance, Density, Preference, Settings,
+    builtin_theme_css, builtin_themes, parse_zed_theme, theme_boot_script, Appearance, Density,
+    Preference, Settings,
 };
 use openkite_ui::settings_view::{SettingsSheet, ThemeScope};
 use openkite_ui::{NavLayout, Range};
@@ -76,6 +80,63 @@ fn tag_containing<'a>(html: &'a str, needle: &str) -> &'a str {
     let start = html[..at].rfind('<').expect("tag opens before attribute");
     let end = html[at..].find('>').expect("tag closes") + at;
     &html[start..=end]
+}
+
+/// Runs the pre-paint boot script against a tiny DOM shim in node and returns
+/// the root dataset plus the custom properties it wrote.
+fn run_theme_boot(saved: Option<&str>, system_dark: bool) -> serde_json::Value {
+    let stored = saved
+        .map(|value| serde_json::to_string(value).expect("saved settings encode as JSON"))
+        .unwrap_or_else(|| "null".to_string());
+    let harness = format!(
+        r#"
+const props = {{}};
+globalThis.localStorage = {{
+  getItem: function (key) {{ return key === 'openkite.settings' ? {stored} : null; }},
+  setItem: function () {{}},
+  removeItem: function () {{}},
+}};
+globalThis.window = {{
+  matchMedia: function (query) {{ return {{ matches: {system_dark} }}; }},
+}};
+globalThis.document = {{
+  documentElement: {{
+    dataset: {{}},
+    style: {{
+      setProperty: function (name, value) {{ props[name] = value; }},
+    }},
+  }},
+}};
+{script}
+process.stdout.write(JSON.stringify({{
+  appearance: document.documentElement.dataset.appearance,
+  theme: document.documentElement.dataset.theme,
+  props: props,
+}}));
+"#,
+        stored = stored,
+        system_dark = system_dark,
+        script = theme_boot_script(),
+    );
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("node must be on PATH to exercise the theme boot script");
+    let mut stdin = child.stdin.take().expect("node stdin is piped");
+    stdin
+        .write_all(harness.as_bytes())
+        .expect("write the boot harness to node");
+    drop(stdin);
+    let output = child.wait_with_output().expect("collect node output");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("node prints JSON")
 }
 
 #[test]
@@ -192,16 +253,123 @@ fn the_appearance_switch_offers_system_light_and_dark() {
 }
 
 #[test]
-fn the_default_follows_the_system_and_paints_that_half_of_the_pair() {
+fn builtin_theme_css_publishes_every_preset_on_the_document_root() {
+    let css = builtin_theme_css();
+    for theme in builtin_themes() {
+        let rule = format!(r#"html[data-theme="{}"]{{{}}}"#, theme.id, theme.css_vars());
+        assert!(css.contains(&rule), "{}", theme.id);
+    }
+    assert_eq!(css.matches(r#"html[data-theme=""#).count(), 24);
+    assert!(
+        css.contains(r#"html[data-theme="frost-dark"]{--bg:oklch(0.185 0.004 286);"#),
+        "{css}"
+    );
+    assert!(
+        css.contains(r#"html[data-theme="frost"]{--bg:oklch(0.971 0.003 286);"#),
+        "{css}"
+    );
+}
+
+#[test]
+fn boot_script_resolves_system_defaults_before_first_paint() {
+    let dark = run_theme_boot(None, true);
+    assert_eq!(dark["appearance"].as_str(), Some("dark"));
+    assert_eq!(dark["theme"].as_str(), Some("frost-dark"));
+
+    let light = run_theme_boot(None, false);
+    assert_eq!(light["appearance"].as_str(), Some("light"));
+    assert_eq!(light["theme"].as_str(), Some("frost"));
+}
+
+#[test]
+fn boot_script_honours_saved_preference_and_slots() {
+    let pinned_light = run_theme_boot(
+        Some(r#"{"preference":"light","theme_light":"github-light","theme_dark":"dracula"}"#),
+        true,
+    );
+    assert_eq!(pinned_light["appearance"].as_str(), Some("light"));
+    assert_eq!(pinned_light["theme"].as_str(), Some("github-light"));
+
+    let pinned_dark = run_theme_boot(
+        Some(r#"{"preference":"dark","theme_light":"github-light","theme_dark":"dracula"}"#),
+        false,
+    );
+    assert_eq!(pinned_dark["appearance"].as_str(), Some("dark"));
+    assert_eq!(pinned_dark["theme"].as_str(), Some("dracula"));
+
+    let followed = run_theme_boot(
+        Some(r#"{"preference":"system","theme_light":"github-light","theme_dark":"dracula"}"#),
+        true,
+    );
+    assert_eq!(followed["appearance"].as_str(), Some("dark"));
+    assert_eq!(followed["theme"].as_str(), Some("dracula"));
+}
+
+#[test]
+fn boot_script_falls_back_when_settings_are_missing_or_corrupt() {
+    for raw in ["", "{not json", "null", r#"{"preference":"sepia"}"#] {
+        let resolved = run_theme_boot(Some(raw), false);
+        assert_eq!(
+            resolved["appearance"].as_str(),
+            Some("light"),
+            "{raw}: {resolved}"
+        );
+        assert_eq!(
+            resolved["theme"].as_str(),
+            Some("frost"),
+            "{raw}: {resolved}"
+        );
+    }
+
+    let dark = run_theme_boot(Some(r#"{"preference":"dark"}"#), false);
+    assert_eq!(dark["appearance"].as_str(), Some("dark"));
+    assert_eq!(dark["theme"].as_str(), Some("frost-dark"));
+
+    let light = run_theme_boot(Some(r#"{"preference":"light","theme_light":""}"#), true);
+    assert_eq!(light["appearance"].as_str(), Some("light"));
+    assert_eq!(light["theme"].as_str(), Some("frost"));
+}
+
+#[test]
+fn boot_script_restores_imported_theme_tokens_before_first_paint() {
+    let saved = r##"{"preference":"light","theme_light":"zed-imported","theme_dark":"frost-dark","imported":{"id":"zed-imported","name":"Imported","appearance":"light","tokens":[["bg","#010203"],["fg","#fefefe"]]}}"##;
+    let resolved = run_theme_boot(Some(saved), false);
+    assert_eq!(resolved["appearance"].as_str(), Some("light"));
+    assert_eq!(resolved["theme"].as_str(), Some("zed-imported"));
+    assert_eq!(resolved["props"]["--bg"].as_str(), Some("#010203"));
+    assert_eq!(resolved["props"]["--fg"].as_str(), Some("#fefefe"));
+
+    let other_slot = r##"{"preference":"dark","theme_light":"zed-imported","theme_dark":"frost-dark","imported":{"id":"zed-imported","name":"Imported","appearance":"light","tokens":[["bg","#010203"]]}}"##;
+    let mismatch = run_theme_boot(Some(other_slot), false);
+    assert_eq!(mismatch["appearance"].as_str(), Some("dark"));
+    assert_eq!(mismatch["theme"].as_str(), Some("frost-dark"));
+    assert!(mismatch["props"]
+        .as_object()
+        .expect("props object")
+        .is_empty());
+}
+
+#[test]
+fn the_wrapper_leaves_builtin_theme_painting_to_the_head_boot() {
     let dark = render_with(Settings::default(), Appearance::Dark, true);
-    assert!(dark.contains(r#"data-theme="frost-dark""#), "{dark}");
-    assert!(dark.contains(r#"data-appearance="dark""#), "{dark}");
-    assert!(dark.contains("--bg:oklch(0.185 0.004 286)"), "{dark}");
+    let dark_scope = tag_containing(&dark, "theme-scope");
+    assert!(!dark_scope.contains("data-theme="), "{dark_scope}");
+    assert!(!dark_scope.contains("data-appearance="), "{dark_scope}");
+    assert!(!dark_scope.contains("style="), "{dark_scope}");
+    assert!(
+        dark_scope.contains(r#"data-density="comfortable""#),
+        "{dark_scope}"
+    );
 
     let light = render_with(Settings::default(), Appearance::Light, true);
-    assert!(light.contains(r#"data-theme="frost""#), "{light}");
-    assert!(light.contains(r#"data-appearance="light""#), "{light}");
-    assert!(light.contains("--bg:oklch(0.971 0.003 286)"), "{light}");
+    let light_scope = tag_containing(&light, "theme-scope");
+    assert!(!light_scope.contains("data-theme="), "{light_scope}");
+    assert!(!light_scope.contains("data-appearance="), "{light_scope}");
+    assert!(!light_scope.contains("style="), "{light_scope}");
+    assert!(
+        light_scope.contains(r#"data-density="comfortable""#),
+        "{light_scope}"
+    );
 }
 
 #[test]
@@ -211,8 +379,14 @@ fn pinning_an_appearance_overrides_the_system_report() {
         ..Settings::default()
     };
     let html = render_with(settings, Appearance::Dark, true);
-    assert!(html.contains(r#"data-theme="frost""#), "{html}");
-    assert!(!html.contains(r#"data-theme="frost-dark""#), "{html}");
+    let scope = tag_containing(&html, "theme-scope");
+    assert!(!scope.contains("data-theme="), "{scope}");
+    assert!(!scope.contains("data-appearance="), "{scope}");
+    assert!(!scope.contains("style="), "{scope}");
+    let light_row = tag_containing(&html, r#"data-theme-id="frost""#);
+    assert!(light_row.contains("theme-row on"), "{light_row}");
+    let dark_row = tag_containing(&html, r#"data-theme-id="frost-dark""#);
+    assert!(dark_row.contains("theme-row off"), "{dark_row}");
 }
 
 #[test]
@@ -220,9 +394,14 @@ fn switching_theme_changes_the_tokens_without_a_reload() {
     let mut settings = Settings::default();
     settings.set_theme("catppuccin-mocha");
     let html = render(settings, true);
-    assert!(html.contains(r#"data-theme="catppuccin-mocha""#), "{html}");
-    assert!(html.contains("--bg:oklch(0.243 0.030 284)"), "{html}");
-    assert!(html.contains("--accent:oklch(0.766 0.111 260)"), "{html}");
+    let scope = tag_containing(&html, "theme-scope");
+    assert!(!scope.contains("style="), "{scope}");
+    assert!(!html.contains("--bg:"), "{html}");
+    let row = tag_containing(&html, r#"data-theme-id="catppuccin-mocha""#);
+    assert!(row.contains("theme-row on"), "{row}");
+    // The tokens move to the root-scoped stylesheet, not the wrapper.
+    assert!(builtin_theme_css()
+        .contains(r#"html[data-theme="catppuccin-mocha"]{--bg:oklch(0.243 0.030 284);"#));
 }
 
 #[test]
@@ -232,9 +411,12 @@ fn an_imported_theme_paints_its_own_colours() {
     let mut settings = Settings::default();
     settings.use_theme(parse_zed_theme(json).expect("theme"));
     let html = render(settings, true);
-    assert!(html.contains(r#"data-theme="zed-imported""#), "{html}");
-    assert!(html.contains("--bg:#010203"), "{html}");
-    assert!(html.contains("--fg:#fefefe"), "{html}");
+    let scope = tag_containing(&html, "theme-scope");
+    assert!(!scope.contains("data-theme="), "{scope}");
+    assert!(!scope.contains("data-appearance="), "{scope}");
+    assert!(scope.contains("style="), "{scope}");
+    assert!(scope.contains("--bg:#010203"), "{scope}");
+    assert!(scope.contains("--fg:#fefefe"), "{scope}");
 }
 
 #[test]

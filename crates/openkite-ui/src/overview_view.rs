@@ -712,24 +712,21 @@ impl UsageRange {
     }
 }
 
-/// Why a usage card cannot honestly plot a selected range.
+/// Why a usage card cannot plot a reading.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RangeUnavailable {
     Source,
     NoSamples,
-    NoTimestamps,
 }
 
-/// Select the samples a usage card may draw for `range`.
+/// Select the samples a usage card draws for `metric`.
 ///
-/// [`Series`] is an untimed run of readings: it records neither when each sample
-/// was taken nor how long its window spans. A 1h/6h/24h slice cannot be derived
-/// from it, so a non-empty series is unavailable for every range instead of
-/// re-plotting the same samples under three different labels.
-fn usage_window<'a>(
+/// [`Series`] is an untimed run of readings, so it cannot be sliced to the
+/// selected range. A non-empty series still draws as the samples the source
+/// has returned; an empty one stays unavailable until the first scrape.
+fn usage_series<'a>(
     metrics: &'a MetricsView,
     metric: &str,
-    _range: UsageRange,
 ) -> Result<&'a Series, RangeUnavailable> {
     if !metrics.source.is_available() {
         return Err(RangeUnavailable::Source);
@@ -740,7 +737,7 @@ fn usage_window<'a>(
     if series.is_empty() {
         return Err(RangeUnavailable::NoSamples);
     }
-    Err(RangeUnavailable::NoTimestamps)
+    Ok(series)
 }
 
 /// The four clickable usage chart cards. Gauges and the inline drill-down are
@@ -771,7 +768,7 @@ fn UsageCharts(props: UsageChartsProps) -> Element {
             for (key, label, colour) in cards {
                 {
                     let on_open = EventHandler::new(move |metric: String| metric_detail.set(Some(metric)));
-                    match usage_window(&metrics, key, range) {
+                    match usage_series(&metrics, key) {
                         Ok(window) => {
                             let series = vec![WorkloadSeries::new(label, colour, window.clone())];
                             rsx! {
@@ -785,51 +782,6 @@ fn UsageCharts(props: UsageChartsProps) -> Element {
                                     metric: key.to_owned(),
                                     scope: scope.clone(),
                                     on_open: Some(on_open),
-                                }
-                            }
-                        }
-                        Err(RangeUnavailable::NoTimestamps) => {
-                            let on_click = on_open;
-                            let on_key = on_open;
-                            let click_key = key.to_owned();
-                            let keyboard_key = key.to_owned();
-                            rsx! {
-                                figure {
-                                    class: "chart-card clickable",
-                                    "data-od-id": "workload-chart",
-                                    "data-state": "unavailable",
-                                    "data-visible": "true",
-                                    "data-source": metrics.source.id(),
-                                    "data-threshold": "{metrics.threshold.warn}",
-                                    "data-metric": "{key}",
-                                    "data-scope": "{scope}",
-                                    "data-range": "{range_id}",
-                                    "data-unavailable": "timestamps",
-                                    role: "button",
-                                    tabindex: "0",
-                                    onclick: move |_| on_click.call(click_key.clone()),
-                                    onkeydown: move |event: KeyboardEvent| {
-                                        let activates = match event.key() {
-                                            Key::Enter => true,
-                                            Key::Character(ref text) => crate::table::key_opens_row(text),
-                                            _ => false,
-                                        };
-                                        if activates {
-                                            event.prevent_default();
-                                            on_key.call(keyboard_key.clone());
-                                        }
-                                    },
-                                    figcaption {
-                                        span { class: "ct", "{label}" }
-                                        span { class: "cs",
-                                            span { class: "chart-src", "data-source": metrics.source.id(), "{metrics.source.label()}" }
-                                            span { class: "chart-sub", "{range_id} unavailable" }
-                                        }
-                                    }
-                                    div { class: "chart-empty", role: "status", "data-empty": "timestamps",
-                                        span { class: "chart-empty-title", "Range unavailable" }
-                                        span { class: "chart-empty-hint", "Samples have no timestamps, so the {range_id} window cannot be selected." }
-                                    }
                                 }
                             }
                         }
@@ -1535,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_range_selection_changes_the_unavailable_state_instead_of_replotting_untimed_samples() {
+    fn usage_range_selection_plots_untimed_samples_for_each_range() {
         use crate::metrics::MetricSource;
 
         let metrics = MetricsView {
@@ -1547,8 +1499,8 @@ mod tests {
         for range in UsageRange::ALL {
             let html = render_usage(metrics.clone(), range);
             assert!(
-                !html.contains("class=\"line\""),
-                "untimed samples must not be plotted as a {} window: {html}",
+                html.contains("class=\"line\""),
+                "untimed samples must plot for the {} range: {html}",
                 range.id()
             );
             assert!(
@@ -1556,13 +1508,14 @@ mod tests {
                 "{html}"
             );
             assert!(
-                html.contains(&format!(
-                    "Samples have no timestamps, so the {} window cannot be selected.",
-                    range.id()
-                )),
-                "{html}"
+                html.contains(&format!("{} window", range.id())),
+                "the selected range is named on the chart: {html}"
             );
-            assert!(html.contains("data-unavailable=\"timestamps\""), "{html}");
+            assert!(
+                !html.contains("Range unavailable"),
+                "non-empty samples are not a range failure: {html}"
+            );
+            assert!(!html.contains("data-unavailable=\"timestamps\""), "{html}");
             rendered.push(html);
         }
         assert_ne!(rendered[0], rendered[1]);
@@ -1570,7 +1523,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_window_names_the_honest_reason_a_range_is_unavailable() {
+    fn usage_series_names_the_honest_reason_a_range_is_unavailable() {
         use crate::metrics::MetricSource;
 
         let mut metrics = MetricsView {
@@ -1578,21 +1531,13 @@ mod tests {
             ..MetricsView::default()
         };
         assert_eq!(
-            usage_window(&metrics, "cpu", UsageRange::OneHour),
+            usage_series(&metrics, "cpu"),
             Err(RangeUnavailable::NoSamples)
         );
         metrics.cpu = Series::with_samples([10, 20]);
-        for range in UsageRange::ALL {
-            assert_eq!(
-                usage_window(&metrics, "cpu", range),
-                Err(RangeUnavailable::NoTimestamps)
-            );
-        }
+        assert_eq!(usage_series(&metrics, "cpu"), Ok(&metrics.cpu));
         metrics.source = MetricSource::Absent;
-        assert_eq!(
-            usage_window(&metrics, "cpu", UsageRange::OneHour),
-            Err(RangeUnavailable::Source)
-        );
+        assert_eq!(usage_series(&metrics, "cpu"), Err(RangeUnavailable::Source));
     }
 
     #[test]

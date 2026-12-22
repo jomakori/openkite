@@ -83,7 +83,7 @@ struct HarnessProps {
 #[component]
 fn Harness(props: HarnessProps) -> Element {
     rsx! {
-        div { class: "theme-scope", "data-theme": "dark",
+        div { class: "theme-scope", "data-density": "comfortable",
             div { class: "dlg-scrim",
                 ManifestEditor {
                     title: props.title.clone(),
@@ -113,9 +113,12 @@ fn main() {
     let html = dioxus_ssr::render(&dom);
     // The real shell inlines the icon sprite; the dump has to do the same or <use> draws nothing.
     let sprite = include_str!("../assets/icons.svg");
+    let theme_css = openkite_ui::builtin_theme_css();
     let page = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!doctype html><html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\"><head><meta charset=\"utf-8\">\
+         <meta name=\"color-scheme\" content=\"light dark\">\
          <title>openkite · manifest</title>\
+         <style id=\"ok-theme-css\">{theme_css}</style>\
          <link rel=\"stylesheet\" href=\"{}/assets/console.css\"></head>\
          <body class=\"console\">{sprite}{html}</body></html>",
         env!("CARGO_MANIFEST_DIR")

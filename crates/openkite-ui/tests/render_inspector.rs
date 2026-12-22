@@ -85,15 +85,6 @@ fn open_on(kind: &str, tab: Tab) -> InspectorState {
     state
 }
 
-/// Force a panel that no kind currently offers a tab for, so its renderer stays covered
-/// for when the server starts returning resource links or CRD schemas.
-fn open_panel(tab: Tab) -> InspectorState {
-    let mut state = InspectorState::default();
-    state.open("crd/prod/widgets");
-    state.tab = tab;
-    state
-}
-
 fn rendered_tab_ids(html: &str) -> Vec<&str> {
     html.split("data-tab=\"")
         .skip(1)
@@ -466,7 +457,7 @@ fn resource_links_are_followable() {
         }],
         ..InspectorData::default()
     };
-    let html = render("crds", open_panel(Tab::Resources), data);
+    let html = render("deployments", open_on("deployments", Tab::Resources), data);
     assert!(html.contains("data-goto=\"deployment/prod/api\""), "{html}");
     assert!(html.contains("Deployment/api"), "{html}");
 }
@@ -504,7 +495,11 @@ fn events_panel_marks_warnings() {
 
 #[test]
 fn schema_panel_falls_back_to_one_field() {
-    let html = render("crds", open_panel(Tab::Schema), InspectorData::default());
+    let html = render(
+        "crds",
+        open_on("crds", Tab::Schema),
+        InspectorData::default(),
+    );
     assert_eq!(html.matches("class=\"schema-row\"").count(), 1, "{html}");
     assert!(html.contains("No schema published"), "{html}");
 }
@@ -516,7 +511,7 @@ fn nested_schema_rows_indent_by_depth() {
             .with_children(vec![SchemaNode::new("replicas", "integer", "Pod count")])],
         ..InspectorData::default()
     };
-    let html = render("crds", open_panel(Tab::Schema), data);
+    let html = render("crds", open_on("crds", Tab::Schema), data);
     assert!(html.contains("data-depth=\"0\""), "{html}");
     assert!(html.contains("data-depth=\"1\""), "{html}");
     assert!(html.contains("Pod count"), "{html}");

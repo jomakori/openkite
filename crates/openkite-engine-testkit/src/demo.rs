@@ -16,6 +16,10 @@ pub const GADGET_VERSION: &str = "v1";
 pub const GADGET_KIND: &str = "Gadget";
 pub const GADGET_PLURAL: &str = "gadgets";
 
+/// The aggregated metrics API that reports live pod and node usage.
+pub const METRICS_GROUP: &str = "metrics.k8s.io";
+pub const METRICS_VERSION: &str = "v1beta1";
+
 /// The kinds the console reads, one definition each.
 struct Kinds {
     namespaces: ResourceDef,
@@ -28,6 +32,8 @@ struct Kinds {
     applicationsets: ResourceDef,
     crds: ResourceDef,
     gadgets: ResourceDef,
+    pod_metrics: ResourceDef,
+    node_metrics: ResourceDef,
 }
 
 impl Kinds {
@@ -82,14 +88,38 @@ impl Kinds {
                 ];
                 def
             },
+            // The metrics API is read-only: metrics-server serves usage, never writes.
+            pod_metrics: read_only(ResourceDef::new(
+                METRICS_GROUP,
+                METRICS_VERSION,
+                "PodMetrics",
+                "pods",
+                true,
+            )),
+            node_metrics: read_only(ResourceDef::new(
+                METRICS_GROUP,
+                METRICS_VERSION,
+                "NodeMetrics",
+                "nodes",
+                false,
+            )),
         }
     }
 }
 
+/// Restricts a resource definition to the three verbs a metrics reader calls.
+fn read_only(mut def: ResourceDef) -> ResourceDef {
+    def.verbs = ["get", "list", "watch"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    def
+}
+
 /// A small cluster: three namespaces, two nodes, four deployments, six pods across the
-/// phases the console colours differently, two events, four ArgoCD applications across
-/// three projects (one degraded, one out of sync, one never synced), three AppProjects and
-/// two repo connections.
+/// phases the console colours differently, pod and node usage from the metrics API, two
+/// events, four ArgoCD applications across three projects (one degraded, one out of sync,
+/// one never synced), three AppProjects and two repo connections.
 pub fn scenario() -> Scenario {
     let kinds = Kinds::new();
     let mut scenario = Scenario::new()
@@ -102,7 +132,9 @@ pub fn scenario() -> Scenario {
         .with_resource(kinds.projects.clone())
         .with_resource(kinds.applicationsets.clone())
         .with_resource(kinds.crds.clone())
-        .with_resource(kinds.gadgets.clone());
+        .with_resource(kinds.gadgets.clone())
+        .with_resource(kinds.pod_metrics.clone())
+        .with_resource(kinds.node_metrics.clone());
 
     for name in ["demo", "kube-system", "argocd"] {
         scenario = scenario.add(
@@ -212,6 +244,45 @@ pub fn scenario() -> Scenario {
                         "state": state,
                     }],
                 },
+            }),
+        );
+    }
+
+    // Only running pods report usage: the Pending frontend and Failed migration have no
+    // metrics entry, so the console's "no sample for this pod" path stays reachable.
+    for (name, cpu, memory) in [
+        ("api-7d9f-abcde", "120m", "180Mi"),
+        ("api-7d9f-fghij", "90m", "140Mi"),
+        ("worker-5b6c-klmno", "200m", "210Mi"),
+        ("cache-2f1a-uvwxy", "310m", "420Mi"),
+    ] {
+        scenario = scenario.add(
+            &kinds.pod_metrics,
+            json!({
+                "apiVersion": format!("{METRICS_GROUP}/{METRICS_VERSION}"),
+                "kind": "PodMetrics",
+                "metadata": {"name": name, "namespace": NAMESPACE},
+                "timestamp": "2026-01-04T09:11:00Z",
+                "window": "30s",
+                "containers": [{
+                    "name": "app",
+                    "usage": {"cpu": cpu, "memory": memory},
+                }],
+            }),
+        );
+    }
+
+    // Node usage includes system pods, so these totals exceed the demo pods' own usage.
+    for (name, cpu, memory) in [("demo-a", "1250m", "4500Mi"), ("demo-b", "2600m", "9800Mi")] {
+        scenario = scenario.add(
+            &kinds.node_metrics,
+            json!({
+                "apiVersion": format!("{METRICS_GROUP}/{METRICS_VERSION}"),
+                "kind": "NodeMetrics",
+                "metadata": {"name": name},
+                "timestamp": "2026-01-04T09:11:00Z",
+                "window": "30s",
+                "usage": {"cpu": cpu, "memory": memory},
             }),
         );
     }

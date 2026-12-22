@@ -666,6 +666,59 @@ pub fn default_theme(appearance: Appearance) -> Theme {
     })
 }
 
+/// Every built-in preset as a root-scoped rule. The document root carries the
+/// resolved `data-theme` before first paint (see [`theme_boot_script`]), so the
+/// browser can apply the right tokens while parsing the first stylesheet.
+pub fn builtin_theme_css() -> String {
+    builtin_themes()
+        .into_iter()
+        .map(|theme| format!("html[data-theme=\"{}\"]{{{}}}", theme.id, theme.css_vars()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Resolves the saved appearance and theme from `localStorage['openkite.settings']`,
+/// falling back to the OS preference and the frost pair. Runs parser-blocking in
+/// `<head>` so the first paint already paints with the right root dataset (and
+/// restores an imported theme's token overrides inline on the root).
+pub fn theme_boot_script() -> String {
+    r#"(function () {
+  var saved = {};
+  try {
+    var raw = localStorage.getItem('openkite.settings');
+    if (raw) saved = JSON.parse(raw);
+  } catch (error) {}
+  if (!saved || typeof saved !== 'object') saved = {};
+  var dark =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var preferred = saved.preference;
+  var appearance =
+    preferred === 'light' || preferred === 'dark'
+      ? preferred
+      : dark
+        ? 'dark'
+        : 'light';
+  var theme =
+    appearance === 'dark'
+      ? saved.theme_dark || 'frost-dark'
+      : saved.theme_light || 'frost';
+  var root = document.documentElement;
+  root.dataset.appearance = appearance;
+  root.dataset.theme = theme;
+  var imported = saved.imported;
+  if (imported && imported.id === theme && Array.isArray(imported.tokens)) {
+    for (var i = 0; i < imported.tokens.length; i++) {
+      var token = imported.tokens[i];
+      if (Array.isArray(token) && token.length === 2 && typeof token[0] === 'string') {
+        root.style.setProperty('--' + token[0], String(token[1]));
+      }
+    }
+  }
+})();"#
+        .to_owned()
+}
+
 /// A Zed theme file, reduced to the tokens the console can honour.
 #[derive(Debug, Deserialize)]
 struct ZedFile {

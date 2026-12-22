@@ -228,20 +228,52 @@ mod server {
         ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG)
     }
 
-    async fn styles() -> impl IntoResponse {
-        ([(header::CONTENT_TYPE, "text/css")], CONSOLE_CSS)
+    async fn styles(
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> impl IntoResponse {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css"),
+                (header::CACHE_CONTROL, assets::cache_control(&uri)),
+            ],
+            CONSOLE_CSS,
+        )
     }
 
-    async fn chart_styles() -> impl IntoResponse {
-        ([(header::CONTENT_TYPE, "text/css")], CHARTS_CSS)
+    async fn chart_styles(
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> impl IntoResponse {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css"),
+                (header::CACHE_CONTROL, assets::cache_control(&uri)),
+            ],
+            CHARTS_CSS,
+        )
     }
 
-    async fn search_styles() -> impl IntoResponse {
-        ([(header::CONTENT_TYPE, "text/css")], SEARCH_CSS)
+    async fn search_styles(
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> impl IntoResponse {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css"),
+                (header::CACHE_CONTROL, assets::cache_control(&uri)),
+            ],
+            SEARCH_CSS,
+        )
     }
 
-    async fn shell_styles() -> impl IntoResponse {
-        ([(header::CONTENT_TYPE, "text/css")], SHELL_CSS)
+    async fn shell_styles(
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> impl IntoResponse {
+        (
+            [
+                (header::CONTENT_TYPE, "text/css"),
+                (header::CACHE_CONTROL, assets::cache_control(&uri)),
+            ],
+            SHELL_CSS,
+        )
     }
 
     async fn overview(State(state): State<AppState>) -> impl IntoResponse {
@@ -492,6 +524,8 @@ mod server {
     ) -> String {
         let body = body_inner;
         let script_tag = assets::script_tag();
+        let preload_tags = assets::preload_tags();
+        let v = openkite_ui::VERSION;
         let shell_script = crate::wire_shell::shell_script();
         let menu_script = crate::wire_menu::menu_script();
         let inspector_script = crate::wire_inspector::inspector_script();
@@ -500,8 +534,10 @@ mod server {
         } else {
             format!("{props_script}\n{page_script}\n")
         };
+        let theme_css = openkite_ui::builtin_theme_css();
+        let theme_boot = openkite_ui::theme_boot_script();
         format!(
-            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<link rel=\"stylesheet\" href=\"/styles/console.css\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css\">\n<link rel=\"stylesheet\" href=\"/styles/search.css\">\n<link rel=\"stylesheet\" href=\"/styles/shell.css\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\" data-appearance=\"dark\" data-theme=\"frost-dark\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>{title}</title>\n{preload_tags}<style id=\"ok-theme-css\">{theme_css}</style>\n<script id=\"ok-theme-boot\">{theme_boot}</script>\n<link rel=\"stylesheet\" href=\"/styles/console.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/charts.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/search.css?v={v}\">\n<link rel=\"stylesheet\" href=\"/styles/shell.css?v={v}\">\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n</head>\n<body>\n{ICONS_SVG}\n<div id=\"ok-shell\">{body}</div>\n<div id=\"ok-shell-root\"></div>\n{props_block}{shell_script}{menu_script}{inspector_script}{script_tag}\n</body>\n</html>\n"
         )
     }
 
@@ -736,6 +772,34 @@ mod server {
             let status = response.status();
             let body = response.into_body().collect().await.unwrap().to_bytes();
             (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+
+        async fn cache_control_of(uri: &str) -> (StatusCode, Option<String>) {
+            let response = router(Arc::new(Live::unavailable()))
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let value = response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            (status, value)
+        }
+
+        #[tokio::test]
+        async fn stylesheet_cache_headers_follow_the_asset_version() {
+            let (status, cache) = cache_control_of("/styles/console.css?v=test").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                cache.as_deref(),
+                Some("public, max-age=31536000, immutable")
+            );
+
+            let (status, cache) = cache_control_of("/styles/console.css").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(cache.as_deref(), Some("public, max-age=14400"));
         }
 
         #[tokio::test]
@@ -1007,6 +1071,45 @@ mod server {
 
         #[cfg(feature = "hydrate")]
         #[tokio::test]
+        async fn hydrate_build_preloads_hydration_assets_in_head() {
+            let router = router(Arc::new(Live::unavailable()));
+            let page = router
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = page.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+
+            let head_start = html.find("<head>").expect("document must open <head>");
+            let head_end = html.find("</head>").expect("document must close </head>");
+            let head = &html[head_start..head_end];
+            let v = openkite_ui::VERSION;
+
+            let modulepreload =
+                format!("<link rel=\"modulepreload\" href=\"/assets/openkite.js?v={v}\">");
+            let wasm_preload = format!(
+                "<link rel=\"preload\" href=\"/assets/openkite_bg.wasm?v={v}\" as=\"fetch\" type=\"application/wasm\" crossorigin=\"anonymous\">"
+            );
+            assert!(
+                head.contains(&modulepreload),
+                "head must modulepreload the hydration JS: {head}"
+            );
+            assert!(
+                head.contains(&wasm_preload),
+                "head must preload the WASM bundle: {head}"
+            );
+            assert!(
+                head.contains("as=\"fetch\""),
+                "WASM preload must use fetch mode: {head}"
+            );
+            assert!(
+                head.contains("type=\"application/wasm\""),
+                "WASM preload must declare the wasm MIME type: {head}"
+            );
+        }
+
+        #[cfg(feature = "hydrate")]
+        #[tokio::test]
         async fn hydrate_build_embeds_shell_props_for_the_route() {
             let router = router(Arc::new(Live::unavailable()));
 
@@ -1059,7 +1162,10 @@ mod server {
                 "#ok-shell-root must come after the #ok-shell chrome it wraps"
             );
             assert!(
-                html.contains("import init from \"/assets/openkite.js\""),
+                html.contains(&format!(
+                    "import init from \"/assets/openkite.js?v={}\"",
+                    openkite_ui::VERSION
+                )),
                 "document must boot the wasm module via an explicit init() call: {html}"
             );
         }
@@ -1094,7 +1200,10 @@ mod server {
                 "hydrate reads exactly one payload, so /events must ship exactly one"
             );
             assert!(
-                html.contains("import init from \"/assets/openkite.js\""),
+                html.contains(&format!(
+                    "import init from \"/assets/openkite.js?v={}\"",
+                    openkite_ui::VERSION
+                )),
                 "the events page must boot the wasm module"
             );
             assert!(

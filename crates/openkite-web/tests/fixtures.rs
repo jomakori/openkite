@@ -39,15 +39,37 @@ async fn seeded_pods_reach_the_table() {
 async fn overview_counts_the_seeded_cluster() {
     let live = Arc::new(fixtures::connect().await);
 
-    let (status, body) = fetch(live, "/").await;
+    let (status, body) = fetch(Arc::clone(&live), "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains(fixtures::CONTEXT), "cluster label missing");
-    // The fixture apiserver answers no metrics.k8s.io, so every trend card is expected to
-    // sit in its own empty state; the cluster itself must still read as populated.
+    let data = live.overview().await;
     assert_eq!(
-        body.matches("data-state=\"unavailable\"").count(),
-        2,
-        "only the trend cards may be empty: {body}"
+        data.metrics.source.id(),
+        "metrics-server",
+        "seeded NodeMetrics must answer the overview usage source"
+    );
+    // The shared fixture server keeps one feed per card, so earlier requests in this
+    // process may already have appended the same seeded reading; check the latest.
+    assert_eq!(
+        data.metrics.cpu.samples().last(),
+        Some(&32),
+        "cluster CPU share"
+    );
+    assert_eq!(
+        data.metrics.mem.samples().last(),
+        Some(&29),
+        "cluster memory share"
+    );
+
+    // The fixture apiserver serves metrics.k8s.io, so no chart card is left claiming
+    // there is no source.
+    assert!(
+        body.contains("data-source=\"metrics-server\""),
+        "overview must label the seeded metrics source"
+    );
+    assert!(
+        !body.contains("data-empty=\"source\""),
+        "seeded metrics must leave no card without a source: {body}"
     );
     assert!(
         body.contains("data-od-id=\"overview-attention\""),

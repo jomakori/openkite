@@ -624,6 +624,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
 
     let open_search = EventHandler::new(move |_: ()| sheet.write().open());
     let close_search = EventHandler::new(move |_: ()| sheet.write().close());
+    let clear_search = EventHandler::new(move |_: ()| sheet.write().clear_query());
     // The orb reports the sheet's state, so the header re-renders with it: one signal drives
     // `aria-expanded` on the button and `aria-hidden` on the dialog, and they cannot drift.
     let search_open = sheet.read().is_open();
@@ -666,6 +667,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
             on_scope,
             on_key,
             on_accept,
+            on_clear: clear_search,
             on_close: close_search,
         };
         drop(state);
@@ -830,6 +832,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         id: "navBack",
                         class: "icon-btn nav-back",
                         r#type: "button",
+                        hidden: back_disabled,
                         disabled: back_disabled,
                         aria_label: "{back_label}",
                         title: "{back_title}",
@@ -886,7 +889,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                             selected: selected_namespace,
                             on_namespace,
                         }
-                        div { class: "theme-split", role: "group", "aria-label": "Theme",
+                        div { class: "theme-split topbar-extra", role: "group", "aria-label": "Theme",
                             button {
                                 id: "themeFlip",
                                 class: "icon-btn theme-toggle theme-flip",
@@ -913,7 +916,7 @@ pub fn AppShell(props: AppShellProps) -> Element {
                         }
                         SearchOrb { open: search_open, on_open: open_search }
                         button {
-                            class: "icon-btn",
+                            class: "icon-btn dock-toggle",
                             r#type: "button",
                             aria_label: "Logs and terminal",
                             "data-action": "dock",
@@ -922,14 +925,6 @@ pub fn AppShell(props: AppShellProps) -> Element {
                                     .set(crate::dock_target::DOCK_REQUEST() + 1);
                             },
                             Icon { name: "terminal" }
-                        }
-                        button {
-                            class: "icon-btn",
-                            r#type: "button",
-                            aria_label: "Settings",
-                            "data-action": "settings",
-                            onclick: move |_| open_settings.call(()),
-                            Icon { name: "settings" }
                         }
                     }
                 }

@@ -135,7 +135,11 @@ pub fn visible_tabs(kind: &str, data: &InspectorData) -> Vec<Tab> {
     let mut tabs = tabs_for(kind);
     if !data.detail_state.pending() {
         tabs.retain(|tab| match tab {
-            Tab::Metrics => !data.metrics.is_empty(),
+            Tab::Metrics => {
+                !data.metrics.is_empty()
+                    || data.detail_note.is_some()
+                    || data.detail_error.is_some()
+            }
             Tab::Resources => !data.resources.is_empty(),
             Tab::Instances => !data.instances.is_empty(),
             _ => true,
