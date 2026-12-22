@@ -570,7 +570,7 @@ fn shell_controls_cover_the_cluster_menu_breadcrumbs_and_theme_split() {
     assert!(current.contains(r#"href="/workloads/pods""#), "{current}");
     assert!(current.contains(r#"aria-checked="true""#), "{current}");
 
-    let split = tag_containing(&html, r#"class="theme-split""#);
+    let split = tag_containing(&html, r#"class="theme-split topbar-extra""#);
     assert!(split.contains(r#"role="group""#), "{split}");
     assert!(split.contains(r#"aria-label="Theme""#), "{split}");
     let flip = tag_containing(&html, r#"id="themeFlip""#);
@@ -624,6 +624,7 @@ fn topbar_back_is_disabled_at_the_start_and_names_its_destination() {
         back.contains("disabled"),
         "fresh history disables Back: {back}"
     );
+    assert!(back.contains("hidden"), "fresh history hides Back: {back}");
     assert!(back.contains(r#"aria-label="Back""#), "{back}");
     assert!(back.contains(r#"title="Back (Alt+←)""#), "{back}");
     assert!(back.contains(r#"data-back-path="""#), "{back}");
@@ -638,6 +639,7 @@ fn topbar_back_is_disabled_at_the_start_and_names_its_destination() {
     );
     let back = tag_containing(&html, r#"id="navBack""#);
     assert!(!back.contains("disabled"), "history enables Back: {back}");
+    assert!(!back.contains("hidden"), "history shows Back: {back}");
     assert!(back.contains(r#"aria-label="Back to Overview""#), "{back}");
     assert!(
         back.contains(r#"title="Back to Overview (Alt+←)""#),
