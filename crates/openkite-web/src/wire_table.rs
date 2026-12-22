@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use openkite_ui::access::{Permissions, Verb};
 use openkite_ui::metrics::Series;
-use openkite_ui::table::ColumnView;
+use openkite_ui::table::{ColumnView, CreateDefaults};
 use openkite_ui::{Row, Sort, SortDir, TableState};
 
 /// Id of the script tag [`table_script`] emits.
@@ -46,6 +46,17 @@ pub struct TablePageWire {
     /// kind has a hand-written table and the client resolves it from `kind` alone.
     #[serde(default)]
     pub columns: Vec<ColumnView>,
+    /// Discovery metadata: whether objects of this kind live in a namespace. Drives
+    /// Namespace column injection in the hydrated table, including CRD/printer kinds.
+    #[serde(default)]
+    pub namespaced: bool,
+    /// Per-kind starting values for the create dialog, when the server has any.
+    #[serde(default)]
+    pub create_defaults: CreateDefaults,
+    /// Usage summary for the six summary-capable kinds; the hydrated page must render
+    /// the same panel the server did.
+    #[serde(default)]
+    pub summary: Option<openkite_ui::table::UsageSummary>,
 }
 
 impl TablePageWire {
@@ -54,6 +65,8 @@ impl TablePageWire {
         TableState {
             sort: self.sort.to_sort(),
             columns: self.columns.clone(),
+            namespaced: self.namespaced,
+            create_defaults: self.create_defaults.clone(),
             ..TableState::default()
         }
     }
@@ -193,6 +206,7 @@ pub fn table_page(
     permissions: &Permissions,
     degraded: Option<String>,
     columns: Vec<ColumnView>,
+    namespaced: bool,
 ) -> TablePageWire {
     TablePageWire {
         kind: kind.into(),
@@ -206,6 +220,9 @@ pub fn table_page(
         targets: Vec::new(),
         events: Vec::new(),
         columns,
+        namespaced,
+        create_defaults: CreateDefaults::default(),
+        summary: None,
     }
 }
 
@@ -250,12 +267,14 @@ mod tests {
             &permissions,
             None,
             Vec::new(),
+            true,
         );
         let json = serde_json::to_string(&wire).expect("payload serializes");
         let back: TablePageWire = serde_json::from_str(&json).expect("payload parses");
 
         assert_eq!(back.rows(), rows);
         assert_eq!(back.state().sort, sort);
+        assert!(back.state().namespaced);
         assert_eq!(back.permissions(), permissions);
         assert_eq!(back.cluster, "prod-east");
     }

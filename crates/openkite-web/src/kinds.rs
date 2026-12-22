@@ -3,7 +3,7 @@
 //! wiring lands in a later slice.
 
 use openkite_engine::catalogue::PrinterColumn;
-use openkite_ui::table::{ColumnView, Row};
+use openkite_ui::table::{Column, ColumnView, Row};
 use serde_json::Value;
 
 /// Resolve a dotted path (e.g. `metadata.name`, `spec.replicas`) against a JSON
@@ -153,6 +153,532 @@ pub fn rows_from_objects(
         .collect()
 }
 
+/// Build rows against the hand-curated column list. This is what live list pages use
+/// for catalogue kinds: discovery printer columns never replace the curated table, and
+/// cells are projected from the object with kind-aware rules for the mockup's derived
+/// columns (readiness fractions, statuses, ages, counts).
+pub fn rows_from_curated(
+    objects: &[Value],
+    columns: &[Column],
+    kind: &str,
+    now_secs: i64,
+) -> Vec<Row> {
+    objects
+        .iter()
+        .map(|obj| {
+            let id = cell(obj, "metadata.uid")
+                .or_else(|| cell(obj, "metadata.name"))
+                .unwrap_or_default();
+            let name = cell(obj, "metadata.name").unwrap_or_default();
+            let mut row = Row::new(id, name);
+            row.namespace = cell(obj, "metadata.namespace");
+            for column in columns {
+                let value = curated_value(kind, column.id, column.label, obj, now_secs);
+                row.cells.insert(column.id.to_owned(), value);
+            }
+            row
+        })
+        .collect()
+}
+
+fn number(value: &Value, pointer: &str) -> Option<i64> {
+    value.pointer(pointer).and_then(Value::as_i64)
+}
+
+fn first_path(value: &Value, paths: &[&str]) -> Option<String> {
+    paths
+        .iter()
+        .find_map(|path| cell(value, path).filter(|text| text != "null"))
+}
+
+fn labels_text(value: Option<&Value>) -> String {
+    let Some(map) = value.and_then(Value::as_object) else {
+        return "-".to_owned();
+    };
+    if map.is_empty() {
+        return "-".to_owned();
+    }
+    map.iter()
+        .map(|(key, value)| {
+            format!(
+                "{key}={}",
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn curated_value(kind: &str, id: &str, label: &str, obj: &Value, now_secs: i64) -> String {
+    if id == "name" {
+        return cell(obj, "metadata.name").unwrap_or_else(|| "-".to_owned());
+    }
+    if id == "ns" || id == "namespace" {
+        return cell(obj, "metadata.namespace").unwrap_or_else(|| "-".to_owned());
+    }
+    if id == "age" {
+        return cell(obj, "metadata.creationTimestamp")
+            .map(|stamp| age_from_timestamp(&stamp, now_secs))
+            .unwrap_or_else(|| "-".to_owned());
+    }
+    if let Some(projected) = openkite_engine::projection::projected_cell(kind, label, obj) {
+        return projected;
+    }
+    let ready_pair = |ready: Option<i64>, wanted: Option<i64>| match (ready, wanted) {
+        (Some(ready), Some(wanted)) => format!("{ready}/{wanted}"),
+        _ => "-".to_owned(),
+    };
+    let status_for_ready = |ready: Option<i64>, wanted: Option<i64>| {
+        match (ready, wanted) {
+            (Some(ready), Some(wanted)) if wanted > 0 && ready >= wanted => "Available",
+            (Some(_), Some(0)) => "Available",
+            (Some(_), Some(_)) => "Progressing",
+            _ => "-",
+        }
+        .to_owned()
+    };
+    let value = match (kind, id) {
+        ("nodes", "status") => {
+            let ready = obj
+                .pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .and_then(|conditions| {
+                    conditions.iter().find(|condition| {
+                        condition.get("type").and_then(Value::as_str) == Some("Ready")
+                    })
+                })
+                .and_then(|condition| condition.get("status"))
+                .and_then(Value::as_str)
+                == Some("True");
+            let scheduling_disabled =
+                obj.pointer("/spec/unschedulable").and_then(Value::as_bool) == Some(true);
+            match (ready, scheduling_disabled) {
+                (true, true) => "Ready,SchedulingDisabled",
+                (true, false) => "Ready",
+                (false, _) => "NotReady",
+            }
+            .to_owned()
+        }
+        ("nodes", "roles") => {
+            let roles: Vec<String> = obj
+                .pointer("/metadata/labels")
+                .and_then(Value::as_object)
+                .map(|labels| {
+                    labels
+                        .keys()
+                        .filter_map(|key| key.strip_prefix("node-role.kubernetes.io/"))
+                        .filter(|role| !role.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if roles.is_empty() {
+                "worker".to_owned()
+            } else {
+                roles.join(", ")
+            }
+        }
+        ("nodes", "version") => {
+            cell(obj, "/status/nodeInfo/kubeletVersion").unwrap_or_else(|| "-".to_owned())
+        }
+        ("nodes", "cpu") => cell(obj, "status.allocatable.cpu").unwrap_or_else(|| "-".to_owned()),
+        ("nodes", "mem") => {
+            cell(obj, "status.allocatable.memory").unwrap_or_else(|| "-".to_owned())
+        }
+        ("namespaces", "status") => cell(obj, "status.phase").unwrap_or_else(|| "-".to_owned()),
+        ("namespaces", "owner") => obj
+            .pointer("/metadata/labels/app.kubernetes.io~1managed-by")
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_owned(),
+        ("pods", "status") => cell(obj, "status.phase").unwrap_or_else(|| "-".to_owned()),
+        ("pods", "ready") | ("pods", "health") => {
+            let statuses = obj
+                .pointer("/status/containerStatuses")
+                .and_then(Value::as_array);
+            match statuses {
+                Some(statuses) => {
+                    let ready = statuses
+                        .iter()
+                        .filter(|status| status.get("ready").and_then(Value::as_bool) == Some(true))
+                        .count();
+                    format!("{ready}/{}", statuses.len())
+                }
+                None => "-".to_owned(),
+            }
+        }
+        ("pods", "restarts") => obj
+            .pointer("/status/containerStatuses")
+            .and_then(Value::as_array)
+            .map(|statuses| {
+                statuses
+                    .iter()
+                    .filter_map(|status| status.get("restartCount").and_then(Value::as_i64))
+                    .sum::<i64>()
+                    .to_string()
+            })
+            .unwrap_or_else(|| "0".to_owned()),
+        ("pods", "ctrl") => obj
+            .pointer("/metadata/ownerReferences")
+            .and_then(Value::as_array)
+            .and_then(|owners| {
+                owners
+                    .iter()
+                    .find(|owner| owner.get("controller").and_then(Value::as_bool) == Some(true))
+            })
+            .map(|owner| {
+                format!(
+                    "{}/{}",
+                    owner.get("kind").and_then(Value::as_str).unwrap_or("-"),
+                    owner.get("name").and_then(Value::as_str).unwrap_or("-")
+                )
+            })
+            .unwrap_or_else(|| "-".to_owned()),
+        ("pods", "node") => cell(obj, "spec.nodeName").unwrap_or_else(|| "-".to_owned()),
+        ("pods", "qos") => cell(obj, "status.qosClass").unwrap_or_else(|| "-".to_owned()),
+        ("deployments", "ready") => ready_pair(
+            Some(number(obj, "/status/readyReplicas").unwrap_or(0)),
+            Some(number(obj, "/spec/replicas").unwrap_or(1)),
+        ),
+        ("deployments", "status") => status_for_ready(
+            Some(number(obj, "/status/readyReplicas").unwrap_or(0)),
+            Some(number(obj, "/spec/replicas").unwrap_or(1)),
+        ),
+        ("statefulsets", "ready") => ready_pair(
+            Some(number(obj, "/status/readyReplicas").unwrap_or(0)),
+            Some(number(obj, "/spec/replicas").unwrap_or(1)),
+        ),
+        ("statefulsets", "status") => status_for_ready(
+            Some(number(obj, "/status/readyReplicas").unwrap_or(0)),
+            Some(number(obj, "/spec/replicas").unwrap_or(1)),
+        ),
+        ("daemonsets", "ready") => ready_pair(
+            Some(number(obj, "/status/numberReady").unwrap_or(0)),
+            Some(number(obj, "/status/desiredNumberScheduled").unwrap_or(0)),
+        ),
+        ("daemonsets", "status") => status_for_ready(
+            Some(number(obj, "/status/numberReady").unwrap_or(0)),
+            Some(number(obj, "/status/desiredNumberScheduled").unwrap_or(0)),
+        ),
+        ("crds", "group") => cell(obj, "spec.group").unwrap_or_else(|| "-".to_owned()),
+        ("crds", "scope") => cell(obj, "spec.scope").unwrap_or_else(|| "-".to_owned()),
+        ("crds", "versions") => {
+            let versions: Vec<String> = obj
+                .pointer("/spec/versions")
+                .and_then(Value::as_array)
+                .map(|versions| {
+                    versions
+                        .iter()
+                        .filter_map(|version| version.get("name").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if versions.is_empty() {
+                "-".to_owned()
+            } else {
+                versions.join(", ")
+            }
+        }
+        ("crds", "instances") => "-".to_owned(),
+        ("replicasets", "desired") => number(obj, "/spec/replicas")
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        ("replicasets", "current") => number(obj, "/status/replicas")
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        ("replicasets", "ready") => number(obj, "/status/readyReplicas")
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "0".to_owned()),
+        ("jobs", "ready") => ready_pair(
+            number(obj, "/status/succeeded"),
+            number(obj, "/spec/completions"),
+        ),
+        ("jobs", "status") => {
+            let succeeded = number(obj, "/status/succeeded").unwrap_or(0);
+            let failed = number(obj, "/status/failed").unwrap_or(0);
+            let completions = number(obj, "/spec/completions").unwrap_or(1);
+            if succeeded >= completions {
+                "Complete"
+            } else if failed > 0 {
+                "Failed"
+            } else {
+                "Active"
+            }
+            .to_owned()
+        }
+        ("cronjobs", "schedule") => cell(obj, "spec.schedule").unwrap_or_else(|| "-".to_owned()),
+        ("cronjobs", "last") => first_path(
+            obj,
+            &["status.lastScheduleTime", "status.lastSuccessfulTime"],
+        )
+        .map(|stamp| age_from_timestamp(&stamp, now_secs))
+        .unwrap_or_else(|| "Never".to_owned()),
+        ("cronjobs", "status") => {
+            if obj.pointer("/spec/suspend").and_then(Value::as_bool) == Some(true) {
+                "Suspended".to_owned()
+            } else {
+                "Active".to_owned()
+            }
+        }
+        ("configmaps", "keys") => count_keys(obj),
+        ("secrets", "type") => cell(obj, "type").unwrap_or_else(|| "Opaque".to_owned()),
+        ("secrets", "keys") => count_keys(obj),
+        ("hpas", "target") => {
+            let kind = cell(obj, "spec.scaleTargetRef.kind").unwrap_or_default();
+            let name = cell(obj, "spec.scaleTargetRef.name").unwrap_or_default();
+            format!("{kind}/{name}").trim_matches('/').to_owned()
+        }
+        ("hpas", "min") => cell(obj, "spec.minReplicas").unwrap_or_else(|| "1".to_owned()),
+        ("hpas", "max") => cell(obj, "spec.maxReplicas").unwrap_or_else(|| "-".to_owned()),
+        ("hpas", "replicas") => {
+            cell(obj, "status.currentReplicas").unwrap_or_else(|| "-".to_owned())
+        }
+        ("services", "type") => cell(obj, "spec.type").unwrap_or_else(|| "ClusterIP".to_owned()),
+        ("services", "clusterIP") => cell(obj, "spec.clusterIP").unwrap_or_else(|| "-".to_owned()),
+        ("services", "ports") => ports_text(obj),
+        ("ingresses", "class") => {
+            first_path(obj, &["spec.ingressClassName"]).unwrap_or_else(|| "-".to_owned())
+        }
+        ("ingresses", "hosts") => {
+            let hosts: Vec<String> = obj
+                .pointer("/spec/rules")
+                .and_then(Value::as_array)
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .filter_map(|rule| rule.get("host").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if hosts.is_empty() {
+                "*".to_owned()
+            } else {
+                hosts.join(", ")
+            }
+        }
+        ("ingresses", "address") => {
+            let addrs: Vec<String> = obj
+                .pointer("/status/loadBalancer/ingress")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("ip")
+                                .or_else(|| item.get("hostname"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if addrs.is_empty() {
+                "-".to_owned()
+            } else {
+                addrs.join(", ")
+            }
+        }
+        ("networkpolicies", "podSelector") => {
+            labels_text(obj.pointer("/spec/podSelector/matchLabels"))
+        }
+        ("networkpolicies", "policyTypes") => {
+            let types: Vec<String> = obj
+                .pointer("/spec/policyTypes")
+                .and_then(Value::as_array)
+                .map(|types| {
+                    types
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if types.is_empty() {
+                "-".to_owned()
+            } else {
+                types.join(", ")
+            }
+        }
+        ("pvcs", "status") => cell(obj, "status.phase").unwrap_or_else(|| "Pending".to_owned()),
+        ("pvcs", "volume") => cell(obj, "spec.volumeName").unwrap_or_else(|| "-".to_owned()),
+        ("pvcs", "capacity") => {
+            cell(obj, "status.capacity.storage").unwrap_or_else(|| "-".to_owned())
+        }
+        ("pvcs", "storageClass") => {
+            cell(obj, "spec.storageClassName").unwrap_or_else(|| "-".to_owned())
+        }
+        ("pvs", "status") => cell(obj, "status.phase").unwrap_or_else(|| "Available".to_owned()),
+        ("pvs", "claim") => {
+            let ns = cell(obj, "spec.claimRef.namespace").unwrap_or_default();
+            let name = cell(obj, "spec.claimRef.name").unwrap_or_default();
+            if name.is_empty() {
+                "-".to_owned()
+            } else {
+                format!("{ns}/{name}")
+            }
+        }
+        ("pvs", "capacity") => {
+            cell(obj, "status.capacity.storage").unwrap_or_else(|| "-".to_owned())
+        }
+        ("pvs", "storageClass") => {
+            cell(obj, "spec.storageClassName").unwrap_or_else(|| "-".to_owned())
+        }
+        ("storageclasses", "provisioner") => {
+            cell(obj, "provisioner").unwrap_or_else(|| "-".to_owned())
+        }
+        ("storageclasses", "reclaim") => {
+            cell(obj, "reclaimPolicy").unwrap_or_else(|| "Delete".to_owned())
+        }
+        ("storageclasses", "default") => {
+            let default = obj
+                .pointer("/metadata/annotations/storageclass.kubernetes.io~1is-default-class")
+                .and_then(Value::as_str)
+                == Some("true");
+            if default {
+                "Yes".to_owned()
+            } else {
+                "-".to_owned()
+            }
+        }
+        ("serviceaccounts", "secrets") => obj
+            .pointer("/secrets")
+            .and_then(Value::as_array)
+            .map(|items| items.len().to_string())
+            .unwrap_or_else(|| "0".to_owned()),
+        ("roles", "rules") | ("clusterroles", "rules") => obj
+            .pointer("/rules")
+            .and_then(Value::as_array)
+            .map(|items| items.len().to_string())
+            .unwrap_or_else(|| "0".to_owned()),
+        ("rolebindings", "role") => cell(obj, "roleRef.name").unwrap_or_else(|| "-".to_owned()),
+        ("rolebindings", "subjects") => {
+            let subjects: Vec<String> = obj
+                .pointer("/subjects")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("name").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if subjects.is_empty() {
+                "-".to_owned()
+            } else {
+                subjects.join(", ")
+            }
+        }
+        ("certificates", "ready") => {
+            let ready = obj
+                .pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .and_then(|conditions| {
+                    conditions.iter().find(|condition| {
+                        condition.get("type").and_then(Value::as_str) == Some("Ready")
+                            && condition.get("status").and_then(Value::as_str) == Some("True")
+                    })
+                })
+                .is_some();
+            if ready {
+                "True".to_owned()
+            } else {
+                "False".to_owned()
+            }
+        }
+        ("certificates", "secret") => {
+            cell(obj, "spec.secretName").unwrap_or_else(|| "-".to_owned())
+        }
+        ("certificates", "issuer") => {
+            cell(obj, "spec.issuerRef.name").unwrap_or_else(|| "-".to_owned())
+        }
+        ("servicemonitors", "selector") => labels_text(obj.pointer("/spec/selector/matchLabels")),
+        ("servicemonitors", "interval") => {
+            cell(obj, "spec.endpoints[0].interval").unwrap_or_else(|| "30s".to_owned())
+        }
+        ("applications", "sync") => {
+            cell(obj, "status.sync.status").unwrap_or_else(|| "Unknown".to_owned())
+        }
+        ("applications", "health") => {
+            cell(obj, "status.health.status").unwrap_or_else(|| "Unknown".to_owned())
+        }
+        ("applications", "repo") => {
+            cell(obj, "spec.source.repoURL").unwrap_or_else(|| "-".to_owned())
+        }
+        ("applicationsets", "status") => first_path(
+            obj,
+            &[
+                "status.conditions[0].type",
+                "status.health.status",
+                "status.conditions[0].status",
+            ],
+        )
+        .unwrap_or_else(|| "-".to_owned()),
+        ("appprojects", "description") => {
+            cell(obj, "spec.description").unwrap_or_else(|| "-".to_owned())
+        }
+        ("appprojects", "destinations") => obj
+            .pointer("/spec/destinations")
+            .and_then(Value::as_array)
+            .map(|items| items.len().to_string())
+            .unwrap_or_else(|| "0".to_owned()),
+        _ => generic_curated(id, obj),
+    };
+    value
+}
+
+fn count_keys(obj: &Value) -> String {
+    obj.get("data")
+        .and_then(Value::as_object)
+        .map(|data| data.len().to_string())
+        .unwrap_or_else(|| "0".to_owned())
+}
+
+fn ports_text(obj: &Value) -> String {
+    let ports: Vec<String> = obj
+        .pointer("/spec/ports")
+        .and_then(Value::as_array)
+        .map(|ports| {
+            ports
+                .iter()
+                .filter_map(|port| {
+                    let number = port.get("port")?.as_i64()?;
+                    let protocol = port
+                        .get("protocol")
+                        .and_then(Value::as_str)
+                        .unwrap_or("TCP");
+                    Some(format!("{number}/{protocol}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if ports.is_empty() {
+        "-".to_owned()
+    } else {
+        ports.join(", ")
+    }
+}
+
+fn generic_curated(id: &str, obj: &Value) -> String {
+    let paths: &[&str] = match id {
+        "status" => &[
+            "status.phase",
+            "status.state",
+            "status.conditions[0].status",
+        ],
+        "type" => &["type"],
+        "owner" => &["metadata.ownerReferences[0].name"],
+        "widgets" | "widget" => &["spec.widget", "status.widget"],
+        _ => &[],
+    };
+    first_path(obj, paths).unwrap_or_else(|| "-".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +733,116 @@ mod tests {
     }
 
     #[test]
+    fn rows_from_curated_projects_deployment_readiness_and_age() {
+        let objects = vec![json!({
+            "metadata": {
+                "uid": "dep-1",
+                "name": "web",
+                "namespace": "prod",
+                "creationTimestamp": "2026-01-01T00:00:00Z"
+            },
+            "spec": {"replicas": 3},
+            "status": {"readyReplicas": 2}
+        })];
+        let columns = openkite_ui::table::columns("deployments");
+        let rows = rows_from_curated(&objects, &columns, "deployments", 1_767_225_600);
+        let row = &rows[0];
+        assert_eq!(row.name, "web");
+        assert_eq!(row.namespace.as_deref(), Some("prod"));
+        assert_eq!(row.cells.get("ready").map(String::as_str), Some("2/3"));
+        assert_eq!(
+            row.cells.get("status").map(String::as_str),
+            Some("Progressing")
+        );
+        assert!(row.cells.contains_key("age"));
+        assert_eq!(
+            columns.iter().map(|c| c.label).collect::<Vec<_>>(),
+            ["Name", "Namespace", "Ready", "Age", "Status"]
+        );
+    }
+
+    #[test]
+    fn rows_from_curated_names_pods_and_injects_namespace_columns() {
+        let objects = vec![json!({
+            "metadata": {
+                "uid": "pod-1",
+                "name": "api-0",
+                "namespace": "prod",
+                "ownerReferences": [{"kind": "ReplicaSet", "name": "api", "controller": true}]
+            },
+            "spec": {"nodeName": "node-a"},
+            "status": {
+                "phase": "Running",
+                "qosClass": "Burstable",
+                "containerStatuses": [
+                    {"ready": true, "restartCount": 1},
+                    {"ready": false, "restartCount": 2}
+                ]
+            }
+        })];
+        let columns = openkite_ui::table::columns("pods");
+        let rows = rows_from_curated(&objects, &columns, "pods", 1_800_000_000);
+        let row = &rows[0];
+        assert_eq!(row.cells.get("health").map(String::as_str), Some("1/2"));
+        assert_eq!(row.cells.get("restarts").map(String::as_str), Some("3"));
+        assert_eq!(
+            row.cells.get("ctrl").map(String::as_str),
+            Some("ReplicaSet/api")
+        );
+        assert_eq!(row.cells.get("node").map(String::as_str), Some("node-a"));
+        assert_eq!(row.cells.get("qos").map(String::as_str), Some("Burstable"));
+        assert_eq!(row.cells.get("status").map(String::as_str), Some("Running"));
+
+        let configmaps = openkite_ui::table::columns("configmaps");
+        assert_eq!(
+            configmaps.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec!["name", "ns", "keys", "age"]
+        );
+    }
+
+    #[test]
+    fn curated_projection_handles_namespaced_and_cluster_scoped_generic_kinds() {
+        let namespace = json!({
+            "metadata": {
+                "uid": "ns-1",
+                "name": "prod",
+                "labels": {"app.kubernetes.io/managed-by": "helm"}
+            },
+            "status": {"phase": "Active"}
+        });
+        let columns = openkite_ui::table::columns("namespaces");
+        let rows = rows_from_curated(&[namespace], &columns, "namespaces", 1_800_000_000);
+        assert_eq!(rows[0].cells.get("owner").map(String::as_str), Some("helm"));
+        assert_eq!(
+            rows[0].cells.get("status").map(String::as_str),
+            Some("Active")
+        );
+
+        let crd = json!({
+            "metadata": {"uid": "crd-1", "name": "widgets.demo.io"},
+            "spec": {
+                "group": "demo.io",
+                "scope": "Namespaced",
+                "versions": [{"name": "v1"}, {"name": "v1beta1"}]
+            }
+        });
+        let columns = openkite_ui::table::columns("crds");
+        let rows = rows_from_curated(&[crd], &columns, "crds", 1_800_000_000);
+        assert_eq!(
+            rows[0].cells.get("group").map(String::as_str),
+            Some("demo.io")
+        );
+        assert_eq!(
+            rows[0].cells.get("scope").map(String::as_str),
+            Some("Namespaced")
+        );
+        assert_eq!(
+            rows[0].cells.get("versions").map(String::as_str),
+            Some("v1, v1beta1")
+        );
+    }
+
+    #[test]
     fn rows_from_objects_builds_one_row_with_id_and_name() {
         let objects = vec![json!({
             "metadata": {"uid": "abc-123", "name": "web-0", "namespace": "default"},
@@ -241,5 +877,61 @@ mod tests {
         assert_eq!(row.name, "default");
         assert_eq!(row.namespace, None);
         assert!(row.cells.is_empty());
+    }
+
+    #[test]
+    fn node_status_reports_scheduling_disabled() {
+        let node = json!({
+            "metadata": {"uid": "n-1", "name": "worker-1"},
+            "spec": {"unschedulable": true},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        let columns = openkite_ui::table::columns("nodes");
+        let rows = rows_from_curated(&[node], &columns, "nodes", 1_800_000_000);
+        assert_eq!(
+            rows[0].cells.get("status").map(String::as_str),
+            Some("Ready,SchedulingDisabled")
+        );
+    }
+
+    #[test]
+    fn argocd_projections_read_real_status_and_source_fields() {
+        let application = json!({
+            "metadata": {"uid": "app-1", "name": "web", "namespace": "argocd"},
+            "spec": {"source": {"repoURL": "https://github.com/org/repo.git"}},
+            "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"}}
+        });
+        let columns = openkite_ui::table::columns("applications");
+        let rows = rows_from_curated(&[application], &columns, "applications", 1_800_000_000);
+        assert_eq!(
+            rows[0].cells.get("sync").map(String::as_str),
+            Some("Synced")
+        );
+        assert_eq!(
+            rows[0].cells.get("health").map(String::as_str),
+            Some("Healthy")
+        );
+        assert_eq!(
+            rows[0].cells.get("repo").map(String::as_str),
+            Some("https://github.com/org/repo.git")
+        );
+
+        let project = json!({
+            "metadata": {"uid": "proj-1", "name": "default"},
+            "spec": {
+                "description": "Platform workloads",
+                "destinations": [{"server": "https://a"}, {"server": "https://b"}]
+            }
+        });
+        let columns = openkite_ui::table::columns("appprojects");
+        let rows = rows_from_curated(&[project], &columns, "appprojects", 1_800_000_000);
+        assert_eq!(
+            rows[0].cells.get("description").map(String::as_str),
+            Some("Platform workloads")
+        );
+        assert_eq!(
+            rows[0].cells.get("destinations").map(String::as_str),
+            Some("2")
+        );
     }
 }

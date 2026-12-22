@@ -36,6 +36,38 @@ impl ColumnView {
     }
 }
 
+/// The workloads list usage summary panel (pods, workloads, namespaces, nodes).
+/// Readings are real samples from the live metrics source; an empty `ranges` list
+/// carries the reason no reading is available instead of inventing numbers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageSummary {
+    pub label: String,
+    pub count: usize,
+    pub ranges: Vec<UsageRange>,
+    pub note: Option<String>,
+}
+
+/// One selectable time window of the usage summary, aggregated from the stored
+/// readings for that window. A percentage stays `None` until the history covers
+/// enough of the window; the UI shows it as unavailable, never as today's value.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageRange {
+    pub id: String,
+    pub label: String,
+    pub cpu_pct: Option<u8>,
+    pub mem_pct: Option<u8>,
+    pub cpu_samples: Vec<u8>,
+    pub mem_samples: Vec<u8>,
+}
+
+/// Kinds whose list surface carries the usage summary panel.
+pub fn summary_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "pods" | "deployments" | "statefulsets" | "daemonsets" | "namespaces" | "nodes"
+    )
+}
+
 /// A table row: identity plus the cell values keyed by column id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -97,12 +129,11 @@ impl Row {
     }
 }
 
-/// Node a row's kebab menu should target for `drain`: only pods carry a node to
-/// evict, so every other kind's menu omits the Drain item (the JS gates on this
-/// attribute being non-empty).
+/// Node a row's kebab menu should target for `drain`: only node rows carry one,
+/// and it is the node's own name. Every other kind's menu omits the Drain item.
 pub fn verb_menu_node<'a>(kind: &str, row: &'a Row) -> &'a str {
-    if kind == "pods" {
-        row.cell("node")
+    if kind == "nodes" {
+        row.name.as_str()
     } else {
         ""
     }
@@ -123,14 +154,156 @@ pub const DEFAULT_COLUMNS: &[Column] = &[
     },
 ];
 
-/// Columns for a catalogue kind. Kind keys are the catalogue's, not the prototype's
-/// internal aliases; the generated table is keyed the same way.
-pub fn columns(kind: &str) -> &'static [Column] {
-    crate::table_columns::KIND_COLUMNS
-        .iter()
-        .find(|(name, _)| *name == kind)
-        .map(|(_, cols)| *cols)
+const APPLICATIONS_COLUMNS: &[Column] = &[
+    Column {
+        id: "name",
+        label: "Name",
+    },
+    Column {
+        id: "sync",
+        label: "Sync",
+    },
+    Column {
+        id: "health",
+        label: "Health",
+    },
+    Column {
+        id: "repo",
+        label: "Repository",
+    },
+    Column {
+        id: "age",
+        label: "Age",
+    },
+];
+
+const APPLICATIONSETS_COLUMNS: &[Column] = &[
+    Column {
+        id: "name",
+        label: "Name",
+    },
+    Column {
+        id: "status",
+        label: "Status",
+    },
+    Column {
+        id: "age",
+        label: "Age",
+    },
+];
+
+const APPPROJECTS_COLUMNS: &[Column] = &[
+    Column {
+        id: "name",
+        label: "Name",
+    },
+    Column {
+        id: "description",
+        label: "Description",
+    },
+    Column {
+        id: "destinations",
+        label: "Destinations",
+    },
+    Column {
+        id: "age",
+        label: "Age",
+    },
+];
+
+/// Curated columns for catalogue kinds that sit outside the generated built-in table.
+fn extra_columns(kind: &str) -> Option<&'static [Column]> {
+    match kind {
+        "applications" => Some(APPLICATIONS_COLUMNS),
+        "applicationsets" => Some(APPLICATIONSETS_COLUMNS),
+        "appprojects" => Some(APPPROJECTS_COLUMNS),
+        _ => None,
+    }
+}
+
+/// Columns for a hand-written catalogue kind. The static [`namespaced`] list is the
+/// fallback for callers without discovery metadata; live tables use [`columns_for`].
+pub fn columns(kind: &str) -> Vec<Column> {
+    columns_for(kind, namespaced(kind))
+}
+
+/// Columns for `kind`, injecting the Namespace column only when discovery reports
+/// the kind as namespaced. Curated and printer-column sets are otherwise unchanged.
+pub fn columns_for(kind: &str, namespaced: bool) -> Vec<Column> {
+    let mut cols: Vec<Column> = extra_columns(kind)
+        .or_else(|| {
+            crate::table_columns::KIND_COLUMNS
+                .iter()
+                .find(|(name, _)| *name == kind)
+                .map(|(_, cols)| *cols)
+        })
         .unwrap_or(DEFAULT_COLUMNS)
+        .to_vec();
+    if namespaced && !cols.iter().any(|column| column.id == "ns") {
+        cols.insert(
+            1,
+            Column {
+                id: "ns",
+                label: "Namespace",
+            },
+        );
+    }
+    cols
+}
+
+/// Kinds whose objects live in a namespace. The hand-curated table has no
+/// explicit Namespace column for most of these; the table inserts one after Name.
+pub fn namespaced(kind: &str) -> bool {
+    matches!(
+        kind,
+        "pods"
+            | "deployments"
+            | "statefulsets"
+            | "daemonsets"
+            | "replicasets"
+            | "jobs"
+            | "cronjobs"
+            | "services"
+            | "ingresses"
+            | "configmaps"
+            | "secrets"
+            | "pvcs"
+            | "hpas"
+            | "networkpolicies"
+            | "serviceaccounts"
+            | "roles"
+            | "rolebindings"
+            | "certificates"
+            | "servicemonitors"
+            | "applications"
+            | "applicationsets"
+            | "appprojects"
+            | "widgets"
+    )
+}
+
+/// Whether a kind has its own curated column list (rather than the discovery fallback).
+pub fn has_curated_columns(kind: &str) -> bool {
+    extra_columns(kind).is_some()
+        || crate::table_columns::KIND_COLUMNS
+            .iter()
+            .any(|(name, _)| *name == kind)
+}
+
+/// The per-kind row action catalogue, in menu order. Events deliberately have no
+/// actions; pods/workloads/nodes get the verbs the backend actually implements.
+pub fn row_actions(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "pods" => &["logs", "shell", "forward", "edit", "delete"],
+        "deployments" | "statefulsets" => &["logs", "scale", "restart", "edit", "delete"],
+        "daemonsets" => &["logs", "restart", "edit", "delete"],
+        "replicasets" | "jobs" => &["logs", "edit", "delete"],
+        "cronjobs" => &["trigger", "edit", "delete"],
+        "services" => &["forward", "edit", "delete"],
+        "nodes" => &["cordon", "drain", "edit"],
+        "events" => &[],
+        _ => &["edit", "delete"],
+    }
 }
 
 /// The trend column a measured list carries. Deliberately not part of the generated
@@ -254,6 +427,18 @@ impl Density {
     }
 }
 
+/// Per-kind starting values for the create dialog, derived from the manifest the server
+/// would otherwise submit unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CreateDefaults {
+    /// Default container image for workloads that create containers.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Default replica count for workloads that support scaling.
+    #[serde(default)]
+    pub replicas: Option<u32>,
+}
+
 /// Table state. One state per rendered table (the shell keeps one per active kind).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableState {
@@ -279,6 +464,11 @@ pub struct TableState {
     /// discovered kind fills it from the printer columns its API server advertises, which
     /// is why no kind needs its own entry in the static tables to render.
     pub columns: Vec<ColumnView>,
+    /// Whether discovery reports the kind as namespaced. Controls Namespace column
+    /// injection and the create dialog's namespace choice.
+    pub namespaced: bool,
+    /// Starting values for the create dialog, or empty fields for kinds without them.
+    pub create_defaults: CreateDefaults,
     pub expanded: BTreeSet<String>,
 }
 
@@ -297,6 +487,8 @@ impl Default for TableState {
             filter_label: None,
             order: Vec::new(),
             columns: Vec::new(),
+            namespaced: false,
+            create_defaults: CreateDefaults::default(),
             expanded: BTreeSet::new(),
         }
     }
@@ -310,12 +502,21 @@ impl TableState {
 
     /// Every column this page serves: the discovered set when the kind was resolved from
     /// discovery, the hand-written table otherwise. This is the one place a kind's columns
-    /// are chosen, so adding a kind never adds a branch anywhere else.
+    /// are chosen, so adding a kind never adds a branch anywhere else. Namespace injection
+    /// is driven by discovery metadata, including for printer-column kinds.
     pub fn base_columns(&self, kind: &str) -> Vec<ColumnView> {
-        if !self.columns.is_empty() {
-            return self.columns.clone();
+        let mut cols: Vec<ColumnView> = if self.columns.is_empty() {
+            columns_for(kind, self.namespaced)
+                .iter()
+                .map(ColumnView::of)
+                .collect()
+        } else {
+            self.columns.clone()
+        };
+        if self.namespaced && !cols.iter().any(|col| col.id == "ns") {
+            cols.insert(1, ColumnView::new("ns", "Namespace"));
         }
-        columns(kind).iter().map(ColumnView::of).collect()
+        cols
     }
 
     /// The identity column for this page.
@@ -1127,6 +1328,127 @@ mod tests {
         state.clear_filters();
         assert!(state.filters.is_empty());
         assert!(state.filter_label.is_none());
+    }
+
+    #[test]
+    fn curated_columns_inject_namespace_for_generic_namespaced_kinds_only() {
+        let configmap = columns("configmaps");
+        assert_eq!(
+            configmap.iter().map(|c| c.id).collect::<Vec<_>>(),
+            ["name", "ns", "keys", "age"]
+        );
+        assert_eq!(
+            configmap.iter().map(|c| c.label).collect::<Vec<_>>(),
+            ["Name", "Namespace", "Keys", "Age"]
+        );
+        let clusterrole = columns("clusterroles");
+        assert!(clusterrole.iter().all(|c| c.id != "ns"));
+        assert!(has_curated_columns("deployments"));
+        assert!(has_curated_columns("applications"));
+        assert_eq!(
+            columns("applications")
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            ["name", "ns", "sync", "health", "repo", "age"]
+        );
+        assert!(!has_curated_columns("gadgets"));
+    }
+
+    #[test]
+    fn discovery_namespaced_flag_drives_namespace_column_for_generic_kinds() {
+        let namespaced = columns_for("gadgets", true);
+        assert_eq!(
+            namespaced.iter().map(|c| c.id).collect::<Vec<_>>(),
+            ["name", "ns", "status", "age"]
+        );
+        let cluster = columns_for("gadgets", false);
+        assert!(cluster.iter().all(|c| c.id != "ns"));
+
+        let printer = vec![
+            ColumnView::new("name", "Name"),
+            ColumnView::new("phase", "Phase"),
+        ];
+        let namespaced_state = TableState {
+            columns: printer.clone(),
+            namespaced: true,
+            ..TableState::default()
+        };
+        assert_eq!(
+            namespaced_state
+                .menu_columns("widgetreports", false)
+                .iter()
+                .map(|c| (c.id.as_str(), c.label.as_str()))
+                .collect::<Vec<_>>(),
+            [("name", "Name"), ("ns", "Namespace"), ("phase", "Phase")]
+        );
+        let cluster_state = TableState {
+            columns: printer,
+            namespaced: false,
+            ..TableState::default()
+        };
+        assert!(cluster_state
+            .menu_columns("widgetreports", false)
+            .iter()
+            .all(|c| c.id != "ns"));
+    }
+
+    #[test]
+    fn row_actions_are_the_mockup_catalogue_per_kind() {
+        assert_eq!(
+            row_actions("pods").to_vec(),
+            vec!["logs", "shell", "forward", "edit", "delete"]
+        );
+        assert_eq!(
+            row_actions("deployments").to_vec(),
+            vec!["logs", "scale", "restart", "edit", "delete"]
+        );
+        assert_eq!(
+            row_actions("statefulsets").to_vec(),
+            vec!["logs", "scale", "restart", "edit", "delete"]
+        );
+        assert_eq!(
+            row_actions("daemonsets").to_vec(),
+            vec!["logs", "restart", "edit", "delete"]
+        );
+        assert_eq!(
+            row_actions("cronjobs").to_vec(),
+            vec!["trigger", "edit", "delete"]
+        );
+        assert_eq!(
+            row_actions("nodes").to_vec(),
+            vec!["cordon", "drain", "edit"]
+        );
+        assert!(row_actions("events").is_empty());
+        assert!(!row_actions("pods").contains(&"drain"));
+        assert!(row_actions("pods").contains(&"forward"));
+        assert!(row_actions("services").contains(&"forward"));
+        assert!(row_actions("nodes").contains(&"drain"));
+        assert!(row_actions("configmaps").contains(&"delete"));
+        let node = Row::new("node/a", "node-a");
+        let pod = Row::new("pod/a", "api").with_cell("node", "node-a");
+        assert_eq!(verb_menu_node("nodes", &node), "node-a");
+        assert_eq!(verb_menu_node("pods", &pod), "");
+    }
+
+    #[test]
+    fn summary_kinds_are_the_six_usage_surfaces() {
+        for kind in [
+            "pods",
+            "deployments",
+            "statefulsets",
+            "daemonsets",
+            "namespaces",
+            "nodes",
+        ] {
+            assert!(summary_kind(kind), "{kind} should carry the usage summary");
+        }
+        for kind in ["events", "services", "cronjobs", "configmaps", "gadgets"] {
+            assert!(
+                !summary_kind(kind),
+                "{kind} should not carry the usage summary"
+            );
+        }
     }
 
     #[test]

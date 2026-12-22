@@ -133,6 +133,7 @@ mod server {
         // `with_state` before merging back into one `Router`.
         let actions = Router::new()
             .route("/api/actions", post(crate::actions_api::act))
+            .route("/api/workload-pod", post(crate::actions_api::workload_pod))
             // The inspector's lazy detail read lives beside the action route and shares its
             // narrower state: `table_page` asks for one object instead of the page shipping
             // every row's manifest.
@@ -418,6 +419,8 @@ mod server {
         events: Vec<openkite_ui::inspector::EventSummary>,
         #[props(default)]
         subtitle: Option<String>,
+        #[props(default)]
+        summary: Option<openkite_ui::table::UsageSummary>,
     }
 
     #[allow(non_snake_case)]
@@ -451,6 +454,7 @@ mod server {
                         targets: props.targets.clone(),
                         events: props.events.clone(),
                         subtitle: props.subtitle.clone(),
+                        summary: props.summary.clone(),
                     }
                 },
             }
@@ -541,6 +545,7 @@ mod server {
     ) -> Response {
         let found = state.live.rows_for(&key, None, trends).await;
         let rows = found.rows;
+        let summary = found.summary.clone();
         let columns = found.columns;
         let counts = counts.with(&key, rows.len());
         let connection = state.live.connection();
@@ -561,6 +566,8 @@ mod server {
         let permissions = state.live.permissions_for_kind(&key).await;
         let table_state = TableState {
             columns,
+            namespaced: found.namespaced,
+            create_defaults: crate::live::create_defaults_for_kind(&key),
             ..TableState::default()
         };
         Html(render_table_page(TablePageProps {
@@ -579,6 +586,7 @@ mod server {
             targets: Vec::new(),
             events: Vec::new(),
             subtitle: None,
+            summary,
         }))
         .into_response()
     }
@@ -603,7 +611,7 @@ mod server {
     }
 
     fn render_table_page(props: TablePageProps) -> String {
-        let payload = crate::wire_table::table_page(
+        let mut payload = crate::wire_table::table_page(
             props.kind.clone(),
             props.label.clone(),
             props.cluster.clone(),
@@ -612,7 +620,10 @@ mod server {
             &props.permissions,
             props.degraded.clone(),
             props.state.columns.clone(),
+            props.state.namespaced,
         );
+        payload.summary = props.summary.clone();
+        payload.create_defaults = props.state.create_defaults.clone();
         let title = format!("openkite · {}", props.label);
         render_table_document(props, payload, &title)
     }
@@ -688,6 +699,7 @@ mod server {
                 targets: page.targets,
                 events: page.events,
                 subtitle: Some(subtitle),
+                summary: None,
             },
             payload,
             "openkite · Events",

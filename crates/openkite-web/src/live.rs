@@ -3,11 +3,11 @@
 //! Every list call gets its own timeout and turns a failure into an empty result for that
 //! slice, so one flaky query degrades a widget instead of failing the whole page.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
 use k8s_openapi::api::core::v1::{Event, Namespace, Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::api::{Api, ListParams};
@@ -26,7 +26,7 @@ use openkite_ui::overview::{
     CapacityGauge, DeploymentRow, EventRow, NodeRow, OverviewData, OverviewLayout,
 };
 use openkite_ui::shell::{Connection, Counts};
-use openkite_ui::table::{ColumnView, Row};
+use openkite_ui::table::{ColumnView, CreateDefaults, Row, UsageRange, UsageSummary};
 use openkite_ui::{CatalogueKind, CATALOGUE};
 
 use crate::actions_api::{ActionFailure, ActionRequest};
@@ -48,7 +48,11 @@ pub struct KindRows {
     /// Columns the API server advertises for the kind. Empty means the kind has a
     /// hand-written table, so the UI falls back to it.
     pub columns: Vec<ColumnView>,
+    /// Discovery metadata for the kind: whether objects live in a namespace.
+    pub namespaced: bool,
     pub degraded: Option<String>,
+    /// Live usage summary for the six summary-capable kinds.
+    pub summary: Option<UsageSummary>,
 }
 
 /// Raw objects of one kind, as [`Live::objects_for`] returns them: the list plus the reason
@@ -68,6 +72,224 @@ pub enum PodLookup {
     Found,
     Missing,
     Unknown(String),
+}
+
+/// Minimal valid manifest for the create dialog. The console asks only for a name and
+/// namespace, so each built-in kind gets the smallest shape the apiserver accepts.
+fn default_manifest(
+    kind: &str,
+    group: &str,
+    version: &str,
+    name: &str,
+    namespace: Option<&str>,
+) -> serde_json::Value {
+    let api_version = if group.is_empty() {
+        version.to_owned()
+    } else {
+        format!("{group}/{version}")
+    };
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("name".to_owned(), serde_json::json!(name));
+    if let Some(namespace) = namespace {
+        metadata.insert("namespace".to_owned(), serde_json::json!(namespace));
+    }
+    let pod_spec = serde_json::json!({
+        "containers": [{ "name": "main", "image": "nginx:1.27" }]
+    });
+    let workload_spec = |extra: serde_json::Value| {
+        let mut spec = serde_json::json!({
+            "selector": { "matchLabels": { "app.kubernetes.io/name": name } },
+            "template": {
+                "metadata": { "labels": { "app.kubernetes.io/name": name } },
+                "spec": pod_spec.clone()
+            }
+        });
+        if let (Some(target), Some(extra)) = (spec.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        spec
+    };
+    let mut object = serde_json::json!({
+        "apiVersion": api_version,
+        "kind": kind,
+        "metadata": serde_json::Value::Object(metadata),
+    });
+    let spec = match kind {
+        "Pod" => pod_spec,
+        "Deployment" | "ReplicaSet" => workload_spec(serde_json::json!({ "replicas": 1 })),
+        "StatefulSet" => workload_spec(serde_json::json!({
+            "replicas": 1,
+            "serviceName": name,
+        })),
+        "DaemonSet" => workload_spec(serde_json::json!({})),
+        "Job" => {
+            let mut tmpl = serde_json::json!({
+                "template": {
+                    "metadata": { "labels": { "app.kubernetes.io/name": name } },
+                    "spec": pod_spec.clone()
+                }
+            });
+            if let Some(target) = tmpl
+                .pointer_mut("/template/spec")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                target.insert("restartPolicy".to_owned(), serde_json::json!("Never"));
+            }
+            tmpl
+        }
+        "CronJob" => serde_json::json!({
+            "schedule": "0 * * * *",
+            "jobTemplate": {
+                "spec": {
+                    "template": {
+                        "metadata": { "labels": { "app.kubernetes.io/name": name } },
+                        "spec": {
+                            "restartPolicy": "Never",
+                            "containers": [{ "name": "main", "image": "nginx:1.27" }]
+                        }
+                    }
+                }
+            }
+        }),
+        "Service" => serde_json::json!({
+            "selector": { "app.kubernetes.io/name": name },
+            "ports": [{ "port": 80, "targetPort": 80 }]
+        }),
+        "PersistentVolumeClaim" => serde_json::json!({
+            "accessModes": ["ReadWriteOnce"],
+            "resources": { "requests": { "storage": "1Gi" } }
+        }),
+        _ => return object,
+    };
+    if let Some(target) = object.as_object_mut() {
+        target.insert("spec".to_owned(), spec);
+    }
+    object
+}
+
+const IMAGE_POINTERS: [&str; 3] = [
+    "/spec/containers/0/image",
+    "/spec/template/spec/containers/0/image",
+    "/spec/jobTemplate/spec/template/spec/containers/0/image",
+];
+
+fn manifest_image(manifest: &serde_json::Value) -> Option<String> {
+    IMAGE_POINTERS.iter().find_map(|pointer| {
+        manifest
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+fn image_pointer(manifest: &serde_json::Value) -> Option<&'static str> {
+    IMAGE_POINTERS.iter().copied().find(|pointer| {
+        manifest
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+    })
+}
+
+/// The create dialog's editable starting values for one catalogue kind, read from the
+/// same manifest the server would submit if the operator left those fields untouched.
+pub(crate) fn create_defaults_for_kind(kind_key: &str) -> CreateDefaults {
+    let Some((group, kind)) = openkite_ui::nav::curated_gvk(kind_key) else {
+        return CreateDefaults::default();
+    };
+    let manifest = default_manifest(kind, group, "v1", "created", None);
+    CreateDefaults {
+        image: manifest_image(&manifest),
+        replicas: manifest
+            .pointer("/spec/replicas")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|replicas| u32::try_from(replicas).ok()),
+    }
+}
+
+fn apply_create_overrides(
+    mut manifest: serde_json::Value,
+    image: Option<&str>,
+    replicas: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    if let Some(replicas) = replicas {
+        if replicas == 0 {
+            return Err("replicas must be greater than 0".to_owned());
+        }
+        if manifest.pointer("/spec/replicas").is_some() {
+            if let Some(spec) = manifest
+                .pointer_mut("/spec")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                spec.insert("replicas".to_owned(), serde_json::json!(replicas));
+            }
+        }
+    }
+    if let Some(image) = image {
+        if image.chars().any(char::is_control) {
+            return Err(
+                "image must be a non-empty container image reference without whitespace".to_owned(),
+            );
+        }
+        let image = image.trim();
+        if image.is_empty()
+            || image.len() > 512
+            || image
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(
+                "image must be a non-empty container image reference without whitespace".to_owned(),
+            );
+        }
+        if let Some(pointer) = image_pointer(&manifest) {
+            if let Some(slot) = manifest.pointer_mut(pointer) {
+                *slot = serde_json::json!(image);
+            }
+        }
+    }
+    Ok(manifest)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_manifest(
+    kind: &str,
+    group: &str,
+    version: &str,
+    name: &str,
+    namespace: Option<&str>,
+    image: Option<&str>,
+    replicas: Option<u32>,
+) -> Result<serde_json::Value, ActionFailure> {
+    let manifest = default_manifest(kind, group, version, name, namespace);
+    apply_create_overrides(manifest, image, replicas).map_err(ActionFailure::bad_request)
+}
+
+/// Builds the three summary windows from stored history. Each window carries the
+/// mean of its own readings and stays `None` until the history covers enough of it.
+fn usage_ranges(
+    cpu_key: &MetricKey,
+    mem_key: &MetricKey,
+    _now: i64,
+    mut window: impl FnMut(&MetricKey, Range) -> (Option<u8>, Vec<u8>),
+) -> Vec<UsageRange> {
+    [Range::OneHour, Range::SixHours, Range::OneDay]
+        .into_iter()
+        .map(|range| {
+            let (cpu_pct, cpu_samples) = window(cpu_key, range);
+            let (mem_pct, mem_samples) = window(mem_key, range);
+            UsageRange {
+                id: range.id().to_owned(),
+                label: range.label().to_owned(),
+                cpu_pct,
+                mem_pct,
+                cpu_samples,
+                mem_samples,
+            }
+        })
+        .collect()
 }
 
 impl Live {
@@ -421,6 +643,15 @@ impl Live {
         let entry = engine.catalogue().await.ok().and_then(|snapshot| {
             resolve_entry(&snapshot.catalogue.entries, &request.plural, &request.group).cloned()
         });
+        let namespaced = entry
+            .as_ref()
+            .map(|entry| entry.namespaced)
+            .unwrap_or_else(|| {
+                request
+                    .namespace
+                    .as_deref()
+                    .is_some_and(|ns| !ns.is_empty())
+            });
         let (group, version, plural, kind) = match entry {
             Some(entry) => (entry.group, entry.version, entry.plural, entry.kind),
             None => (
@@ -452,20 +683,117 @@ impl Live {
             )));
         }
 
-        let resource = ApiResource {
-            group: group.clone(),
-            version: version.clone(),
-            api_version: if group.is_empty() {
-                version.clone()
-            } else {
-                format!("{group}/{version}")
+        let resource = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind {
+                group: group.clone(),
+                version: version.clone(),
+                kind: kind.clone(),
             },
-            kind: kind.clone(),
-            plural: plural.clone(),
-        };
+            &plural,
+        );
         let actions = Actions::new(engine.client());
 
         match request.verb.as_str() {
+            "create" => {
+                let name = request.name.trim().to_owned();
+                if name.is_empty() {
+                    return Err(ActionFailure::bad_request(
+                        "create requires a resource name",
+                    ));
+                }
+                if namespaced
+                    && request
+                        .namespace
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                {
+                    return Err(ActionFailure::bad_request("create requires a namespace"));
+                }
+                let manifest = create_manifest(
+                    &kind,
+                    &group,
+                    &version,
+                    &name,
+                    if namespaced {
+                        request.namespace.as_deref()
+                    } else {
+                        None
+                    },
+                    request.image.as_deref(),
+                    request.replicas,
+                )?;
+                let object: DynamicObject = serde_json::from_value(manifest).map_err(|error| {
+                    ActionFailure::bad_request(format!(
+                        "create manifest could not be built: {error}"
+                    ))
+                })?;
+                let created = actions
+                    .create(
+                        &resource,
+                        if namespaced {
+                            request.namespace.as_deref()
+                        } else {
+                            None
+                        },
+                        &object,
+                    )
+                    .await?;
+                Ok(format!("create {kind} '{created}' requested"))
+            }
+            "edit" => {
+                let yaml = request
+                    .yaml
+                    .as_deref()
+                    .ok_or_else(|| ActionFailure::bad_request("edit requires a manifest"))?;
+                let value: serde_json::Value = serde_yaml_ng::from_str(yaml).map_err(|error| {
+                    ActionFailure::bad_request(format!("invalid YAML: {error}"))
+                })?;
+                let object: DynamicObject = serde_json::from_value(value).map_err(|error| {
+                    ActionFailure::bad_request(format!("invalid object manifest: {error}"))
+                })?;
+                if object.metadata.name.as_deref() != Some(request.name.as_str()) {
+                    return Err(ActionFailure::bad_request(
+                        "manifest metadata.name must match the edited object",
+                    ));
+                }
+                if namespaced
+                    && object.metadata.namespace.as_deref() != request.namespace.as_deref()
+                {
+                    return Err(ActionFailure::bad_request(
+                        "manifest metadata.namespace must match the edited object",
+                    ));
+                }
+                actions
+                    .replace(
+                        &resource,
+                        if namespaced {
+                            request.namespace.as_deref()
+                        } else {
+                            None
+                        },
+                        &request.name,
+                        &object,
+                    )
+                    .await?;
+                Ok(format!("edit {kind} '{}' requested", request.name))
+            }
+            "trigger" => {
+                let namespace = request
+                    .namespace
+                    .as_deref()
+                    .filter(|ns| !ns.trim().is_empty())
+                    .ok_or_else(|| ActionFailure::bad_request("trigger requires a namespace"))?;
+                let job_name = format!("{}-{}", request.name, now_secs());
+                let created = actions
+                    .trigger(&resource, namespace, &request.name, &job_name)
+                    .await?;
+                Ok(format!(
+                    "trigger {kind} '{}' created job '{created}'",
+                    request.name
+                ))
+            }
             "delete" => {
                 let propagation = match request.propagation.as_deref() {
                     Some("foreground") => Propagation::Foreground,
@@ -504,8 +832,10 @@ impl Live {
                 Ok(format!("restart {kind} '{}' requested", request.name))
             }
             "cordon" => {
-                actions.cordon(&request.name, true).await?;
-                Ok(format!("cordon {kind} '{}' requested", request.name))
+                let unschedulable = request.unschedulable.unwrap_or(true);
+                actions.cordon(&request.name, unschedulable).await?;
+                let verb = if unschedulable { "cordon" } else { "uncordon" };
+                Ok(format!("{verb} {kind} '{}' requested", request.name))
             }
             "drain" => {
                 let node = request.name.trim().to_owned();
@@ -535,6 +865,251 @@ impl Live {
                 "unknown verb '{other}'"
             ))),
         }
+    }
+
+    /// Records the current live percentages and derives every summary window from
+    /// stored history; a window without enough history stays unavailable.
+    async fn usage_summary(
+        &self,
+        kind_key: &str,
+        count: usize,
+        namespace: Option<&str>,
+    ) -> Option<UsageSummary> {
+        if !openkite_ui::table::summary_kind(kind_key) {
+            return None;
+        }
+        let label = openkite_ui::CATALOGUE
+            .iter()
+            .find(|kind| kind.key == kind_key)
+            .map(|kind| kind.label.to_lowercase())
+            .unwrap_or_else(|| kind_key.to_owned());
+        let mut summary = UsageSummary {
+            label,
+            count,
+            ranges: Vec::new(),
+            note: None,
+        };
+        if count == 0 {
+            summary.note =
+                Some("No resources in this list; there is no usage to sample.".to_owned());
+            return Some(summary);
+        }
+        let Live::Connected(engine) = self else {
+            summary.note = Some("The cluster is unavailable; no live usage readings.".to_owned());
+            return Some(summary);
+        };
+        let client = engine.client();
+        let now = now_secs();
+        let ns = namespace.filter(|ns| !ns.is_empty());
+        let readings = if kind_key == "nodes" {
+            let (nodes, usage) = tokio::join!(
+                timed(list_all::<Node>(client.clone())),
+                timed(fetch_node_usage(client.clone())),
+            );
+            match (nodes, usage) {
+                (Some(nodes), Some(usage)) => {
+                    let sampled = nodes.iter().any(|node| {
+                        node.metadata.name.as_deref().is_some_and(|name| {
+                            usage.cpu.contains_key(name) || usage.mem.contains_key(name)
+                        })
+                    });
+                    let cpu_used: f64 = usage.cpu.values().sum();
+                    let mem_used: f64 = usage.mem.values().sum();
+                    let allocatable = |key: &str| -> f64 {
+                        nodes
+                            .iter()
+                            .filter_map(|node| node.status.as_ref())
+                            .filter_map(|status| status.allocatable.as_ref())
+                            .filter_map(|entries| entries.get(key))
+                            .filter_map(|quantity| parse_quantity(&quantity.0))
+                            .sum()
+                    };
+                    let cpu_total = allocatable("cpu");
+                    let mem_total = allocatable("memory");
+                    if cpu_total <= 0.0 && mem_total <= 0.0 {
+                        Err("The cluster reports no node capacity.".to_owned())
+                    } else if !sampled {
+                        Err("No metrics-server readings are available for nodes.".to_owned())
+                    } else {
+                        Ok((
+                            usage_pair(cpu_used, cpu_total, format_cpu),
+                            usage_pair(mem_used, mem_total, format_memory),
+                            percent(cpu_used, cpu_total),
+                            percent(mem_used, mem_total),
+                        ))
+                    }
+                }
+                _ => Err("No metrics-server readings are available for nodes.".to_owned()),
+            }
+        } else {
+            let owned_replicasets = if kind_key == "deployments" {
+                match timed(list_all::<ReplicaSet>(client.clone())).await {
+                    Some(sets) => replica_sets_owned_by_deployments(&sets),
+                    None => {
+                        summary.note =
+                            Some("Deployment replica sets could not be read.".to_owned());
+                        return Some(summary);
+                    }
+                }
+            } else {
+                BTreeSet::new()
+            };
+            let (pods, usage) = tokio::join!(
+                timed(list_all::<Pod>(client.clone())),
+                timed(fetch_pod_usage(client.clone())),
+            );
+            match (pods, usage) {
+                (Some(pods), Some(usage)) => {
+                    let mut cpu_used = 0.0;
+                    let mut mem_used = 0.0;
+                    let mut cpu_request = 0.0;
+                    let mut mem_request = 0.0;
+                    let mut matched = 0usize;
+                    let mut sampled = false;
+                    for pod in &pods {
+                        let pod_ns = pod.metadata.namespace.as_deref().unwrap_or_default();
+                        if ns.is_some_and(|wanted| wanted != pod_ns) {
+                            continue;
+                        }
+                        let name = pod.metadata.name.as_deref().unwrap_or_default();
+                        if name.is_empty() || pod_ns.is_empty() {
+                            continue;
+                        }
+                        if !pod_belongs_to(kind_key, pod, &owned_replicasets) {
+                            continue;
+                        }
+                        matched += 1;
+                        let key = format!("{pod_ns}/{name}");
+                        if let Some(used) = usage.cpu.get(&key) {
+                            cpu_used += used;
+                            sampled = true;
+                        }
+                        if let Some(used) = usage.mem.get(&key) {
+                            mem_used += used;
+                            sampled = true;
+                        }
+                        cpu_request += pod_cpu_request(pod);
+                        mem_request += pod_memory_request(pod);
+                    }
+                    if matched == 0 {
+                        Err("No pods match this list; there is no usage to sample.".to_owned())
+                    } else if !sampled {
+                        Err(
+                            "No metrics-server readings are available for these resources."
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok((
+                            usage_pair(cpu_used, cpu_request, format_cpu),
+                            usage_pair(mem_used, mem_request, format_memory),
+                            percent(cpu_used, cpu_request),
+                            percent(mem_used, mem_request),
+                        ))
+                    }
+                }
+                _ => Err("No metrics-server readings are available for this cluster.".to_owned()),
+            }
+        };
+        let (_, _, cpu_pct, mem_pct) = match readings {
+            Ok(readings) => readings,
+            Err(note) => {
+                summary.note = Some(note);
+                return Some(summary);
+            }
+        };
+        let scope = ns.unwrap_or("cluster").to_owned();
+        let cpu_key = MetricKey {
+            kind: kind_key.to_owned(),
+            namespace: Some(scope),
+            name: "summary".to_owned(),
+            label: "CPU".to_owned(),
+        };
+        let mem_key = MetricKey {
+            label: "Memory".to_owned(),
+            ..cpu_key.clone()
+        };
+        metric_history::record(&cpu_key, cpu_pct, now);
+        metric_history::record(&mem_key, mem_pct, now);
+        summary.ranges = usage_ranges(&cpu_key, &mem_key, now, |key, range| {
+            metric_history::window(key, range, now)
+        });
+        Some(summary)
+    }
+
+    /// First pod owned by a workload row, so the row's Logs action can open the pods
+    /// page with that pod selected and its log dock requested.
+    pub async fn workload_pod(
+        &self,
+        kind_key: &str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<(String, String), ActionFailure> {
+        let Live::Connected(engine) = self else {
+            return Err(ActionFailure::upstream("engine unavailable"));
+        };
+        if name.trim().is_empty() {
+            return Err(ActionFailure::bad_request("logs requires a resource name"));
+        }
+        let namespace = namespace.filter(|ns| !ns.trim().is_empty());
+        let pods = timed(list_all::<Pod>(engine.client()))
+            .await
+            .ok_or_else(|| ActionFailure::upstream("pods could not be read"))?;
+        let owned_replicasets = if kind_key == "deployments" {
+            let sets = timed(list_all::<ReplicaSet>(engine.client()))
+                .await
+                .ok_or_else(|| ActionFailure::upstream("replica sets could not be read"))?;
+            replica_sets_owned_by_deployment(&sets, name)
+        } else {
+            BTreeSet::new()
+        };
+        let mut matches: Vec<(&Pod, String, String)> = Vec::new();
+        for pod in &pods {
+            let Some(pod_ns) = pod.metadata.namespace.as_deref() else {
+                continue;
+            };
+            let Some(pod_name) = pod.metadata.name.as_deref() else {
+                continue;
+            };
+            if namespace.is_some_and(|wanted| wanted != pod_ns) {
+                continue;
+            }
+            let Some((owner_kind, owner_name)) = controller_owner(pod) else {
+                continue;
+            };
+            let owned = match kind_key {
+                "deployments" => {
+                    owner_kind == "ReplicaSet"
+                        && owned_replicasets.contains(&(pod_ns.to_owned(), owner_name.to_owned()))
+                }
+                "statefulsets" => owner_kind == "StatefulSet" && owner_name == name,
+                "daemonsets" => owner_kind == "DaemonSet" && owner_name == name,
+                "replicasets" => owner_kind == "ReplicaSet" && owner_name == name,
+                "jobs" => owner_kind == "Job" && owner_name == name,
+                _ => {
+                    return Err(ActionFailure::bad_request(format!(
+                        "logs are opened per pod; '{kind_key}' has no pod selector"
+                    )));
+                }
+            };
+            if owned {
+                matches.push((pod, pod_ns.to_owned(), pod_name.to_owned()));
+            }
+        }
+        let running = |pod: &&Pod| {
+            pod.status
+                .as_ref()
+                .and_then(|status| status.phase.as_deref())
+                == Some("Running")
+        };
+        matches.sort_by(|a, b| a.2.cmp(&b.2));
+        let chosen = matches
+            .iter()
+            .find(|(pod, _, _)| running(pod))
+            .or_else(|| matches.first())
+            .ok_or_else(|| {
+                ActionFailure::bad_request(format!("no pods found for {kind_key} '{name}'"))
+            })?;
+        Ok((chosen.1.clone(), chosen.2.clone()))
     }
 
     /// One object's containers, manifest, events and usage, for the inspector's lazy panes.
@@ -689,7 +1264,9 @@ impl Live {
             return KindRows {
                 rows: Vec::new(),
                 columns: Vec::new(),
+                namespaced: false,
                 degraded: Some("engine unavailable".to_owned()),
+                summary: None,
             };
         };
 
@@ -698,11 +1275,15 @@ impl Live {
         // `trends` only means anything for this projection: it is the page asking for the
         // readings the trend column draws.
         if kind_key == "pods" && namespace.is_none() {
+            let rows = self.table(trends).await;
+            let summary = self.usage_summary(kind_key, rows.len(), None).await;
             return KindRows {
-                rows: self.table(trends).await,
+                rows,
                 // The typed pod projection has hand-written columns.
                 columns: Vec::new(),
+                namespaced: true,
                 degraded: None,
+                summary,
             };
         }
 
@@ -712,7 +1293,9 @@ impl Live {
                 return KindRows {
                     rows: Vec::new(),
                     columns: Vec::new(),
+                    namespaced: false,
                     degraded: Some(format!("catalogue discovery failed: {error}")),
+                    summary: None,
                 };
             }
         };
@@ -721,7 +1304,9 @@ impl Live {
             return KindRows {
                 rows: Vec::new(),
                 columns: Vec::new(),
+                namespaced: false,
                 degraded: Some(format!("unknown kind: {kind_key}")),
+                summary: None,
             };
         };
 
@@ -755,21 +1340,40 @@ impl Live {
                     .iter()
                     .filter_map(|item| serde_json::to_value(item).ok())
                     .collect();
+                let curated = openkite_ui::table::has_curated_columns(kind_key);
+                let now = now_secs();
+                let (mut rows, columns) = if curated {
+                    let curated_columns =
+                        openkite_ui::table::columns_for(kind_key, entry.namespaced);
+                    let rows =
+                        crate::kinds::rows_from_curated(&objects, &curated_columns, kind_key, now);
+                    (rows, curated_columns.iter().map(ColumnView::of).collect())
+                } else {
+                    (
+                        crate::kinds::rows_from_objects(&objects, &columns, &entry.kind, now),
+                        crate::kinds::columns_from_printer_columns(&columns),
+                    )
+                };
+                if trends {
+                    attach_history_trends(&mut rows, kind_key, |key| {
+                        metric_history::series(key, Range::OneHour, now)
+                    });
+                }
+                let summary = self.usage_summary(kind_key, rows.len(), namespace).await;
                 KindRows {
-                    rows: crate::kinds::rows_from_objects(
-                        &objects,
-                        &columns,
-                        &entry.kind,
-                        now_secs(),
-                    ),
-                    columns: crate::kinds::columns_from_printer_columns(&columns),
+                    rows,
+                    columns,
+                    namespaced: entry.namespaced,
                     degraded: None,
+                    summary,
                 }
             }
             None => KindRows {
                 rows: Vec::new(),
                 columns: Vec::new(),
+                namespaced: entry.namespaced,
                 degraded: Some(format!("{kind_key} query failed or timed out")),
+                summary: None,
             },
         }
     }
@@ -1446,6 +2050,81 @@ fn metric_key(item: &DynamicObject) -> Option<String> {
     })
 }
 
+/// The controlling owner reference of a pod, when one names it.
+fn controller_owner(pod: &Pod) -> Option<(&str, &str)> {
+    pod.metadata
+        .owner_references
+        .as_ref()?
+        .iter()
+        .find_map(|owner| {
+            (owner.controller == Some(true)).then_some((owner.kind.as_str(), owner.name.as_str()))
+        })
+}
+
+/// Namespace/name pairs of ReplicaSets owned by a Deployment.
+fn replica_sets_owned_by_deployments(sets: &[ReplicaSet]) -> BTreeSet<(String, String)> {
+    sets.iter()
+        .filter(|set| {
+            set.metadata
+                .owner_references
+                .as_ref()
+                .is_some_and(|owners| {
+                    owners
+                        .iter()
+                        .any(|owner| owner.kind == "Deployment" && owner.controller == Some(true))
+                })
+        })
+        .filter_map(|set| Some((set.metadata.namespace.clone()?, set.metadata.name.clone()?)))
+        .collect()
+}
+
+/// Namespace/name pairs of ReplicaSets owned by one named Deployment. The summary can
+/// count every Deployment-owned ReplicaSet, but a Deployment row's Logs action must only
+/// resolve pods belonging to that one Deployment.
+fn replica_sets_owned_by_deployment(
+    sets: &[ReplicaSet],
+    deployment: &str,
+) -> BTreeSet<(String, String)> {
+    sets.iter()
+        .filter(|set| {
+            set.metadata
+                .owner_references
+                .as_ref()
+                .is_some_and(|owners| {
+                    owners.iter().any(|owner| {
+                        owner.kind == "Deployment"
+                            && owner.controller == Some(true)
+                            && owner.name == deployment
+                    })
+                })
+        })
+        .filter_map(|set| Some((set.metadata.namespace.clone()?, set.metadata.name.clone()?)))
+        .collect()
+}
+
+/// Whether a pod belongs to the workload list the summary is aggregating. Pods and
+/// namespaces use every pod; workload kinds count only pods their controllers own, so
+/// a deployments summary cannot report a DaemonSet's usage.
+fn pod_belongs_to(
+    kind_key: &str,
+    pod: &Pod,
+    owned_replicasets: &BTreeSet<(String, String)>,
+) -> bool {
+    match kind_key {
+        "pods" | "namespaces" => true,
+        "deployments" => match controller_owner(pod) {
+            Some(("ReplicaSet", name)) => {
+                let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
+                owned_replicasets.contains(&(namespace.to_owned(), name.to_owned()))
+            }
+            _ => false,
+        },
+        "statefulsets" => matches!(controller_owner(pod), Some(("StatefulSet", _))),
+        "daemonsets" => matches!(controller_owner(pod), Some(("DaemonSet", _))),
+        _ => false,
+    }
+}
+
 /// What a pod's usage is measured against: the request it reserved for that resource, so
 /// `100%` means "using exactly what it asked for". A pod with no request has no scale and
 /// gets no trend rather than a made-up one.
@@ -1454,6 +2133,24 @@ fn usage_pct(used: f64, reserved: f64) -> Option<u8> {
         return None;
     }
     Some(((used / reserved) * 100.0).round().clamp(0.0, 999.0) as u8)
+}
+
+/// Attaches per-object metric history to rows of the measured list kinds. The key carries
+/// `None` namespace for cluster-scoped objects; absent history leaves the row without a
+/// trend rather than inventing one.
+fn attach_history_trends(rows: &mut [Row], kind: &str, series_for: impl Fn(&MetricKey) -> Vec<u8>) {
+    if kind == "pods" || !openkite_ui::table::trend_kinds(kind) {
+        return;
+    }
+    for row in rows {
+        let key = MetricKey::object(kind, row.namespace.as_deref(), &row.name, "CPU");
+        let samples = series_for(&key);
+        row.trend = if samples.is_empty() {
+            None
+        } else {
+            Some(Series::with_samples(samples))
+        };
+    }
 }
 
 /// Pod rows for both the overview board and the pods table. Columns mirror
@@ -2251,6 +2948,7 @@ fn nav_kinds(entries: &[CatalogueEntry]) -> Vec<CatalogueKind> {
 mod tests {
     use super::*;
     use k8s_openapi::api::core::v1::{Container, PodSpec};
+    use serde_json::json;
 
     fn pod_with_cpu(cpu: &str) -> Pod {
         let container = Container {
@@ -2286,6 +2984,189 @@ mod tests {
             categories: Vec::new(),
             additional_printer_columns: Vec::new(),
         }
+    }
+
+    #[test]
+    fn create_defaults_are_valid_namespaced_and_cluster_scoped_manifests() {
+        let pod = default_manifest("Pod", "", "v1", "api-0", Some("prod"));
+        assert_eq!(pod["apiVersion"], "v1");
+        assert_eq!(pod["kind"], "Pod");
+        assert_eq!(pod["metadata"]["name"], "api-0");
+        assert_eq!(pod["metadata"]["namespace"], "prod");
+        assert_eq!(pod["spec"]["containers"][0]["name"], "main");
+
+        let deployment = default_manifest("Deployment", "apps", "v1", "web", Some("prod"));
+        assert_eq!(deployment["apiVersion"], "apps/v1");
+        assert_eq!(deployment["spec"]["replicas"], 1);
+        assert_eq!(
+            deployment["spec"]["selector"]["matchLabels"]["app.kubernetes.io/name"],
+            "web"
+        );
+
+        let stateful = default_manifest("StatefulSet", "apps", "v1", "db", Some("prod"));
+        assert_eq!(stateful["spec"]["serviceName"], "db");
+
+        let cron = default_manifest("CronJob", "batch", "v1", "nightly", Some("prod"));
+        assert_eq!(cron["spec"]["schedule"], "0 * * * *");
+        assert_eq!(
+            cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]["restartPolicy"],
+            "Never"
+        );
+
+        let ns = default_manifest("Namespace", "", "v1", "prod", None);
+        assert_eq!(ns["metadata"]["name"], "prod");
+        assert!(ns["metadata"].get("namespace").is_none());
+        assert!(ns.get("spec").is_none());
+    }
+
+    #[test]
+    fn create_defaults_for_kind_matches_the_default_manifest() {
+        for key in [
+            "pods",
+            "deployments",
+            "statefulsets",
+            "daemonsets",
+            "jobs",
+            "cronjobs",
+            "services",
+            "configmaps",
+            "namespaces",
+        ] {
+            let (group, kind) = openkite_ui::nav::curated_gvk(key).expect("curated key");
+            let manifest = default_manifest(kind, group, "v1", "created", None);
+            let expected = CreateDefaults {
+                image: manifest_image(&manifest),
+                replicas: manifest
+                    .pointer("/spec/replicas")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|replicas| u32::try_from(replicas).ok()),
+            };
+            assert_eq!(create_defaults_for_kind(key), expected, "kind {key}");
+        }
+        assert_eq!(
+            create_defaults_for_kind("deployments").image.as_deref(),
+            Some("nginx:1.27")
+        );
+        assert_eq!(create_defaults_for_kind("deployments").replicas, Some(1));
+        assert_eq!(create_defaults_for_kind("pods").replicas, None);
+        assert_eq!(create_defaults_for_kind("services").image, None);
+        assert_eq!(
+            create_defaults_for_kind("unknown"),
+            CreateDefaults::default()
+        );
+    }
+
+    #[test]
+    fn create_manifest_applies_overrides_only_where_the_default_has_the_field() {
+        let deployment = create_manifest(
+            "Deployment",
+            "apps",
+            "v1",
+            "web",
+            Some("prod"),
+            Some(" ghcr.io/acme/web:2.0 "),
+            Some(3),
+        )
+        .expect("valid deployment");
+        assert_eq!(
+            deployment.pointer("/spec/template/spec/containers/0/image"),
+            Some(&json!("ghcr.io/acme/web:2.0"))
+        );
+        assert_eq!(deployment["spec"]["replicas"], 3);
+        assert_eq!(deployment["metadata"]["namespace"], "prod");
+
+        let pod = create_manifest(
+            "Pod",
+            "",
+            "v1",
+            "api-0",
+            Some("prod"),
+            Some("busybox:1.36"),
+            None,
+        )
+        .expect("valid pod");
+        assert_eq!(pod["spec"]["containers"][0]["image"], "busybox:1.36");
+
+        let cron = create_manifest(
+            "CronJob",
+            "batch",
+            "v1",
+            "nightly",
+            Some("prod"),
+            Some("alpine:3.20"),
+            None,
+        )
+        .expect("valid cronjob");
+        assert_eq!(
+            cron.pointer("/spec/jobTemplate/spec/template/spec/containers/0/image"),
+            Some(&json!("alpine:3.20"))
+        );
+
+        let service = create_manifest(
+            "Service",
+            "",
+            "v1",
+            "web",
+            Some("prod"),
+            Some("nginx:1.28"),
+            Some(4),
+        )
+        .expect("service ignores absent override fields");
+        assert!(service.pointer("/spec/replicas").is_none());
+        assert!(manifest_image(&service).is_none());
+        assert_eq!(service["spec"]["ports"][0]["port"], 80);
+
+        let pod_without_replicas =
+            create_manifest("Pod", "", "v1", "api-1", Some("prod"), None, Some(2))
+                .expect("pod ignores replicas");
+        assert!(pod_without_replicas.pointer("/spec/replicas").is_none());
+    }
+
+    #[test]
+    fn create_manifest_rejects_invalid_image_and_replica_overrides() {
+        let long_image = "a".repeat(513);
+        for image in [
+            "",
+            "   ",
+            "nginx latest",
+            "nginx:1.27\n",
+            long_image.as_str(),
+        ] {
+            assert!(
+                create_manifest("Pod", "", "v1", "api", Some("prod"), Some(image), None).is_err(),
+                "image {image:?} must be rejected"
+            );
+        }
+        assert!(create_manifest(
+            "Deployment",
+            "apps",
+            "v1",
+            "web",
+            Some("prod"),
+            None,
+            Some(0)
+        )
+        .is_err());
+        assert!(create_manifest(
+            "Service",
+            "",
+            "v1",
+            "web",
+            Some("prod"),
+            Some("nginx:1.28"),
+            None
+        )
+        .is_ok());
+        assert!(create_manifest(
+            "Service",
+            "",
+            "v1",
+            "web",
+            Some("prod"),
+            Some("bad image"),
+            None
+        )
+        .is_err());
     }
 
     #[test]
@@ -2647,5 +3528,208 @@ mod tests {
         let full = gauge("Pods", "9 / 10".to_owned(), 9.0, 10.0).expect("gauge");
         assert_eq!(full.pct, 90);
         assert_eq!(full.tone, "warn");
+    }
+
+    fn owned_pod(namespace: &str, name: &str, kind: &str, owner: &str) -> Pod {
+        serde_json::from_value(json!({
+            "metadata": {
+                "namespace": namespace,
+                "name": name,
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": kind,
+                    "name": owner,
+                    "uid": "owner-uid",
+                    "controller": true
+                }]
+            },
+            "status": {"phase": "Running"}
+        }))
+        .expect("pod json")
+    }
+
+    #[test]
+    fn workload_usage_only_counts_pods_owned_by_that_workload_kind() {
+        let sets: Vec<ReplicaSet> = serde_json::from_value(json!([
+            {
+                "metadata": {
+                    "namespace": "prod",
+                    "name": "web-abc",
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "web",
+                        "uid": "deploy-uid",
+                        "controller": true
+                    }]
+                }
+            },
+            {
+                "metadata": {
+                    "namespace": "prod",
+                    "name": "standalone-rs"
+                }
+            }
+        ]))
+        .expect("replica sets json");
+        let owned = replica_sets_owned_by_deployments(&sets);
+        assert!(owned.contains(&("prod".to_owned(), "web-abc".to_owned())));
+        assert!(!owned.contains(&("prod".to_owned(), "standalone-rs".to_owned())));
+
+        let web_sets = replica_sets_owned_by_deployment(&sets, "web");
+        assert!(web_sets.contains(&("prod".to_owned(), "web-abc".to_owned())));
+        let other_sets = replica_sets_owned_by_deployment(&sets, "api");
+        assert!(
+            !other_sets.contains(&("prod".to_owned(), "web-abc".to_owned())),
+            "another Deployment's ReplicaSet must not resolve as this one's pods"
+        );
+
+        let deploy_pod = owned_pod("prod", "web-abc-1", "ReplicaSet", "web-abc");
+        let orphan_pod = owned_pod("prod", "standalone-rs-1", "ReplicaSet", "standalone-rs");
+        let stateful_pod = owned_pod("prod", "db-0", "StatefulSet", "db");
+        let daemon_pod = owned_pod("prod", "agent-x", "DaemonSet", "agent");
+
+        assert!(pod_belongs_to("deployments", &deploy_pod, &owned));
+        assert!(!pod_belongs_to("deployments", &orphan_pod, &owned));
+        assert!(!pod_belongs_to("deployments", &stateful_pod, &owned));
+        assert!(pod_belongs_to("statefulsets", &stateful_pod, &owned));
+        assert!(!pod_belongs_to("statefulsets", &deploy_pod, &owned));
+        assert!(pod_belongs_to("daemonsets", &daemon_pod, &owned));
+        assert!(!pod_belongs_to("daemonsets", &stateful_pod, &owned));
+        assert!(pod_belongs_to("pods", &orphan_pod, &owned));
+        assert!(pod_belongs_to("namespaces", &orphan_pod, &owned));
+        assert!(!pod_belongs_to("services", &orphan_pod, &owned));
+    }
+
+    #[test]
+    fn non_pod_rows_take_trend_only_from_supplied_history() {
+        let now = 1_800_000_000;
+        let mut history = crate::metric_history::MetricHistory::default();
+        let deployment = MetricKey::object("deployments", Some("prod"), "api", "CPU");
+        history.record(&deployment, 35, now - 20);
+        history.record(&deployment, 40, now);
+        let node = MetricKey::object("nodes", None, "node-a", "CPU");
+        history.record(&node, 55, now);
+
+        let mut rows = vec![
+            Row::new("uid-api", "api").with_namespace("prod"),
+            Row::new("uid-web", "web").with_namespace("prod"),
+            Row::new("uid-node", "node-a"),
+        ];
+        attach_history_trends(&mut rows, "deployments", |key| {
+            history
+                .samples(key, Range::OneHour, now)
+                .into_iter()
+                .map(|sample| sample.pct)
+                .collect()
+        });
+        assert_eq!(rows[0].trend, Some(Series::with_samples([35, 40])));
+        assert!(rows[1].trend.is_none(), "no history means no trend");
+        assert!(
+            rows[2].trend.is_none(),
+            "a cluster-scoped history entry is not a deployment's"
+        );
+
+        let mut node_rows = vec![Row::new("uid-node", "node-a")];
+        attach_history_trends(&mut node_rows, "nodes", |key| {
+            history
+                .samples(key, Range::OneHour, now)
+                .into_iter()
+                .map(|sample| sample.pct)
+                .collect()
+        });
+        assert_eq!(node_rows[0].trend, Some(Series::with_samples([55])));
+    }
+
+    fn summary_windows(
+        history: &crate::metric_history::MetricHistory,
+        cpu: &MetricKey,
+        mem: &MetricKey,
+        now: i64,
+    ) -> Vec<UsageRange> {
+        usage_ranges(cpu, mem, now, |key, range| {
+            let pct = history.aggregate(key, range, now);
+            let samples = history
+                .samples(key, range, now)
+                .into_iter()
+                .map(|sample| sample.pct)
+                .collect();
+            (pct, samples)
+        })
+    }
+
+    #[test]
+    fn usage_ranges_average_their_own_stored_history() {
+        let now = 1_800_000_000;
+        let cpu = MetricKey::object("deployments", Some("prod"), "summary", "CPU");
+        let mem = MetricKey::object("deployments", Some("prod"), "summary", "Memory");
+        let mut history = crate::metric_history::MetricHistory::default();
+        let start = now - crate::metric_history::RETENTION_SECS;
+        for step in 0..=96i64 {
+            let at = start + step * 900;
+            let cpu_pct = if at < now - 6 * 3600 {
+                10
+            } else if at < now - 3600 {
+                40
+            } else {
+                80
+            };
+            let mem_pct = if at < now - 6 * 3600 {
+                30
+            } else if at < now - 3600 {
+                50
+            } else {
+                90
+            };
+            history.record(&cpu, cpu_pct, at);
+            history.record(&mem, mem_pct, at);
+        }
+
+        let ranges = summary_windows(&history, &cpu, &mem, now);
+        let pcts: Vec<(&str, Option<u8>, Option<u8>)> = ranges
+            .iter()
+            .map(|range| (range.id.as_str(), range.cpu_pct, range.mem_pct))
+            .collect();
+        assert_eq!(
+            pcts,
+            vec![
+                ("1h", Some(80), Some(90)),
+                ("6h", Some(48), Some(58)),
+                ("24h", Some(20), Some(37)),
+            ],
+            "each window averages the readings stored for that window, not the current value"
+        );
+        assert!(ranges.iter().all(|range| !range.cpu_samples.is_empty()));
+        assert!(ranges.iter().all(|range| !range.mem_samples.is_empty()));
+    }
+
+    #[test]
+    fn usage_ranges_are_unavailable_without_enough_history() {
+        let now = 1_800_000_000;
+        let cpu = MetricKey::object("pods", Some("prod"), "summary", "CPU");
+        let mem = MetricKey::object("pods", Some("prod"), "summary", "Memory");
+
+        let empty = crate::metric_history::MetricHistory::default();
+        let ranges = summary_windows(&empty, &cpu, &mem, now);
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges.iter().all(|range| range.cpu_pct.is_none()
+            && range.mem_pct.is_none()
+            && range.cpu_samples.is_empty()
+            && range.mem_samples.is_empty()));
+
+        // A few recent readings exist, but none of the windows is covered yet.
+        let mut recent = crate::metric_history::MetricHistory::default();
+        for step in 0..=5i64 {
+            let at = now - 900 + step * 180;
+            recent.record(&cpu, 70, at);
+            recent.record(&mem, 60, at);
+        }
+        let ranges = summary_windows(&recent, &cpu, &mem, now);
+        assert!(ranges
+            .iter()
+            .all(|range| range.cpu_pct.is_none() && range.mem_pct.is_none()));
+        assert!(ranges
+            .iter()
+            .all(|range| !range.cpu_samples.is_empty() && !range.mem_samples.is_empty()));
     }
 }

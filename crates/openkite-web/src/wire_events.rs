@@ -138,6 +138,9 @@ pub fn events_page(
         targets,
         events,
         columns: Vec::new(),
+        namespaced: false,
+        create_defaults: openkite_ui::table::CreateDefaults::default(),
+        summary: None,
     }
 }
 

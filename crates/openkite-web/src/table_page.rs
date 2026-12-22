@@ -14,6 +14,7 @@ use openkite_ui::dock_target::{
 use openkite_ui::inspector::{
     Detail, DetailState, EventLink, EventSummary, InspectorData, InspectorState, Range, Tab,
 };
+use openkite_ui::table::UsageSummary;
 use openkite_ui::{
     namespace_filter, set_namespace_filter, Inspector, Permissions, ResourceTable, Row, TableState,
 };
@@ -100,14 +101,14 @@ pub struct TableViewProps {
     /// object the page is scoped to).
     #[props(default)]
     pub subtitle: Option<String>,
+    /// Live usage summary for summary-capable list kinds; absent elsewhere.
+    #[props(default)]
+    pub summary: Option<UsageSummary>,
 }
 
 #[allow(non_snake_case)]
 pub fn TableView(props: TableViewProps) -> Element {
-    let namespaced = props
-        .rows
-        .iter()
-        .any(|row| row.namespace.as_deref().is_some_and(|ns| !ns.is_empty()));
+    let namespaced = props.state.namespaced;
     let shared_namespace = namespace_filter();
     let initial_state = props.state.clone();
     let mut state = use_signal(move || {
@@ -205,6 +206,9 @@ pub fn TableView(props: TableViewProps) -> Element {
                         namespace,
                         name: row.name.clone(),
                     }));
+                }
+                if logs_requested() {
+                    DOCK_LOGS_REQUEST.signal().set(DOCK_LOGS_REQUEST() + 1);
                 }
             }
             // The keyboard goes to the row, as a click leaves it, so Escape keeps working.
@@ -321,7 +325,7 @@ pub fn TableView(props: TableViewProps) -> Element {
         }
     };
     let label_of = |kind: &str, label: &str| kind_label(kind, label);
-    let kind_label = match target.as_ref() {
+    let kind_text = match target.as_ref() {
         Some(target) => label_of(&target.kind, &target.label),
         None => label_of(&props.kind, &props.label),
     };
@@ -391,6 +395,24 @@ pub fn TableView(props: TableViewProps) -> Element {
         .clone()
         .unwrap_or_else(|| format!("All {} in {}", props.label.to_lowercase(), props.cluster));
 
+    let create_one = kind_label(&props.kind, &props.label);
+    let create_label = if create_one.chars().count() > 14 {
+        "Create resource".to_owned()
+    } else {
+        format!("Create {create_one}")
+    };
+    let create_image = props
+        .state
+        .create_defaults
+        .image
+        .clone()
+        .unwrap_or_default();
+    let create_replicas = props
+        .state
+        .create_defaults
+        .replicas
+        .map(|replicas| replicas.to_string())
+        .unwrap_or_default();
     rsx! {
         div {
             class: "table-view",
@@ -403,6 +425,24 @@ pub fn TableView(props: TableViewProps) -> Element {
                     h1 { "{props.label}" }
                     p { class: "page-sub", "{subtitle}" }
                 }
+                if shows_create(&props.kind, &props.permissions) {
+                    button {
+                        r#type: "button",
+                        class: "btn btn-primary",
+                        id: "createBtn",
+                        "data-create-kind": "{props.kind}",
+                        "data-create-one": "{create_one}",
+                        "data-create-plural": "{props.kind}",
+                        "data-create-namespaced": if props.state.namespaced { "true" } else { "false" },
+                        "data-create-image": "{create_image}",
+                        "data-create-replicas": "{create_replicas}",
+                        svg { class: "icon", use { href: "#i-plus" } }
+                        "{create_label}"
+                    }
+                }
+            }
+            if let Some(summary) = props.summary.clone() {
+                UsageSummaryPanel { summary }
             }
             if let Some(reason) = props.degraded.clone() {
                 p { class: "page-note", "{reason}" }
@@ -424,7 +464,7 @@ pub fn TableView(props: TableViewProps) -> Element {
             }
             Inspector {
                 name,
-                kind_label,
+                kind_label: kind_text,
                 kind: inspector_kind.clone(),
                 namespace,
                 state: open,
@@ -437,6 +477,240 @@ pub fn TableView(props: TableViewProps) -> Element {
                 permissions: props.permissions.clone(),
                 event,
                 event_link,
+            }
+        }
+    }
+}
+
+#[derive(Props, Clone, PartialEq)]
+struct UsageSummaryPanelProps {
+    summary: UsageSummary,
+}
+
+fn chart_points(samples: &[u8]) -> String {
+    if samples.is_empty() {
+        return String::new();
+    }
+    if samples.len() == 1 {
+        return format!(
+            "0,{} 100,{}",
+            28 - (u32::from(samples[0].min(100)) * 28 / 100),
+            28 - (u32::from(samples[0].min(100)) * 28 / 100)
+        );
+    }
+    samples
+        .iter()
+        .enumerate()
+        .map(|(index, pct)| {
+            let x = index * 100 / (samples.len() - 1);
+            let y = 28 - (u32::from((*pct).min(100)) * 28 / 100);
+            format!("{x},{y}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[allow(non_snake_case)]
+fn UsageSummaryPanel(props: UsageSummaryPanelProps) -> Element {
+    let summary = props.summary;
+    let mut open = use_signal(|| true);
+    let mut active = use_signal(|| 0usize);
+    let expanded = open();
+    let selected = active().min(summary.ranges.len().saturating_sub(1));
+    let current = summary.ranges.get(selected).cloned();
+    let cpu_pct = current.as_ref().and_then(|range| range.cpu_pct);
+    let mem_pct = current.as_ref().and_then(|range| range.mem_pct);
+    let range_label = current
+        .as_ref()
+        .map(|range| range.label.as_str())
+        .unwrap_or_default();
+    let cpu_points = current
+        .as_ref()
+        .map(|range| chart_points(&range.cpu_samples))
+        .unwrap_or_default();
+    let mem_points = current
+        .as_ref()
+        .map(|range| chart_points(&range.mem_samples))
+        .unwrap_or_default();
+    let arc = |pct: Option<u8>| {
+        pct.map(|pct| {
+            let pct = pct.min(100);
+            (pct, 100u8 - pct)
+        })
+        .unwrap_or((0, 100))
+    };
+    let cpu_arc = arc(cpu_pct);
+    let mem_arc = arc(mem_pct);
+    let cpu_dash = format!("{} {}", cpu_arc.0, cpu_arc.1);
+    let mem_dash = format!("{} {}", mem_arc.0, mem_arc.1);
+    let cpu_aria = cpu_pct
+        .map(|pct| format!("CPU usage {pct}%"))
+        .unwrap_or_else(|| "CPU usage unavailable".to_owned());
+    let mem_aria = mem_pct
+        .map(|pct| format!("Memory usage {pct}%"))
+        .unwrap_or_else(|| "Memory usage unavailable".to_owned());
+    let cpu_chart_aria = cpu_pct
+        .map(|pct| format!("CPU usage {pct}% average over {range_label}"))
+        .unwrap_or_else(|| format!("CPU usage unavailable over {range_label}"));
+    let mem_chart_aria = mem_pct
+        .map(|pct| format!("Memory usage {pct}% average over {range_label}"))
+        .unwrap_or_else(|| format!("Memory usage unavailable over {range_label}"));
+    let cpu_value = cpu_pct
+        .map(|pct| pct.to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    let mem_value = mem_pct
+        .map(|pct| pct.to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    rsx! {
+        div {
+            class: "panel summary-panel",
+            id: "wlSummary",
+            "data-summary-kind": "true",
+            "data-open": if expanded { "true" } else { "false" },
+            div { class: "panel-head",
+                button {
+                    r#type: "button",
+                    class: "sum-toggle",
+                    "data-sum": "true",
+                    "aria-expanded": if expanded { "true" } else { "false" },
+                    onclick: move |_| open.set(!open()),
+                    svg { class: "icon", use { href: "#i-chevron" } }
+                    "Usage " span { class: "cnt", "{summary.count}" } " {summary.label}"
+                }
+                div { class: "range-tabs", role: "group", "aria-label": "Usage range",
+                    for (index, range) in summary.ranges.iter().enumerate() {
+                        button {
+                            r#type: "button",
+                            class: if index == selected { "active" } else { "" },
+                            "data-range": "{range.id}",
+                            "aria-pressed": if index == selected { "true" } else { "false" },
+                            onclick: move |_| active.set(index),
+                            "{range.label}"
+                        }
+                    }
+                }
+            }
+            if expanded {
+                div { class: "panel-body",
+                    if let Some(note) = summary.note.clone() {
+                        p { class: "muted-note", role: "status", "{note}" }
+                    }
+                    if let Some(range) = current {
+                        if range.cpu_pct.is_none() && range.mem_pct.is_none() {
+                            p { class: "muted-note", role: "status",
+                                "Not enough stored history to average {range.label} yet."
+                            }
+                        }
+                        div { class: "sum-circles",
+                            div { class: "gauge-row",
+                                div {
+                                    class: "gauge",
+                                    role: "img",
+                                    "aria-label": "{cpu_aria}",
+                                    "data-gmetric": "CPU",
+                                    svg { view_box: "0 0 42 42", "aria-hidden": "true",
+                                        circle { class: "g-bg", cx: "21", cy: "21", r: "15.9155" }
+                                        circle {
+                                            class: "g-fg",
+                                            cx: "21",
+                                            cy: "21",
+                                            r: "15.9155",
+                                            stroke: "var(--accent)",
+                                            stroke_dasharray: "{cpu_dash}",
+                                            transform: "rotate(-90 21 21)",
+                                        }
+                                    }
+                                    div { class: "g-val",
+                                        "{cpu_value}"
+                                        if cpu_pct.is_some() {
+                                            small { "%" }
+                                        }
+                                    }
+                                    div { class: "g-label", "CPU" }
+                                }
+                                div {
+                                    class: "gauge",
+                                    role: "img",
+                                    "aria-label": "{mem_aria}",
+                                    "data-gmetric": "Memory",
+                                    svg { view_box: "0 0 42 42", "aria-hidden": "true",
+                                        circle { class: "g-bg", cx: "21", cy: "21", r: "15.9155" }
+                                        circle {
+                                            class: "g-fg",
+                                            cx: "21",
+                                            cy: "21",
+                                            r: "15.9155",
+                                            stroke: "var(--violet)",
+                                            stroke_dasharray: "{mem_dash}",
+                                            transform: "rotate(-90 21 21)",
+                                        }
+                                    }
+                                    div { class: "g-val",
+                                        "{mem_value}"
+                                        if mem_pct.is_some() {
+                                            small { "%" }
+                                        }
+                                    }
+                                    div { class: "g-label", "Memory" }
+                                }
+                            }
+                        }
+                        div { class: "sum-graphs",
+                            div { class: "chart-grid",
+                                figure { class: "chart-card", "data-chart": "CPU",
+                                    figcaption {
+                                        span { class: "ct", "CPU" }
+                                        span { class: "cs",
+                                            span { class: "chart-src", "History · {range.label}" }
+                                        }
+                                    }
+                                    div { class: "chart-wrap",
+                                        svg {
+                                            class: "chart-svg",
+                                            view_box: "0 0 100 28",
+                                            preserve_aspect_ratio: "none",
+                                            role: "img",
+                                            "aria-label": "{cpu_chart_aria}",
+                                            polyline {
+                                                class: "line",
+                                                fill: "none",
+                                                stroke: "var(--accent)",
+                                                stroke_width: "1.6",
+                                                points: "{cpu_points}",
+                                            }
+                                        }
+                                    }
+                                }
+                                figure { class: "chart-card", "data-chart": "Memory",
+                                    figcaption {
+                                        span { class: "ct", "Memory" }
+                                        span { class: "cs",
+                                            span { class: "chart-src", "History · {range.label}" }
+                                        }
+                                    }
+                                    div { class: "chart-wrap",
+                                        svg {
+                                            class: "chart-svg",
+                                            view_box: "0 0 100 28",
+                                            preserve_aspect_ratio: "none",
+                                            role: "img",
+                                            "aria-label": "{mem_chart_aria}",
+                                            polyline {
+                                                class: "line",
+                                                fill: "none",
+                                                stroke: "var(--violet)",
+                                                stroke_width: "1.6",
+                                                points: "{mem_points}",
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if summary.note.is_none() {
+                        p { class: "muted-note", role: "status", "No live usage readings for this range." }
+                    }
+                }
             }
         }
     }
@@ -581,12 +855,49 @@ fn close_inspector(mut inspector: Signal<InspectorState>) {
     }
 }
 
-/// Singular kind label for the inspector header.
+/// Whether the page offers its create trigger: every resource list except the event
+/// feed, and only when the reviewed identity may create objects of that kind.
+fn shows_create(kind: &str, permissions: &Permissions) -> bool {
+    kind != "events" && permissions.can_create()
+}
+
+/// Singular kind label for the inspector header and the create action.
 fn kind_label(kind: &str, label: &str) -> String {
-    match kind {
-        "pods" => "Pod".to_owned(),
-        _ => label.trim_end_matches('s').to_owned(),
-    }
+    let one = match kind {
+        "pods" => "Pod",
+        "nodes" => "Node",
+        "namespaces" => "Namespace",
+        "events" => "Event",
+        "deployments" => "Deployment",
+        "daemonsets" => "DaemonSet",
+        "statefulsets" => "StatefulSet",
+        "replicasets" => "ReplicaSet",
+        "jobs" => "Job",
+        "cronjobs" => "CronJob",
+        "configmaps" => "ConfigMap",
+        "secrets" => "Secret",
+        "hpas" => "HorizontalPodAutoscaler",
+        "services" => "Service",
+        "ingresses" => "Ingress",
+        "networkpolicies" => "NetworkPolicy",
+        "pvcs" => "PersistentVolumeClaim",
+        "pvs" => "PersistentVolume",
+        "storageclasses" => "StorageClass",
+        "serviceaccounts" => "ServiceAccount",
+        "roles" => "Role",
+        "clusterroles" => "ClusterRole",
+        "rolebindings" => "RoleBinding",
+        "crds" => "CustomResourceDefinition",
+        "certificates" => "Certificate",
+        "servicemonitors" => "ServiceMonitor",
+        "applications" => "Application",
+        "applicationsets" => "ApplicationSet",
+        "appprojects" => "AppProject",
+        _ => {
+            return label.trim_end_matches('s').to_owned();
+        }
+    };
+    one.to_owned()
 }
 
 /// The event's involved-object link label, preferring the server's real Kind over a plural trim.
@@ -718,19 +1029,39 @@ fn parse_select(search: &str) -> Option<(String, String)> {
     })
 }
 
-/// The query without its `select` parameter, `None` when it carried nothing else.
+/// The query without its landing parameters, `None` when it carried nothing else.
 #[cfg(any(target_arch = "wasm32", test))]
 fn strip_select(search: &str) -> Option<String> {
     let kept: Vec<&str> = search
         .trim_start_matches('?')
         .split('&')
-        .filter(|part| !part.is_empty() && !part.starts_with("select="))
+        .filter(|part| {
+            !part.is_empty() && !part.starts_with("select=") && !part.starts_with("logs=")
+        })
         .collect();
     if kept.is_empty() {
         None
     } else {
         Some(kept.join("&"))
     }
+}
+
+/// Whether the row's Logs action asked this landing to open the log dock.
+#[cfg(any(target_arch = "wasm32", test))]
+fn logs_requested_from(search: &str) -> bool {
+    query_value(search, "logs").as_deref() == Some("1")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn logs_requested() -> bool {
+    web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .is_some_and(|search| logs_requested_from(&search))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn logs_requested() -> bool {
+    false
 }
 
 /// One query parameter's value.
@@ -783,6 +1114,8 @@ fn clear_landed_selection() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dioxus::prelude::VirtualDom;
+    use openkite_ui::table::UsageRange;
 
     fn row() -> Row {
         Row::new("uid-a", "api-0")
@@ -821,6 +1154,20 @@ mod tests {
     }
 
     #[test]
+    fn create_trigger_is_offered_on_resource_lists_only_when_creation_is_allowed() {
+        let allowed = Permissions::allow_all();
+        assert!(shows_create("pods", &allowed));
+        assert!(shows_create("configmaps", &allowed));
+        assert!(
+            !shows_create("events", &allowed),
+            "the event feed has no create"
+        );
+
+        let denied = Permissions::deny_all("forbidden");
+        assert!(!shows_create("pods", &denied));
+    }
+
+    #[test]
     fn event_link_label_uses_the_involved_kind() {
         let event = EventSummary {
             involved_kind: "Ingress".to_owned(),
@@ -856,8 +1203,14 @@ mod tests {
             strip_select("?uid=7&select=prod/api-0"),
             Some("uid=7".to_owned())
         );
+        assert_eq!(
+            strip_select("?uid=7&select=prod/api-0&logs=1"),
+            Some("uid=7".to_owned())
+        );
         assert_eq!(strip_select("?select=prod/api-0"), None);
         assert_eq!(strip_select(""), None);
+        assert!(logs_requested_from("?select=prod/api-0&logs=1"));
+        assert!(!logs_requested_from("?select=prod/api-0"));
     }
 
     #[test]
@@ -904,6 +1257,72 @@ mod tests {
                 "api-0".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn usage_summary_panel_renders_heading_ranges_and_collapse() {
+        let summary = UsageSummary {
+            label: "deployments".to_owned(),
+            count: 4,
+            ranges: vec![
+                UsageRange {
+                    id: "1h".to_owned(),
+                    label: "1h".to_owned(),
+                    cpu_pct: Some(12),
+                    mem_pct: Some(34),
+                    cpu_samples: vec![10, 12],
+                    mem_samples: vec![30, 34],
+                },
+                UsageRange {
+                    id: "6h".to_owned(),
+                    label: "6h".to_owned(),
+                    cpu_pct: Some(18),
+                    mem_pct: Some(28),
+                    cpu_samples: vec![10, 18],
+                    mem_samples: vec![30, 28],
+                },
+                UsageRange {
+                    id: "24h".to_owned(),
+                    label: "24h".to_owned(),
+                    cpu_pct: Some(9),
+                    mem_pct: None,
+                    cpu_samples: vec![9],
+                    mem_samples: Vec::new(),
+                },
+            ],
+            note: None,
+        };
+        let mut dom =
+            VirtualDom::new_with_props(UsageSummaryPanel, UsageSummaryPanelProps { summary });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("wlSummary"));
+        assert!(html.contains("Usage"));
+        assert!(html.contains("deployments"));
+        assert!(html.contains("data-range=\"1h\""));
+        assert!(html.contains("data-range=\"6h\""));
+        assert!(html.contains("data-range=\"24h\""));
+        assert!(html.contains("data-sum=\"true\""));
+        assert!(html.contains("aria-expanded=\"true\""));
+        assert!(html.contains("CPU usage 12%"));
+        assert!(html.contains("Memory usage 34%"));
+    }
+
+    #[test]
+    fn usage_summary_panel_states_unavailable_metrics_without_dead_controls() {
+        let summary = UsageSummary {
+            label: "nodes".to_owned(),
+            count: 2,
+            ranges: Vec::new(),
+            note: Some("No metrics-server readings are available for nodes.".to_owned()),
+        };
+        let mut dom =
+            VirtualDom::new_with_props(UsageSummaryPanel, UsageSummaryPanelProps { summary });
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("No metrics-server readings are available for nodes."));
+        assert!(!html.contains("data-range="));
+        assert!(html.contains("Usage"));
     }
 
     #[test]

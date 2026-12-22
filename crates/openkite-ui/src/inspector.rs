@@ -242,18 +242,17 @@ const ACTIONS: &[QuickAction] = &[
 /// Actions kept out of the button row and tucked into the overflow menu.
 pub const TUCKED: &[&str] = &["scale", "restart", "cordon", "drain", "delete"];
 
-/// Actions a kind offers, in prototype order.
+/// Actions a kind offers, in prototype order. Only actions the inspector's own
+/// callback handles are listed; row-scoped actions live in the row menu.
 pub fn actions_for(kind: &str) -> &'static [&'static str] {
     match kind {
-        "pods" => &["logs", "shell", "edit", "delete"],
-        "deployments" | "statefulsets" | "daemonsets" => {
-            &["logs", "scale", "restart", "edit", "delete"]
-        }
-        "nodes" => &["cordon", "drain", "edit"],
-        "cronjobs" => &["trigger", "edit", "delete"],
+        "pods" => &["logs", "shell", "delete"],
+        "deployments" | "statefulsets" | "daemonsets" => &["logs", "delete"],
+        "nodes" => &[],
+        "cronjobs" => &["delete"],
         "jobs" | "replicasets" | "namespaces" | "services" | "secrets" | "configmaps" | "pvcs"
-        | "storageclasses" => &["logs", "edit", "delete"],
-        _ => &["edit"],
+        | "storageclasses" => &["logs", "delete"],
+        _ => &[],
     }
 }
 
@@ -852,28 +851,29 @@ mod tests {
         assert!(pods.right.is_empty());
         assert_eq!(
             pods.menu.iter().map(|a| a.id).collect::<Vec<_>>(),
-            ["edit", "delete"]
+            ["delete"]
         );
         assert!(pods.menu.last().unwrap().danger);
     }
 
     #[test]
-    fn deployments_tuck_scale_and_restart() {
+    fn deployments_tuck_delete_without_offering_unhandled_actions() {
         let bar = action_bar("deployments");
         assert_eq!(bar.left.iter().map(|a| a.id).collect::<Vec<_>>(), ["logs"]);
         assert_eq!(
             bar.menu.iter().map(|a| a.id).collect::<Vec<_>>(),
-            ["edit", "scale", "restart", "delete"]
+            ["delete"]
         );
     }
 
     #[test]
-    fn cronjobs_keep_trigger_in_the_row() {
+    fn cronjobs_offer_only_handled_actions() {
         let bar = action_bar("cronjobs");
         assert!(bar.left.is_empty());
+        assert!(bar.right.is_empty());
         assert_eq!(
-            bar.right.iter().map(|a| a.id).collect::<Vec<_>>(),
-            ["trigger"]
+            bar.menu.iter().map(|a| a.id).collect::<Vec<_>>(),
+            ["delete"]
         );
     }
 

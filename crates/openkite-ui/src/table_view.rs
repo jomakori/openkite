@@ -257,6 +257,7 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
         state.all_selected(&refs)
     };
     let lower_label = props.label.to_lowercase();
+    let delete_available = crate::table::row_actions(&props.kind).contains(&"delete");
     // The column picker lists every column of the kind, in the view's order, so the
     // menu can restore an order the table itself no longer shows.
     let menu_kind = props.kind.clone();
@@ -385,7 +386,7 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                     },
                     svg { class: "icon", use { href: "#i-close" } }
                 }
-                if props.permissions.can_delete() {
+                if props.permissions.can_delete() && delete_available {
                     // The wire action script owns the confirm dialog; this attribute is
                     // how the bulk bar opens it for the checked rows.
                     button { class: "btn btn-danger", r#type: "button", "data-bulk-delete": "true",
@@ -685,6 +686,8 @@ fn RowView(props: RowViewProps) -> Element {
     let menu_namespace = row.namespace.clone().unwrap_or_default();
     let menu_node = crate::table::verb_menu_node(&props.kind, &row).to_string();
     let menu_name = row.name.clone();
+    let has_actions = !crate::table::row_actions(&props.kind).is_empty();
+    let row_status = row.cell("status").to_owned();
     // The dock runs commands in the row the inspector is showing, so the pods table is the one
     // that hands it a target; every other table leaves the dock on the page's own context.
     let target_row = (menu_plural == "pods").then(|| crate::dock_target::SelectedRow {
@@ -803,23 +806,26 @@ fn RowView(props: RowViewProps) -> Element {
                         "{orb}"
                     }
                 }
-                button {
-                    r#type: "button",
-                    class: "row-act",
-                    "data-row-kebab": "true",
-                    "data-part": "action",
-                    "data-verb-menu": "true",
-                    "data-plural": "{menu_plural}",
-                    "data-namespace": "{menu_namespace}",
-                    "data-name": "{menu_name}",
-                    "data-node": "{menu_node}",
-                    "aria-label": "Actions for {name}",
-                    "aria-haspopup": "menu",
-                    "aria-expanded": "false",
-                    onclick: move |event| {
-                        event.stop_propagation();
-                    },
-                    svg { class: "icon", use { href: "#i-kebab" } }
+                if has_actions {
+                    button {
+                        r#type: "button",
+                        class: "row-act",
+                        "data-row-kebab": "true",
+                        "data-part": "action",
+                        "data-verb-menu": "true",
+                        "data-plural": "{menu_plural}",
+                        "data-namespace": "{menu_namespace}",
+                        "data-name": "{menu_name}",
+                        "data-node": "{menu_node}",
+                        "data-row-status": "{row_status}",
+                        "aria-label": "Actions for {name}",
+                        "aria-haspopup": "menu",
+                        "aria-expanded": "false",
+                        onclick: move |event| {
+                            event.stop_propagation();
+                        },
+                        svg { class: "icon", use { href: "#i-kebab" } }
+                    }
                 }
             }
         }
