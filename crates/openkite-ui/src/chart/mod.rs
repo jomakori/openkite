@@ -124,6 +124,15 @@ pub struct WorkloadChartProps {
     /// series and says so; the caller stops feeding it.
     #[props(default = true)]
     pub visible: bool,
+    /// Metric key carried by clickable usage chart cards (`cpu`, `mem`, `net`, `disk`).
+    #[props(default)]
+    pub metric: String,
+    /// Scope badge shown in the metric detail pane (`cluster` or `namespaces`).
+    #[props(default)]
+    pub scope: String,
+    /// When set, the chart is an action that opens the metric-detail side pane.
+    #[props(default)]
+    pub on_open: Option<EventHandler<String>>,
 }
 
 impl WorkloadChartProps {
@@ -167,14 +176,47 @@ pub fn WorkloadChart(props: WorkloadChartProps) -> Element {
         props.sub.clone()
     };
 
+    let clickable = props.on_open.is_some() && !props.metric.is_empty();
+    let metric_click = props.metric.clone();
+    let metric_key = props.metric.clone();
+    let scope = props.scope.clone();
+    let on_open_click = props.on_open;
+    let on_open_key = props.on_open;
+
     rsx! {
         figure {
-            class: "chart-card",
+            class: if clickable {
+                "chart-card clickable"
+            } else {
+                "chart-card"
+            },
             "data-od-id": "workload-chart",
             "data-state": state,
             "data-visible": if props.visible { "true" } else { "false" },
             "data-source": props.source.id(),
             "data-threshold": "{tick}",
+            "data-metric": "{metric_click}",
+            "data-scope": "{scope}",
+            role: if clickable { "button" } else { "" },
+            tabindex: if clickable { "0" } else { "-1" },
+            onclick: move |_| {
+                if let Some(handler) = on_open_click {
+                    handler.call(metric_click.clone());
+                }
+            },
+            onkeydown: move |event: KeyboardEvent| {
+                let activates = match event.key() {
+                    Key::Enter => true,
+                    Key::Character(ref text) => crate::table::key_opens_row(text),
+                    _ => false,
+                };
+                if activates {
+                    if let Some(handler) = on_open_key {
+                        event.prevent_default();
+                        handler.call(metric_key.clone());
+                    }
+                }
+            },
             figcaption {
                 span { class: "ct", "{props.title}" }
                 span { class: "cs",
@@ -334,6 +376,9 @@ mod tests {
             source: MetricSource::MetricsServer,
             threshold: Threshold::default(),
             visible: true,
+            metric: String::new(),
+            scope: String::new(),
+            on_open: None,
         };
         assert_eq!(props.latest(), Some((92, Tone::Crit)));
         assert!(props.has_samples());

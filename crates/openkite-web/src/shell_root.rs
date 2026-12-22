@@ -12,7 +12,6 @@ use dioxus::prelude::*;
 #[cfg(any(target_arch = "wasm32", test))]
 use openkite_ui::inspector::Range;
 use openkite_ui::nav::{curated_gvk, kind_path, CATALOGUE};
-#[cfg(any(target_arch = "wasm32", test))]
 use openkite_ui::overview_view::encode_query_value;
 use openkite_ui::search_sheet::Resource;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -139,6 +138,18 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
                     navigate_to(&path);
                 }
             }
+            Outcome::OpenFiltered {
+                kind,
+                filter,
+                label,
+            } => {
+                let selected = namespace_filter();
+                if let Some(path) =
+                    filtered_kind_path(&served_kinds, kind, &filter, &label, selected.as_deref())
+                {
+                    navigate_to(&path);
+                }
+            }
             Outcome::ClearNamespaces => clear_namespaces(),
         }
     });
@@ -174,6 +185,10 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
     let table_body = table.map(|table| {
         let rows = table.rows();
         let state = table.state();
+        #[cfg(target_arch = "wasm32")]
+        let mut state = state;
+        #[cfg(target_arch = "wasm32")]
+        apply_table_query(&table.kind, &mut state);
         let permissions = table.permissions();
         rsx! {
             TableView {
@@ -264,6 +279,54 @@ pub fn ShellRoot(props: ShellRootProps) -> Element {
             children: body,
         }
     }
+}
+
+/// Translates an overview attention tile into the table filter its destination
+/// page and column should carry. `restarts:<n>` comes from the board threshold.
+fn board_filter(kind: &str, filter: &str) -> Option<(&'static str, String)> {
+    match kind {
+        "pods" => match filter {
+            "failing" => Some(("status", "CrashLoopBackOff|Failed".to_owned())),
+            "pending" => Some(("status", "Pending|ContainerCreating".to_owned())),
+            "problems-all" => Some((
+                "status",
+                "Pending|ContainerCreating|CrashLoopBackOff|Failed".to_owned(),
+            )),
+            _ => filter
+                .strip_prefix("restarts:")
+                .and_then(|threshold| threshold.parse::<u32>().ok())
+                .filter(|threshold| *threshold > 0)
+                .map(|threshold| ("restarts", format!(">={threshold}"))),
+        },
+        "deployments" if filter == "degraded" => Some(("ready", "degraded".to_owned())),
+        "nodes" if filter == "not-ready" => Some(("status", "not-ready".to_owned())),
+        "events" if filter.eq_ignore_ascii_case("Warning") => Some(("type", "Warning".to_owned())),
+        _ => None,
+    }
+}
+
+/// Destination for an attention tile: served kind path, its predicate, the
+/// tile label and the current namespace scope when the kind is namespaced.
+fn filtered_kind_path(
+    kinds: &[CatalogueKind],
+    kind: &str,
+    filter: &str,
+    label: &str,
+    namespace: Option<&str>,
+) -> Option<String> {
+    let base = kind_path_for(kinds, kind)?;
+    let (column, expression) = board_filter(kind, filter)?;
+    let predicate = format!("{column}:{expression}");
+    let mut query = vec![
+        format!("filter={}", encode_query_value(&predicate)),
+        format!("flabel={}", encode_query_value(label)),
+    ];
+    if matches!(kind, "pods" | "deployments" | "events") {
+        if let Some(namespace) = namespace.filter(|value| !value.is_empty()) {
+            query.push(format!("namespace={}", encode_query_value(namespace)));
+        }
+    }
+    Some(format!("{base}?{}", query.join("&")))
 }
 
 /// Curated route for `key`, only when the host serves it; unserved kinds are a no-op.
@@ -588,11 +651,51 @@ fn decode_query_value(value: &str) -> String {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
-fn namespace_query_value(search: &str) -> Option<String> {
+fn raw_query_value(search: &str, key: &str) -> Option<String> {
     search.trim_start_matches('?').split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == "namespace" && !value.is_empty()).then(|| decode_query_value(value))
+        let (name, value) = pair.split_once('=')?;
+        (name == key && !value.is_empty()).then(|| decode_query_value(value))
     })
+}
+
+/// Reads the `filter` + `flabel` pair an attention tile puts on its destination
+/// URL. The filter expression is `column:value`; the label is only the chip text.
+#[cfg(any(target_arch = "wasm32", test))]
+fn table_query_filter(search: &str) -> Option<(String, String, Option<String>)> {
+    let raw = raw_query_value(search, "filter")?;
+    let (column, expression) = openkite_ui::table::parse_filter_expression(&raw)?;
+    let label = raw_query_value(search, "flabel");
+    Some((column, expression, label))
+}
+
+/// Applies the destination filter to the table the page mounts. Event type
+/// filters stay in the event segment, so they do not also render a generic chip.
+#[cfg(any(target_arch = "wasm32", test))]
+fn apply_table_filter(kind: &str, state: &mut openkite_ui::TableState, search: &str) -> bool {
+    let Some((column, expression, label)) = table_query_filter(search) else {
+        return false;
+    };
+    state.set_filter(&column, &expression);
+    state.filter_label = (!(kind == "events" && column == "type"))
+        .then_some(label)
+        .flatten();
+    true
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_table_query(kind: &str, state: &mut openkite_ui::TableState) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(search) = window.location().search() else {
+        return;
+    };
+    apply_table_filter(kind, state, &search);
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn namespace_query_value(search: &str) -> Option<String> {
+    raw_query_value(search, "namespace")
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -974,6 +1077,74 @@ mod tests {
         );
         assert_eq!(query_with_namespace("?namespace=prod", None), "");
         assert_eq!(encode_query_value("team a"), "team%20a");
+    }
+
+    #[test]
+    fn attention_tiles_drill_into_the_exact_filter_their_count_used() {
+        assert_eq!(
+            board_filter("pods", "failing"),
+            Some(("status", "CrashLoopBackOff|Failed".to_owned()))
+        );
+        assert_eq!(
+            board_filter("pods", "restarts:5"),
+            Some(("restarts", ">=5".to_owned()))
+        );
+        assert_eq!(
+            board_filter("deployments", "degraded"),
+            Some(("ready", "degraded".to_owned()))
+        );
+        assert_eq!(
+            board_filter("nodes", "not-ready"),
+            Some(("status", "not-ready".to_owned()))
+        );
+        assert_eq!(
+            board_filter("events", "Warning"),
+            Some(("type", "Warning".to_owned()))
+        );
+        assert_eq!(board_filter("pods", "restarts:0"), None);
+        assert_eq!(board_filter("pods", "made-up"), None);
+
+        let path = filtered_kind_path(
+            CATALOGUE,
+            "pods",
+            "restarts:3",
+            "Restarts ≥ 3",
+            Some("prod"),
+        )
+        .expect("pods route");
+        assert_eq!(
+            path,
+            "/workloads/pods?filter=restarts%3A%3E%3D3&flabel=Restarts%20%E2%89%A5%203&namespace=prod"
+        );
+    }
+
+    #[test]
+    fn destination_filter_is_applied_once_and_renders_its_chip() {
+        let mut pods = openkite_ui::TableState::default();
+        assert!(apply_table_filter(
+            "pods",
+            &mut pods,
+            "?filter=status%3ACrashLoopBackOff%7CFailed&flabel=Failing&namespace=prod"
+        ));
+        assert_eq!(pods.filter("status"), Some("CrashLoopBackOff|Failed"));
+        assert_eq!(pods.filter_label.as_deref(), Some("Failing"));
+
+        let mut events = openkite_ui::TableState::default();
+        assert!(apply_table_filter(
+            "events",
+            &mut events,
+            "?filter=type%3AWarning&flabel=Warning"
+        ));
+        assert_eq!(events.filter("type"), Some("Warning"));
+        assert_eq!(
+            events.filter_label, None,
+            "event type stays in the segment, not duplicated as a generic chip"
+        );
+
+        let mut untouched = openkite_ui::TableState::default();
+        assert!(!apply_table_filter("pods", &mut untouched, "?select=prod"));
+        assert!(untouched.filters.is_empty());
+        assert!(table_query_filter("?filter=status%3A").is_none());
     }
 
     /// The hydrated page must carry one of every control: the SSR table is replaced by the

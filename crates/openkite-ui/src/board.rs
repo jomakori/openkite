@@ -18,6 +18,12 @@ pub enum Outcome {
     Navigate(String),
     /// Open the resource list for this kind (e.g. `"pods"`, `"nodes"`).
     OpenKind(&'static str),
+    /// Open a served kind with the predicate/chip label an attention tile carries.
+    OpenFiltered {
+        kind: &'static str,
+        filter: String,
+        label: String,
+    },
     /// Clear the active namespace filter.
     ClearNamespaces,
 }
@@ -62,6 +68,19 @@ pub fn apply(layout: &mut OverviewLayout, action: BoardAction) -> Outcome {
         }
         BoardAction::Goto(path) => Outcome::Navigate(path),
         BoardAction::OpenKind(kind) => Outcome::OpenKind(kind),
+        BoardAction::OpenFiltered {
+            kind,
+            filter,
+            label,
+        } => Outcome::OpenFiltered {
+            kind,
+            filter,
+            label,
+        },
+        BoardAction::Drop { id, lane, before } => {
+            layout.drop_into_lane(id, lane, before);
+            Outcome::None
+        }
         BoardAction::ClearNamespaces => Outcome::ClearNamespaces,
     }
 }

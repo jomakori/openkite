@@ -42,16 +42,16 @@ fn rich_data() -> OverviewData {
         NodeRow {
             id: "node/n1".to_string(),
             name: "n1".to_string(),
-            cpu_pct: 30,
-            mem_pct: 55,
+            cpu_pct: Some(30),
+            mem_pct: Some(55),
             note: "Ready".to_string(),
             degraded: false,
         },
         NodeRow {
             id: "node/n2".to_string(),
             name: "n2".to_string(),
-            cpu_pct: 88,
-            mem_pct: 91,
+            cpu_pct: Some(88),
+            mem_pct: Some(91),
             note: "MemoryPressure".to_string(),
             degraded: true,
         },
@@ -64,7 +64,7 @@ fn rich_data() -> OverviewData {
         message: "Back-off restarting failed container".to_string(),
         age: "2m".to_string(),
     }];
-    d.namespaces = vec![("prod".to_string(), 12), ("kube-system".to_string(), 4)];
+    d.namespaces = vec![("prod".to_string(), 12.0), ("kube-system".to_string(), 4.0)];
     d.capacity = vec![CapacityGauge {
         label: "CPU requests".to_string(),
         value: "18.4 / 32 cores".to_string(),
@@ -340,70 +340,76 @@ fn the_everywhere_widgets_cover_the_data_they_claim() {
 }
 
 #[test]
-fn usage_gauges_are_buttons_that_open_their_own_series_detail() {
-    let html = render(layout(), data());
+fn usage_has_four_clickable_chart_cards_and_no_gauges() {
+    let mut d = data();
+    d.metrics.source = openkite_ui::metrics::MetricSource::MetricsServer;
+    d.metrics.cpu = openkite_ui::metrics::Series::with_samples([12u8, 30, 48]);
+    d.metrics.mem = openkite_ui::metrics::Series::with_samples([40u8, 55, 70]);
+    let html = render(layout(), d);
+    assert!(!html.contains("class=\"meter\""), "gauges are gone: {html}");
+    assert!(!html.contains("UsageGauges"), "{html}");
+    for metric in ["cpu", "mem", "net", "disk"] {
+        assert!(
+            html.contains(&format!("data-metric=\"{metric}\"")),
+            "missing clickable {metric} chart card: {html}"
+        );
+    }
+    for label in ["CPU", "Memory", "Network", "Filesystem I/O"] {
+        assert!(html.contains(label), "missing chart {label}: {html}");
+    }
     assert!(
-        html.contains("class=\"meter\"") && html.contains("data-metric=\"cpu\""),
-        "CPU gauge is not a series button: {html}"
+        html.contains("role=\"button\""),
+        "chart cards are buttons: {html}"
     );
     assert!(
-        html.contains("aria-label=\"CPU usage, 42%. Opens the CPU detail.\""),
-        "CPU gauge does not name the detail it opens: {html}"
-    );
-    assert!(
-        html.contains("data-metric=\"mem\"")
-            && html.contains("aria-label=\"Memory usage, 61%. Opens the Memory detail.\""),
-        "Memory gauge is not a series button: {html}"
+        html.contains("chart-card clickable"),
+        "clickable charts carry the hover affordance: {html}"
     );
     assert!(
         !html.contains("metric-detail"),
-        "the detail must not render until a gauge is activated: {html}"
+        "detail pane opens only after activation: {html}"
     );
 }
 
 #[test]
-fn the_usage_panel_has_its_own_expand_control_with_tools_at_the_trailing_edge() {
-    let html = render(layout(), data());
+fn the_usage_panel_is_always_open_with_range_tabs() {
+    let mut d = data();
+    d.metrics.source = openkite_ui::metrics::MetricSource::MetricsServer;
+    let html = render(layout(), d);
     let panel_at = html
         .find("data-od-id=\"overview-usage\"")
         .unwrap_or_else(|| panic!("no usage panel: {html}"));
-    let body_at = panel_at
-        + html[panel_at..]
-            .find("panel-body")
-            .unwrap_or_else(|| panic!("no usage panel body: {html}"));
-    let head = &html[panel_at..body_at];
-    let toggle_at = head
-        .find("class=\"sum-toggle\"")
-        .unwrap_or_else(|| panic!("no panel expand control: {html}"));
-    let tool_at = head
-        .find("class=\"link-back\"")
-        .unwrap_or_else(|| panic!("no trailing tool: {html}"));
-
+    let panel_end = html[panel_at + 1..]
+        .find("data-od-id=\"overview-")
+        .map(|offset| panel_at + 1 + offset)
+        .unwrap_or(html.len());
+    let panel = &html[panel_at..panel_end];
+    assert!(panel.contains("data-range=\"1h\""), "{panel}");
+    assert!(panel.contains("data-range=\"6h\""), "{panel}");
+    assert!(panel.contains("data-range=\"24h\""), "{panel}");
     assert!(
-        html.contains("data-open=\"true\""),
-        "panel is not open by default: {html}"
-    );
-    assert!(
-        head.contains("data-sum=\"usage\"") && head.contains("aria-expanded=\"true\""),
-        "panel toggle does not carry its own expanded state: {html}"
-    );
-    assert!(
-        toggle_at < tool_at,
-        "tools must trail the title in the panel head: {html}"
-    );
-    assert!(
-        !head.contains("data-state"),
-        "the panel must not borrow the workload tree's control: {html}"
+        panel.contains("aria-label=\"Usage range\""),
+        "range tabs need a group label: {panel}"
     );
     assert_eq!(
-        html.matches("aria-expanded").count(),
+        panel.matches("aria-pressed=\"true\"").count(),
         1,
-        "only the panel owns an expand control now, not each gauge: {html}"
+        "one range tab is pressed: {panel}"
+    );
+    assert!(
+        !html.contains("sum-toggle"),
+        "collapse toggle is gone: {html}"
+    );
+    assert!(!html.contains("data-sum=\"usage\""), "{html}");
+    assert!(!html.contains("data-open=\"true\""), "{html}");
+    assert!(
+        !panel.contains("data-kindgo=\"nodes\""),
+        "View all to Nodes is gone: {panel}"
     );
 }
 
 #[test]
-fn the_usage_panel_plots_both_windows_under_its_gauges() {
+fn the_usage_panel_renders_four_cards_without_plotting_untimed_samples_as_a_range() {
     let mut d = data();
     d.metrics.source = openkite_ui::metrics::MetricSource::MetricsServer;
     d.metrics.cpu = openkite_ui::metrics::Series::with_samples([12u8, 30, 48]);
@@ -413,15 +419,30 @@ fn the_usage_panel_plots_both_windows_under_its_gauges() {
         .split("data-od-id=\"usage-trends\"")
         .nth(1)
         .expect("usage chart grid missing");
-    assert_eq!(band.matches("chart-card").count(), 2, "{html}");
+    assert_eq!(band.matches("chart-card").count(), 4, "{html}");
     assert_eq!(
         band.matches("class=\"line\"").count(),
-        2,
-        "one plotted line per card: {html}"
+        0,
+        "untimed samples cannot be plotted as a range window: {html}"
     );
     assert!(
-        html.find("data-sum=\"usage\"").expect("usage panel")
-            < html.find("usage-trends").expect("usage grid"),
-        "the grid sits inside the usage panel, under its gauges: {html}"
+        band.contains("data-unavailable=\"timestamps\""),
+        "CPU and Memory report the missing timestamps: {html}"
+    );
+    assert!(
+        band.contains("Samples have no timestamps, so the 1h window cannot be selected."),
+        "the selected range is named in the unavailable state: {html}"
+    );
+    assert!(
+        html.contains("No samples yet") || band.contains("No samples yet"),
+        "empty net/disk cards say so: {html}"
+    );
+    assert!(
+        !html.contains("By node"),
+        "by-node drill-down is gone: {html}"
+    );
+    assert!(
+        !html.contains("metric-detail"),
+        "inline replacement detail is gone: {html}"
     );
 }

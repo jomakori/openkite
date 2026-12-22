@@ -269,6 +269,9 @@ pub struct TableState {
     /// user of this: an id absent from the map means "all", and the map is view-local
     /// state exactly like `query`.
     pub filters: BTreeMap<String, String>,
+    /// Chip label for a filter that arrived from an overview attention tile. Cleared
+    /// together with the filters when the reader dismisses the chip.
+    pub filter_label: Option<String>,
     /// View-local column order set from the column menu; empty means catalogue order.
     /// Only the pinned identity column and the columns this kind actually has are honoured.
     pub order: Vec<String>,
@@ -291,6 +294,7 @@ impl Default for TableState {
             selected: BTreeSet::new(),
             hidden: BTreeSet::new(),
             filters: BTreeMap::new(),
+            filter_label: None,
             order: Vec::new(),
             columns: Vec::new(),
             expanded: BTreeSet::new(),
@@ -557,7 +561,7 @@ impl TableState {
             .filter(|row| {
                 self.filters
                     .iter()
-                    .all(|(column, value)| row.cell(column).eq_ignore_ascii_case(value))
+                    .all(|(column, value)| filter_matches(row.cell(column), value))
             })
             .filter(|row| query.is_empty() || row_matches(row, &query))
             .collect();
@@ -579,6 +583,13 @@ impl TableState {
         }
     }
 
+    /// Drops every value filter and the chip label a drill-down arrived with.
+    pub fn clear_filters(&mut self) {
+        self.filters.clear();
+        self.filter_label = None;
+        self.page = 0;
+    }
+
     /// Page slice for the pager, clamped to the available rows.
     pub fn page_slice(&self, total: usize) -> Range<usize> {
         let size = self.page_size.max(1);
@@ -591,6 +602,70 @@ impl TableState {
     pub fn page_count(&self, total: usize) -> usize {
         total.div_ceil(self.page_size.max(1)).max(1)
     }
+}
+
+/// Splits a drill-down expression such as `status:CrashLoopBackOff|Failed` or
+/// `restarts:>=5` into the column id and the value the table matcher reads.
+pub fn parse_filter_expression(raw: &str) -> Option<(String, String)> {
+    let (column, expression) = raw.split_once(':')?;
+    let column = column.trim();
+    let expression = expression.trim();
+    (!column.is_empty() && !expression.is_empty())
+        .then(|| (column.to_owned(), expression.to_owned()))
+}
+
+/// Whether a node counts as not ready. Any status other than `Ready` counts,
+/// including a cordoned node that is still Ready underneath. Shared by the
+/// overview attention tile and the `not-ready` table filter so the count and
+/// its drill-down agree.
+pub fn node_not_ready(status: &str) -> bool {
+    !status.eq_ignore_ascii_case("Ready")
+}
+
+/// Whether one cell satisfies a table filter expression.
+///
+/// Exact values stay case-insensitive; `|` ORs alternatives, comparison
+/// operators (`>=`, `<=`, `>`, `<`) compare numbers, `degraded` matches a
+/// `have/want` cell with fewer ready replicas, and `not-ready` excludes
+/// Ready status. These are the predicates the overview attention tiles emit.
+pub fn filter_matches(cell: &str, filter: &str) -> bool {
+    let filter = filter.trim();
+    if filter.is_empty() {
+        return true;
+    }
+    if filter.eq_ignore_ascii_case("degraded") {
+        if let Some((have, want)) = cell.split_once('/') {
+            if let (Ok(have), Ok(want)) =
+                (have.trim().parse::<usize>(), want.trim().parse::<usize>())
+            {
+                return have < want;
+            }
+        }
+        return false;
+    }
+    if filter.eq_ignore_ascii_case("not-ready") {
+        return node_not_ready(cell);
+    }
+    for (operator, compare) in [(">=", 0u8), ("<=", 1), (">", 2), ("<", 3)] {
+        if let Some(rhs) = filter.strip_prefix(operator) {
+            let (Some(left), Some(right)) = (
+                cell.trim().parse::<f64>().ok(),
+                rhs.trim().parse::<f64>().ok(),
+            ) else {
+                return false;
+            };
+            return match compare {
+                0 => left >= right,
+                1 => left <= right,
+                2 => left > right,
+                _ => left < right,
+            };
+        }
+    }
+    filter
+        .split('|')
+        .map(str::trim)
+        .any(|alternative| cell.eq_ignore_ascii_case(alternative))
 }
 
 /// Case-insensitive match across the row's identity fields and every cell value.
@@ -1004,6 +1079,54 @@ mod tests {
         assert!(key_opens_row("Enter"));
         assert!(key_opens_row(" "));
         assert!(!key_opens_row("Tab"));
+    }
+
+    #[test]
+    fn overview_filter_predicates_match_the_table_cells_they_drill_into() {
+        assert!(filter_matches(
+            "CrashLoopBackOff",
+            "CrashLoopBackOff|Failed"
+        ));
+        assert!(filter_matches("Failed", "CrashLoopBackOff|Failed"));
+        assert!(!filter_matches("Pending", "CrashLoopBackOff|Failed"));
+        assert!(filter_matches("Pending", "Pending|ContainerCreating"));
+        assert!(filter_matches("7", ">=5"));
+        assert!(!filter_matches("3", ">=5"));
+        assert!(filter_matches("1", ">=1"));
+        assert!(filter_matches("1/3", "degraded"));
+        assert!(!filter_matches("3/3", "degraded"));
+        assert!(filter_matches("NotReady", "not-ready"));
+        assert!(filter_matches("SchedulingDisabled", "not-ready"));
+        assert!(!filter_matches("Ready", "not-ready"));
+        assert!(filter_matches("Warning", "Warning"));
+        assert!(!filter_matches("Normal", "Warning"));
+    }
+
+    #[test]
+    fn filter_expression_splits_once_so_operators_survive() {
+        assert_eq!(
+            parse_filter_expression("restarts:>=5"),
+            Some(("restarts".to_owned(), ">=5".to_owned()))
+        );
+        assert_eq!(
+            parse_filter_expression("status:CrashLoopBackOff|Failed"),
+            Some(("status".to_owned(), "CrashLoopBackOff|Failed".to_owned()))
+        );
+        assert_eq!(parse_filter_expression("no-colon"), None);
+        assert_eq!(parse_filter_expression("status:"), None);
+        assert_eq!(parse_filter_expression(":Ready"), None);
+    }
+
+    #[test]
+    fn clearing_value_filters_also_drops_the_arrival_chip() {
+        let mut state = TableState {
+            filter_label: Some("Failing".to_owned()),
+            ..TableState::default()
+        };
+        state.set_filter("status", "CrashLoopBackOff|Failed");
+        state.clear_filters();
+        assert!(state.filters.is_empty());
+        assert!(state.filter_label.is_none());
     }
 
     #[test]

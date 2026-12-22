@@ -277,8 +277,10 @@ impl From<ProblemRowWire> for ProblemRow {
 pub struct NodeRowWire {
     pub id: String,
     pub name: String,
-    pub cpu_pct: u8,
-    pub mem_pct: u8,
+    #[serde(default)]
+    pub cpu_pct: Option<u8>,
+    #[serde(default)]
+    pub mem_pct: Option<u8>,
     pub note: String,
     pub degraded: bool,
 }
@@ -305,6 +307,69 @@ impl From<NodeRowWire> for NodeRow {
             mem_pct: wire.mem_pct,
             note: wire.note,
             degraded: wire.degraded,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct PodSummaryWire {
+    pub id: String,
+    pub name: String,
+    pub namespace: String,
+    pub status: String,
+    pub restarts: u32,
+}
+
+impl From<&openkite_ui::overview::PodSummary> for PodSummaryWire {
+    fn from(row: &openkite_ui::overview::PodSummary) -> Self {
+        PodSummaryWire {
+            id: row.id.clone(),
+            name: row.name.clone(),
+            namespace: row.namespace.clone(),
+            status: row.status.clone(),
+            restarts: row.restarts,
+        }
+    }
+}
+
+impl From<PodSummaryWire> for openkite_ui::overview::PodSummary {
+    fn from(wire: PodSummaryWire) -> Self {
+        openkite_ui::overview::PodSummary {
+            id: wire.id,
+            name: wire.name,
+            namespace: wire.namespace,
+            status: wire.status,
+            restarts: wire.restarts,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeploymentRowWire {
+    pub name: String,
+    pub namespace: String,
+    pub have: usize,
+    pub want: usize,
+}
+
+impl From<&openkite_ui::overview::DeploymentRow> for DeploymentRowWire {
+    fn from(row: &openkite_ui::overview::DeploymentRow) -> Self {
+        DeploymentRowWire {
+            name: row.name.clone(),
+            namespace: row.namespace.clone(),
+            have: row.have,
+            want: row.want,
+        }
+    }
+}
+
+impl From<DeploymentRowWire> for openkite_ui::overview::DeploymentRow {
+    fn from(wire: DeploymentRowWire) -> Self {
+        openkite_ui::overview::DeploymentRow {
+            name: wire.name,
+            namespace: wire.namespace,
+            have: wire.have,
+            want: wire.want,
         }
     }
 }
@@ -457,6 +522,10 @@ pub struct MetricsViewWire {
     pub threshold: ThresholdWire,
     pub cpu: Vec<u8>,
     pub mem: Vec<u8>,
+    #[serde(default)]
+    pub net: Vec<u8>,
+    #[serde(default)]
+    pub disk: Vec<u8>,
 }
 
 impl Default for ThresholdWire {
@@ -472,6 +541,8 @@ impl From<&MetricsView> for MetricsViewWire {
             threshold: view.threshold.into(),
             cpu: view.cpu.samples().to_vec(),
             mem: view.mem.samples().to_vec(),
+            net: view.net.samples().to_vec(),
+            disk: view.disk.samples().to_vec(),
         }
     }
 }
@@ -483,8 +554,18 @@ impl From<MetricsViewWire> for MetricsView {
             threshold: wire.threshold.into(),
             cpu: Series::with_samples(wire.cpu),
             mem: Series::with_samples(wire.mem),
+            net: Series::with_samples(wire.net),
+            disk: Series::with_samples(wire.disk),
         }
     }
+}
+
+/// One namespace's usage windows, so the client can rescope the usage charts
+/// from real per-namespace data without another fetch.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct NamespaceMetricsWire {
+    pub namespace: String,
+    pub metrics: MetricsViewWire,
 }
 
 /// Serializable mirror of [`OverviewData`]: everything the overview page renders from,
@@ -498,11 +579,17 @@ pub struct OverviewWire {
     pub pods_by_status: Vec<(String, usize)>,
     pub problems: Vec<ProblemRowWire>,
     pub restarts: Vec<ProblemRowWire>,
+    #[serde(default)]
+    pub pod_rows: Vec<PodSummaryWire>,
+    #[serde(default)]
+    pub deployments: Vec<DeploymentRowWire>,
     pub nodes: Vec<NodeRowWire>,
     pub events: Vec<EventRowWire>,
-    pub namespaces: Vec<(String, usize)>,
+    pub namespaces: Vec<(String, f64)>,
     pub capacity: Vec<CapacityGaugeWire>,
     pub metrics: MetricsViewWire,
+    #[serde(default)]
+    pub namespace_metrics: Vec<NamespaceMetricsWire>,
 }
 
 impl From<&OverviewData> for OverviewWire {
@@ -515,11 +602,25 @@ impl From<&OverviewData> for OverviewWire {
             pods_by_status: data.pods_by_status.clone(),
             problems: data.problems.iter().map(ProblemRowWire::from).collect(),
             restarts: data.restarts.iter().map(ProblemRowWire::from).collect(),
+            pod_rows: data.pod_rows.iter().map(PodSummaryWire::from).collect(),
+            deployments: data
+                .deployments
+                .iter()
+                .map(DeploymentRowWire::from)
+                .collect(),
             nodes: data.nodes.iter().map(NodeRowWire::from).collect(),
             events: data.events.iter().map(EventRowWire::from).collect(),
             namespaces: data.namespaces.clone(),
             capacity: data.capacity.iter().map(CapacityGaugeWire::from).collect(),
             metrics: MetricsViewWire::from(&data.metrics),
+            namespace_metrics: data
+                .namespace_metrics
+                .iter()
+                .map(|(namespace, metrics)| NamespaceMetricsWire {
+                    namespace: namespace.clone(),
+                    metrics: MetricsViewWire::from(metrics),
+                })
+                .collect(),
         }
     }
 }
@@ -534,11 +635,18 @@ impl From<OverviewWire> for OverviewData {
             pods_by_status: wire.pods_by_status,
             problems: wire.problems.into_iter().map(ProblemRow::from).collect(),
             restarts: wire.restarts.into_iter().map(ProblemRow::from).collect(),
+            pod_rows: wire.pod_rows.into_iter().map(Into::into).collect(),
+            deployments: wire.deployments.into_iter().map(Into::into).collect(),
             nodes: wire.nodes.into_iter().map(NodeRow::from).collect(),
             events: wire.events.into_iter().map(EventRow::from).collect(),
             namespaces: wire.namespaces,
             capacity: wire.capacity.into_iter().map(CapacityGauge::from).collect(),
             metrics: MetricsView::from(wire.metrics),
+            namespace_metrics: wire
+                .namespace_metrics
+                .into_iter()
+                .map(|entry| (entry.namespace, MetricsView::from(entry.metrics)))
+                .collect(),
         }
     }
 }
@@ -670,8 +778,8 @@ mod tests {
             nodes: vec![NodeRow {
                 id: "node-1".to_owned(),
                 name: "node-1".to_owned(),
-                cpu_pct: 42,
-                mem_pct: 77,
+                cpu_pct: Some(42),
+                mem_pct: Some(77),
                 note: "ok".to_owned(),
                 degraded: true,
             }],
@@ -683,7 +791,10 @@ mod tests {
                 message: "back-off restarting failed container".to_owned(),
                 age: "3m".to_owned(),
             }],
-            namespaces: vec![("default".to_owned(), 10), ("kube-system".to_owned(), 2)],
+            namespaces: vec![
+                ("default".to_owned(), 10.0),
+                ("kube-system".to_owned(), 2.0),
+            ],
             capacity: vec![CapacityGauge {
                 label: "CPU".to_owned(),
                 value: "4.2 / 8".to_owned(),
@@ -695,6 +806,8 @@ mod tests {
                 threshold: Threshold::new(70, 85),
                 cpu: Series::with_samples([10u8, 20, 30]),
                 mem: Series::with_samples([40u8, 50, 60]),
+                net: Series::with_samples([5u8, 6]),
+                disk: Series::with_samples([7u8]),
             },
             ..OverviewData::default()
         };
