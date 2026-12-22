@@ -926,14 +926,6 @@ pub fn AppShell(props: AppShellProps) -> Element {
                             },
                             Icon { name: "terminal" }
                         }
-                        button {
-                            class: "icon-btn topbar-extra",
-                            r#type: "button",
-                            aria_label: "Settings",
-                            "data-action": "settings",
-                            onclick: move |_| open_settings.call(()),
-                            Icon { name: "settings" }
-                        }
                     }
                 }
                 div { id: "page-body", class: "page-body", {children} }

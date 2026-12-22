@@ -254,20 +254,17 @@ fn active_route_is_marked_and_breadcrumbs_follow_it() {
 }
 
 #[test]
-fn the_gear_is_the_last_control_in_the_topbar() {
+fn the_topbar_has_no_settings_gear() {
     let html = render("/workloads/pods", Counts::new());
     let actions = html
         .split(r#"class="topbar-actions""#)
         .nth(1)
         .expect("the topbar has an action cluster");
     let cluster = &actions[..actions.find("</header>").unwrap_or(actions.len())];
-    let gear = cluster
-        .find(r#"data-action="settings""#)
-        .expect("a settings button");
-    let search = cluster.find(r#"id="searchOrb""#).expect("the search orb");
-    assert!(gear > search, "settings sits right of search: {cluster}");
-    assert!(cluster.contains(r#"aria-label="Settings""#), "{cluster}");
-    assert!(cluster.contains("#i-settings"), "{cluster}");
+    assert!(
+        !cluster.contains(r#"data-action="settings""#),
+        "mockup keeps Settings in the sidebar footer only: {cluster}"
+    );
 }
 
 #[test]
@@ -303,7 +300,7 @@ fn the_topbar_carries_the_global_namespace_filter() {
         assert!(html.contains(anchor), "namespace filter missing {anchor}");
     }
 
-    // Pill first, then the untouched search orb, with the gear still last.
+    // Pill first, then the untouched search orb; the mockup topbar has no gear.
     let actions = html
         .split(r#"class="topbar-actions""#)
         .nth(1)
@@ -311,10 +308,11 @@ fn the_topbar_carries_the_global_namespace_filter() {
     let topbar = &actions[..actions.find("</header>").unwrap_or(actions.len())];
     let pill = topbar.find(r#"id="nsPill""#).expect("the ns pill");
     let orb = topbar.find(r#"id="searchOrb""#).expect("the search orb");
-    let gear = topbar
-        .find(r#"data-action="settings""#)
-        .expect("a settings button");
-    assert!(pill < orb && orb < gear, "topbar order drifted: {topbar}");
+    assert!(pill < orb, "topbar order drifted: {topbar}");
+    assert!(
+        !topbar.contains(r#"data-action="settings""#),
+        "topbar leaked a settings gear: {topbar}"
+    );
 
     // Closed by default: trigger announces state from the script (markup leaves it off so a
     // rerender cannot reset an open menu), clear and menu hidden.
