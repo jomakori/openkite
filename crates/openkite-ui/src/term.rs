@@ -190,6 +190,19 @@ impl TermPane {
         self.prompt = prompt.into();
     }
 
+    /// Clears the buffer, input, history, recall and run gate, keeping the prompt and the run
+    /// counter.
+    ///
+    /// The counter keeps moving so a late answer for a cleared run cannot match the next one.
+    pub fn reset(&mut self) {
+        self.lines.clear();
+        self.input.clear();
+        self.history.clear();
+        self.recall = 0;
+        self.draft.clear();
+        self.active = None;
+    }
+
     /// Buffered lines, oldest first.
     pub fn lines(&self) -> &VecDeque<TermLine> {
         &self.lines

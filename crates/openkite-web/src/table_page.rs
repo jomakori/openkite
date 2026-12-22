@@ -14,6 +14,7 @@ use openkite_ui::dock_target::{
 use openkite_ui::inspector::{
     Detail, DetailState, EventLink, EventSummary, InspectorData, InspectorState, Range, Tab,
 };
+use openkite_ui::manifest_edit::ManifestEdit;
 use openkite_ui::table::UsageSummary;
 use openkite_ui::{
     namespace_filter, set_namespace_filter, Inspector, Permissions, ResourceTable, Row, TableState,
@@ -21,6 +22,7 @@ use openkite_ui::{
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 
+use crate::action_request::ActionRequest;
 use crate::wire_events::DetailTarget;
 
 /// How often an open metrics tab re-reads usage. The sample cadence is the chart's resolution:
@@ -125,6 +127,8 @@ pub fn TableView(props: TableViewProps) -> Element {
         range: initial_range,
         ..Default::default()
     });
+    let mut manifest_edit = use_signal(|| Option::<ManifestEdit>::None);
+    let mut manifest_owner = use_signal(|| Option::<String>::None);
     // Settings changes the default window without a reload; apply it while no
     // object is open so the next selection starts at the chosen range.
     use_effect(move || {
@@ -135,6 +139,22 @@ pub fn TableView(props: TableViewProps) -> Element {
         }
     });
     let mut scroll_top = use_signal(|| 0.0f64);
+
+    // The editor belongs to the object that was inspected when it opened. Drop the draft
+    // as soon as the selection or the panel changes so another object cannot inherit it.
+    use_effect(move || {
+        let selected = inspector().open.clone();
+        let mut owner = manifest_owner.peek().clone();
+        let mut edit = manifest_edit.peek().clone();
+        let previous = owner.clone();
+        let cleared = sync_manifest_selection(&mut owner, &mut edit, selected.as_deref());
+        if owner != previous {
+            manifest_owner.set(owner);
+            if cleared {
+                manifest_edit.set(None);
+            }
+        }
+    });
 
     use_effect(move || {
         if !namespaced {
@@ -225,7 +245,6 @@ pub fn TableView(props: TableViewProps) -> Element {
     // Usage is a snapshot: the server answers with the reading it has now, so a chart only
     // fills if the panel asks again. Poll while the metrics tab is open and the panel is up;
     // every other tab keeps the one read it already has.
-    #[cfg(target_arch = "wasm32")]
     let mut tick = use_signal(|| 0u32);
     #[cfg(target_arch = "wasm32")]
     let _ticker = use_future(move || async move {
@@ -243,7 +262,6 @@ pub fn TableView(props: TableViewProps) -> Element {
     let fetch_targets = props.targets.clone();
     let fetch_events = props.events.clone();
     let detail = use_resource(move || {
-        #[cfg(target_arch = "wasm32")]
         let _ = tick();
         let range = inspector().range;
         let kind = fetch_kind.clone();
@@ -360,14 +378,28 @@ pub fn TableView(props: TableViewProps) -> Element {
             inspector.set(next);
         }
     });
-    let action_kind = inspector_kind.clone();
+    let action_target = ActionTarget {
+        plural: inspector_kind.clone(),
+        namespace: namespace.clone(),
+        name: name.clone(),
+    };
+    let manifest_text = data.manifest.as_ref().map(|manifest| manifest.text.clone());
     let on_action = use_callback(move |action: String| {
         let mut next = inspector();
         match action.as_str() {
             "more" => next.toggle_menu(),
+            "edit" => {
+                let Some(edit) = start_manifest_edit(manifest_text.as_deref()) else {
+                    return;
+                };
+                manifest_edit.set(Some(edit));
+                next.tab = Tab::Yaml;
+                inspector.set(next);
+                return;
+            }
             "delete" => {
                 if let Some(id) = next.open.clone() {
-                    open_delete_confirm(&action_kind, &id);
+                    open_delete_confirm(&action_target.plural, &id);
                 }
             }
             "copy-name" => {
@@ -384,11 +416,121 @@ pub fn TableView(props: TableViewProps) -> Element {
                 }
                 return;
             }
+            "scale" => {
+                let Some(replicas) = prompt_replicas() else {
+                    return;
+                };
+                let request = action_target.scale(replicas);
+                spawn(async move {
+                    finish_action(post_action(&request).await);
+                });
+                return;
+            }
+            "restart" | "trigger" | "cordon" | "drain" => {
+                let request = action_target.request(&action);
+                spawn(async move {
+                    finish_action(post_action(&request).await);
+                });
+                return;
+            }
             _ => {}
         }
         inspector.set(next);
     });
     let on_goto = use_callback(move |path: String| navigate_to(&path));
+
+    let editor_text = data.manifest.as_ref().map(|manifest| manifest.text.clone());
+    let on_manifest_edit = use_callback(move |_: ()| {
+        if let Some(edit) = start_manifest_edit(editor_text.as_deref()) {
+            manifest_edit.set(Some(edit));
+        }
+    });
+    let on_manifest_input = use_callback(move |text: String| {
+        if let Some(mut edit) = manifest_edit() {
+            edit.edit(text);
+            manifest_edit.set(Some(edit));
+        }
+    });
+    let on_manifest_reset = use_callback(move |_: ()| {
+        if let Some(mut edit) = manifest_edit() {
+            edit.reset();
+            manifest_edit.set(Some(edit));
+        }
+    });
+    let on_manifest_cancel = use_callback(move |_: ()| manifest_edit.set(None));
+    let manifest_target_plural = props.kind.clone();
+    let manifest_target_ns = namespace.clone();
+    let manifest_target_name = name.clone();
+    let on_manifest_dry_run = use_callback(move |_: ()| {
+        let Some(mut edit) = manifest_edit() else {
+            return;
+        };
+        if !edit.can_dry_run() {
+            return;
+        }
+        edit.pending();
+        manifest_edit.set(Some(edit.clone()));
+        let target = ManifestTarget {
+            plural: manifest_target_plural.clone(),
+            namespace: manifest_target_ns.clone(),
+            name: manifest_target_name.clone(),
+        };
+        let text = edit.text.clone();
+        let baseline = edit.live.clone();
+        spawn(async move {
+            let outcome = request_manifest(&target, &text, true).await;
+            if let Some(mut current) = manifest_edit() {
+                let original = serde_yaml_ng::from_str::<serde_json::Value>(&baseline)
+                    .unwrap_or(serde_json::Value::Null);
+                match outcome {
+                    ManifestOutcome::Accepted(object) => current.dry_ran(&original, &object),
+                    ManifestOutcome::Conflict(message) => {
+                        current.conflicted(message, &text, &baseline)
+                    }
+                    ManifestOutcome::Failed(message) => current.failed(message),
+                }
+                manifest_edit.set(Some(current));
+            }
+        });
+    });
+    let dry_target_plural = props.kind.clone();
+    let dry_target_ns = namespace.clone();
+    let dry_target_name = name.clone();
+    let on_manifest_apply = use_callback(move |_: ()| {
+        let Some(mut edit) = manifest_edit() else {
+            return;
+        };
+        if !edit.can_apply() {
+            return;
+        }
+        edit.pending();
+        manifest_edit.set(Some(edit.clone()));
+        let target = ManifestTarget {
+            plural: dry_target_plural.clone(),
+            namespace: dry_target_ns.clone(),
+            name: dry_target_name.clone(),
+        };
+        let text = edit.text.clone();
+        let baseline = edit.live.clone();
+        spawn(async move {
+            let outcome = request_manifest(&target, &text, false).await;
+            if apply_refreshes_manifest(&outcome) {
+                tick += 1;
+            }
+            if let Some(mut current) = manifest_edit() {
+                let original = serde_yaml_ng::from_str::<serde_json::Value>(&baseline)
+                    .unwrap_or(serde_json::Value::Null);
+                match outcome {
+                    ManifestOutcome::Accepted(object) => current.applied(&object, &original),
+                    ManifestOutcome::Conflict(message) => {
+                        current.conflicted(message, &text, &baseline)
+                    }
+                    ManifestOutcome::Failed(message) => current.failed(message),
+                }
+                manifest_edit.set(Some(current));
+            }
+        });
+    });
 
     let subtitle = props
         .subtitle
@@ -477,6 +619,13 @@ pub fn TableView(props: TableViewProps) -> Element {
                 permissions: props.permissions.clone(),
                 event,
                 event_link,
+                manifest_edit: manifest_edit(),
+                on_manifest_edit,
+                on_manifest_input,
+                on_manifest_reset,
+                on_manifest_dry_run,
+                on_manifest_apply,
+                on_manifest_cancel,
             }
         }
     }
@@ -747,10 +896,152 @@ fn detail_request_for(
     Some((request_kind, namespace, name))
 }
 
+/// Moves the manifest editor to the newly selected object, dropping a draft that belonged
+/// to the previous selection. Returns whether an editor was cleared.
+fn sync_manifest_selection(
+    owner: &mut Option<String>,
+    edit: &mut Option<ManifestEdit>,
+    selected: Option<&str>,
+) -> bool {
+    let selected = selected.map(str::to_owned);
+    if *owner == selected {
+        return false;
+    }
+    *owner = selected;
+    let had_editor = edit.is_some();
+    *edit = None;
+    had_editor
+}
+
+/// Starts the manifest editor only from a loaded, non-empty manifest.
+fn start_manifest_edit(text: Option<&str>) -> Option<ManifestEdit> {
+    let text = text?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(ManifestEdit::start(text))
+}
+
+/// Whether a manifest apply outcome requires refetching the open object's detail.
+fn apply_refreshes_manifest(outcome: &ManifestOutcome) -> bool {
+    matches!(outcome, ManifestOutcome::Accepted(_))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManifestTarget {
+    plural: String,
+    namespace: Option<String>,
+    name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum ManifestOutcome {
+    Accepted(serde_json::Value),
+    Conflict(String),
+    Failed(String),
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(serde::Deserialize)]
+struct ManifestReply {
+    ok: bool,
+    #[serde(default)]
+    object: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn request_manifest(target: &ManifestTarget, yaml: &str, dry_run: bool) -> ManifestOutcome {
+    let payload = serde_json::json!({
+        "group": "",
+        "version": "",
+        "plural": target.plural,
+        "namespace": target.namespace,
+        "name": target.name,
+        "yaml": yaml,
+        "dry_run": dry_run,
+    });
+    let Some(window) = web_sys::window() else {
+        return ManifestOutcome::Failed("This browser has no window to fetch from.".to_owned());
+    };
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_body(&wasm_bindgen::JsValue::from_str(&payload.to_string()));
+    if let Ok(headers) = web_sys::Headers::new() {
+        let _ = headers.set("content-type", "application/json");
+        init.set_headers(&headers.into());
+    }
+    let response = match wasm_bindgen_futures::JsFuture::from(
+        window.fetch_with_str_and_init("/api/manifest", &init),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            return ManifestOutcome::Failed(
+                "The server did not answer the manifest request.".to_owned(),
+            )
+        }
+    };
+    let Ok(response) = response.dyn_into::<web_sys::Response>() else {
+        return ManifestOutcome::Failed(
+            "The manifest request did not return a response.".to_owned(),
+        );
+    };
+    let status = response.status();
+    let body = match response.text() {
+        Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise).await,
+        Err(_) => Err(wasm_bindgen::JsValue::NULL),
+    };
+    let text = body
+        .ok()
+        .and_then(|body| body.as_string())
+        .unwrap_or_default();
+    match serde_json::from_str::<ManifestReply>(&text) {
+        Ok(reply) if reply.ok => match reply.object {
+            Some(object) => ManifestOutcome::Accepted(object),
+            None => ManifestOutcome::Failed(
+                reply
+                    .message
+                    .unwrap_or_else(|| "The manifest reply carried no object.".to_owned()),
+            ),
+        },
+        Ok(reply) => {
+            let message = reply
+                .error
+                .or(reply.message)
+                .unwrap_or_else(|| format!("The manifest request failed ({status})."));
+            if status == 409 {
+                ManifestOutcome::Conflict(message)
+            } else {
+                ManifestOutcome::Failed(message)
+            }
+        }
+        Err(_) => {
+            ManifestOutcome::Failed(format!("The manifest reply could not be read ({status})."))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+async fn request_manifest(
+    _target: &ManifestTarget,
+    _yaml: &str,
+    _dry_run: bool,
+) -> ManifestOutcome {
+    ManifestOutcome::Failed("Manifest editing needs a browser window.".to_owned())
+}
+
 /// What the lazy detail request produced for the open object. The host build only ever
 /// produces `Idle` (SSR does not fetch), so the other two variants read as unused there.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[allow(clippy::large_enum_variant)]
 enum Fetch {
     /// Nothing selected: no request was made.
     Idle,
@@ -1015,6 +1306,152 @@ fn navigate_to(path: &str) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn navigate_to(_path: &str) {}
+
+/// The object a visible quick action applies to: its resource plural, namespace (when the
+/// resource is namespaced) and name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActionTarget {
+    plural: String,
+    namespace: Option<String>,
+    name: String,
+}
+
+impl ActionTarget {
+    /// A `POST /api/actions` body for one of the non-delete quick actions.
+    fn request(&self, verb: &str) -> ActionRequest {
+        ActionRequest {
+            group: String::new(),
+            version: "v1".to_owned(),
+            plural: self.plural.clone(),
+            namespace: self.namespace.clone(),
+            name: self.name.clone(),
+            verb: verb.to_owned(),
+            typed: None,
+            image: None,
+            replicas: None,
+            propagation: None,
+            yaml: None,
+            unschedulable: None,
+        }
+    }
+
+    fn scale(&self, replicas: u32) -> ActionRequest {
+        let mut request = self.request("scale");
+        request.replicas = Some(replicas);
+        request
+    }
+}
+
+/// Replicas typed into the scale prompt: a positive whole number, or nothing.
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_replicas(input: &str) -> Option<u32> {
+    let replicas: u32 = input.trim().parse().ok()?;
+    (replicas > 0).then_some(replicas)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prompt_replicas() -> Option<u32> {
+    let window = web_sys::window()?;
+    let answer = window
+        .prompt_with_message("Desired replicas")
+        .ok()
+        .flatten()?;
+    match parse_replicas(&answer) {
+        Some(replicas) => Some(replicas),
+        None => {
+            let _ = window.alert_with_message("Replicas must be a positive whole number.");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prompt_replicas() -> Option<u32> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(serde::Deserialize)]
+struct ActionReply {
+    ok: bool,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// `POST /api/actions` with the typed request body. Ok means the action was accepted.
+#[cfg(target_arch = "wasm32")]
+async fn post_action(request: &ActionRequest) -> Result<(), String> {
+    let payload = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    let Some(window) = web_sys::window() else {
+        return Err("This browser has no window to fetch from.".to_owned());
+    };
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_body(&wasm_bindgen::JsValue::from_str(&payload));
+    if let Ok(headers) = web_sys::Headers::new() {
+        let _ = headers.set("content-type", "application/json");
+        init.set_headers(&headers.into());
+    }
+    let response = match wasm_bindgen_futures::JsFuture::from(
+        window.fetch_with_str_and_init("/api/actions", &init),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => return Err("The server did not answer the action request.".to_owned()),
+    };
+    let Ok(response) = response.dyn_into::<web_sys::Response>() else {
+        return Err("The action request did not return a response.".to_owned());
+    };
+    let status = response.status();
+    let body = match response.text() {
+        Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise).await,
+        Err(_) => Err(wasm_bindgen::JsValue::NULL),
+    };
+    let text = body
+        .ok()
+        .and_then(|body| body.as_string())
+        .unwrap_or_default();
+    match serde_json::from_str::<ActionReply>(&text) {
+        Ok(reply) if reply.ok => Ok(()),
+        Ok(reply) => Err(reply
+            .error
+            .or(reply.message)
+            .unwrap_or_else(|| format!("The action request failed ({status})."))),
+        Err(_) => Err(format!("The action reply could not be read ({status}).")),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn post_action(_request: &ActionRequest) -> Result<(), String> {
+    Err("Actions need a browser window.".to_owned())
+}
+
+/// Reload after a successful action so the table and inspector show the cluster's new state.
+fn finish_action(result: Result<(), String>) {
+    match result {
+        Ok(()) => reload_page(),
+        Err(message) => show_action_error(&message),
+    }
+}
+
+fn reload_page() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().reload();
+    }
+}
+
+fn show_action_error(message: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        let _ = window.alert_with_message(&format!("Action failed: {message}"));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = message;
+}
 
 /// The object a `?select=` landing names: namespace and name, or just a cluster-scoped name.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -1339,5 +1776,160 @@ mod tests {
                 "{other} is not a dock quick action"
             );
         }
+    }
+
+    fn target(plural: &str, namespace: Option<&str>, name: &str) -> ActionTarget {
+        ActionTarget {
+            plural: plural.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn action_builder_posts_the_typed_request_body() {
+        let scale = target("deployments", Some("prod"), "api").scale(3);
+        assert_eq!(
+            serde_json::to_value(&scale).expect("payload"),
+            serde_json::json!({
+                "group": "",
+                "version": "v1",
+                "plural": "deployments",
+                "namespace": "prod",
+                "name": "api",
+                "verb": "scale",
+                "typed": null,
+                "image": null,
+                "replicas": 3,
+                "propagation": null,
+                "yaml": null,
+                "unschedulable": null,
+            })
+        );
+        for verb in ["restart", "trigger", "cordon", "drain"] {
+            let request = target("cronjobs", Some("batch-ns"), "nightly").request(verb);
+            assert_eq!(request.verb, verb);
+            assert_eq!(request.plural, "cronjobs");
+            assert_eq!(request.namespace.as_deref(), Some("batch-ns"));
+            assert_eq!(request.name, "nightly");
+            assert_eq!(request.replicas, None);
+        }
+        let node = target("nodes", None, "worker-1").request("drain");
+        assert_eq!(node.namespace, None);
+    }
+
+    #[test]
+    fn scale_accepts_only_positive_whole_replicas() {
+        assert_eq!(parse_replicas("3"), Some(3));
+        assert_eq!(parse_replicas(" 12 "), Some(12));
+        assert_eq!(parse_replicas("0"), None);
+        assert_eq!(parse_replicas("-1"), None);
+        assert_eq!(parse_replicas("1.5"), None);
+        assert_eq!(parse_replicas("many"), None);
+        assert_eq!(parse_replicas(""), None);
+        assert_eq!(parse_replicas("4294967296"), None);
+    }
+
+    #[test]
+    fn a_manifest_editor_is_cleared_when_the_selection_changes() {
+        let manifest = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api-0\n";
+        let mut owner = Some("uid-a".to_owned());
+        let mut edit = start_manifest_edit(Some(manifest));
+        assert!(edit.is_some());
+
+        assert!(sync_manifest_selection(
+            &mut owner,
+            &mut edit,
+            Some("uid-b")
+        ));
+        assert!(
+            edit.is_none(),
+            "a stale draft must not follow the new object"
+        );
+        assert_eq!(owner.as_deref(), Some("uid-b"));
+
+        // A draft opened for the current object survives unrelated panel updates.
+        let mut edit = start_manifest_edit(Some(manifest));
+        assert!(!sync_manifest_selection(
+            &mut owner,
+            &mut edit,
+            Some("uid-b")
+        ));
+        assert!(edit.is_some());
+
+        // Closing the inspector also drops the draft and forgets the owner.
+        assert!(sync_manifest_selection(&mut owner, &mut edit, None));
+        assert!(edit.is_none());
+        assert!(owner.is_none());
+    }
+
+    #[test]
+    fn editing_waits_for_a_loaded_non_empty_manifest() {
+        assert!(start_manifest_edit(None).is_none(), "still loading");
+        assert!(start_manifest_edit(Some("")).is_none(), "empty manifest");
+        assert!(
+            start_manifest_edit(Some("  \n\t")).is_none(),
+            "blank manifest"
+        );
+
+        let manifest = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api-0\n";
+        let edit = start_manifest_edit(Some(manifest)).expect("loaded manifest starts an editor");
+        assert_eq!(edit.text, manifest);
+        assert_eq!(edit.live, manifest);
+    }
+
+    #[test]
+    fn only_an_accepted_apply_triggers_a_detail_refresh() {
+        assert!(apply_refreshes_manifest(&ManifestOutcome::Accepted(
+            serde_json::json!({})
+        )));
+        assert!(!apply_refreshes_manifest(&ManifestOutcome::Conflict(
+            "conflict".to_owned()
+        )));
+        assert!(!apply_refreshes_manifest(&ManifestOutcome::Failed(
+            "failed".to_owned()
+        )));
+    }
+
+    #[test]
+    fn every_action_the_inspector_offers_has_a_web_handler() {
+        let handled = [
+            "more",
+            "edit",
+            "delete",
+            "copy-name",
+            "logs",
+            "shell",
+            "scale",
+            "restart",
+            "trigger",
+            "cordon",
+            "drain",
+        ];
+        for kind in [
+            "pods",
+            "deployments",
+            "statefulsets",
+            "daemonsets",
+            "nodes",
+            "cronjobs",
+            "jobs",
+            "replicasets",
+            "namespaces",
+            "services",
+            "secrets",
+            "configmaps",
+            "pvcs",
+            "storageclasses",
+            "ingresses",
+        ] {
+            for action in openkite_ui::inspector::actions_for(kind) {
+                assert!(
+                    handled.contains(action),
+                    "{kind} offers {action}, which the table page does not handle"
+                );
+            }
+        }
+        assert!(!openkite_ui::inspector::actions_for("daemonsets").contains(&"scale"));
     }
 }

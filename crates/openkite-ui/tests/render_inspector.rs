@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use openkite_ui::detail::DetailReply;
 use openkite_ui::inspector::{
     action_bar, tabs_for, Container, Detail, DetailState, Event, EventLink, EventSummary,
-    InspectorData, InspectorState, Manifest, MetricCard, ResourceLink, SchemaNode, Tab,
+    InspectorData, InspectorState, Manifest, MetricCard, ResourceLink, Scheduling, SchemaNode, Tab,
 };
 use openkite_ui::inspector_view::Inspector;
 use openkite_ui::nav::CATALOGUE;
@@ -113,6 +113,12 @@ fn sample_detail() -> Detail {
             ("Ready".to_string(), true),
             ("ContainersReady".to_string(), false),
         ],
+        scheduling: Scheduling {
+            node: Some("node-a".to_string()),
+            node_selector: vec![("kubernetes.io/os".to_string(), "linux".to_string())],
+            tolerations: vec!["node.kubernetes.io/not-ready:NoExecute".to_string()],
+            affinity: None,
+        },
     }
 }
 
@@ -137,18 +143,30 @@ fn tab_strip_matches_the_rule_for_every_kind() {
 #[test]
 fn tab_strip_offers_only_tabs_the_kind_can_fill() {
     let cases: &[(&str, &[&str])] = &[
-        ("nodes", &["overview", "yaml", "events"]),
-        ("namespaces", &["overview", "yaml", "events"]),
+        ("nodes", &["overview", "metrics", "yaml", "events"]),
+        ("namespaces", &["overview", "metrics", "yaml", "events"]),
         ("events", &["overview", "yaml", "events"]),
         (
             "pods",
             &["overview", "containers", "metrics", "yaml", "events"],
         ),
-        ("deployments", &["overview", "yaml", "events"]),
-        ("daemonsets", &["overview", "yaml", "events"]),
-        ("statefulsets", &["overview", "yaml", "events"]),
-        ("replicasets", &["overview", "yaml", "events"]),
-        ("jobs", &["overview", "yaml", "events"]),
+        (
+            "deployments",
+            &["overview", "metrics", "resources", "yaml", "events"],
+        ),
+        (
+            "daemonsets",
+            &["overview", "metrics", "resources", "yaml", "events"],
+        ),
+        (
+            "statefulsets",
+            &["overview", "metrics", "resources", "yaml", "events"],
+        ),
+        (
+            "replicasets",
+            &["overview", "metrics", "resources", "yaml", "events"],
+        ),
+        ("jobs", &["overview", "resources", "yaml", "events"]),
         ("cronjobs", &["overview", "yaml", "events"]),
         ("configmaps", &["overview", "yaml"]),
         ("secrets", &["overview", "yaml"]),
@@ -163,36 +181,38 @@ fn tab_strip_offers_only_tabs_the_kind_can_fill() {
         ("roles", &["overview", "yaml"]),
         ("clusterroles", &["overview", "yaml"]),
         ("rolebindings", &["overview", "yaml"]),
-        ("crds", &["overview", "yaml"]),
+        ("crds", &["instances", "details", "schema", "yaml"]),
         ("certificates", &["overview", "yaml", "events"]),
         ("widgets", &["overview", "yaml", "events"]),
     ];
     for &(kind, expected) in cases {
-        let html = render(kind, open_on(kind, Tab::Overview), InspectorData::default());
+        let tab = if kind == "crds" {
+            Tab::Instances
+        } else {
+            Tab::Overview
+        };
+        let html = render(kind, open_on(kind, tab), InspectorData::default());
         assert_eq!(rendered_tab_ids(&html), expected.to_vec(), "{kind}: {html}");
     }
 }
 
 #[test]
-fn popup_tab_strip_omits_empty_resource_schema_and_event_tabs() {
-    // crds has no server-side resource links or schema yet, so those panels must not
-    // be offered as tabs.
-    for kind in ["crds"] {
-        for tab in [Tab::Overview, Tab::Yaml] {
-            let html = render(kind, open_on(kind, tab), InspectorData::default());
-            assert!(
-                !html.contains("data-tab=\"resources\""),
-                "{kind} offered Resources: {html}"
-            );
-            assert!(
-                !html.contains("data-tab=\"schema\""),
-                "{kind} offered Schema: {html}"
-            );
-            assert!(
-                !html.contains("insp-tab-resources") && !html.contains("insp-tab-schema"),
-                "{kind} rendered a Resources/Schema tab id: {html}"
-            );
-        }
+fn popup_tab_strip_crd_schema_and_omits_resources_and_noise() {
+    // crds get the schema and instance surfaces; resources stay hidden.
+    for tab in [Tab::Instances, Tab::Yaml] {
+        let html = render("crds", open_on("crds", tab), InspectorData::default());
+        assert!(
+            !html.contains("data-tab=\"resources\""),
+            "crds offered Resources: {html}"
+        );
+        assert!(
+            html.contains("data-tab=\"schema\""),
+            "crds missing Schema: {html}"
+        );
+        assert!(
+            html.contains("insp-tab-schema") && !html.contains("insp-tab-resources"),
+            "crds tab ids drifted: {html}"
+        );
     }
 
     let html = render(

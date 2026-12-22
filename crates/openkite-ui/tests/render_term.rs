@@ -9,7 +9,6 @@ use openkite_ui::logs::{DockAction, DockTab, LogDock};
 use openkite_ui::logs_view::Dock;
 use openkite_ui::term::{TermAction, TermKind, TermLine, TermOutcome, TermPane};
 use openkite_ui::term_view::TerminalPane;
-use openkite_ui::terminal::TerminalSession;
 use openkite_ui::HostCapabilities;
 
 // ---- harness
@@ -42,8 +41,7 @@ fn PaneHarness(props: PaneProps) -> Element {
     rsx! { TerminalPane { pane: props.pane.clone(), on_action } }
 }
 
-/// Renders the pane component itself: the dock's terminal tab no longer mounts it, because a
-/// real shell session replaced the console, but a host that still runs `/api/term` renders this.
+/// Renders the pane component itself, which the dock's terminal tab mounts.
 fn render_pane(pane: TermPane) -> String {
     let mut dom = VirtualDom::new_with_props(PaneHarness, PaneProps { pane });
     dom.rebuild_in_place();
@@ -130,35 +128,13 @@ fn the_terminal_tab_opens_the_dock_and_renders_the_pane() {
     let html = render_dock(dock);
     assert!(html.contains("data-tab=\"term\""), "{html}");
     assert!(
-        !html.contains("class=\"term-prompt\""),
-        "the tab must not mount the retired console prompt: {html}"
+        html.contains("class=\"term-prompt\""),
+        "the terminal tab mounts the one-shot command prompt: {html}"
     );
     assert!(
-        html.contains("data-testid=\"term-idle\""),
-        "with no session yet the tab says what it is doing: {html}"
+        html.contains("data-testid=\"term-pane\""),
+        "the terminal tab renders its pane: {html}"
     );
-}
-
-#[test]
-fn a_live_session_renders_what_the_pty_said_and_nothing_else() {
-    let mut dock = terminal_dock();
-    dock.start_shell(
-        "openkite-shell-1a2b3c4d",
-        TerminalSession::new("payments", "openkite-shell-1a2b3c4d", 80, 24),
-    );
-    if let Some(session) = dock.shell.as_mut() {
-        session.apply_output("$ kubectl get pods\n");
-        session.apply_output("api-0   Running\n");
-    }
-
-    let html = render_dock(dock);
-    assert!(html.contains("$ kubectl get pods"), "{html}");
-    assert!(html.contains("api-0   Running"), "{html}");
-    assert!(
-        !html.contains("term-prompt"),
-        "no invented prompt advances on top: {html}"
-    );
-    assert!(!html.contains("prod-us-east-1:payments$"), "{html}");
 }
 
 // ---- behaviour, driven through a stubbed engine

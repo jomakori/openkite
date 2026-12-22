@@ -12,36 +12,7 @@ use openkite_engine::actions::ActionError;
 
 use crate::Live;
 
-/// Body of `POST /api/actions`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ActionRequest {
-    #[serde(default)]
-    pub group: String,
-    pub version: String,
-    pub plural: String,
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// Resource name; for `drain` this is the node the request drains.
-    #[serde(default)]
-    pub name: String,
-    pub verb: String,
-    #[serde(default)]
-    pub typed: Option<String>,
-    /// Optional container image override for `create` on kinds that create containers.
-    #[serde(default)]
-    pub image: Option<String>,
-    /// Replica count for `scale`, or the create-time override for scalable workloads.
-    #[serde(default)]
-    pub replicas: Option<u32>,
-    #[serde(default)]
-    pub propagation: Option<String>,
-    /// Optional manifest for `edit`: YAML (or JSON) the operator saved in the YAML editor.
-    #[serde(default)]
-    pub yaml: Option<String>,
-    /// Optional explicit node cordon state; absent toggles the current state.
-    #[serde(default)]
-    pub unschedulable: Option<bool>,
-}
+pub use crate::action_request::ActionRequest;
 
 /// Why an action did not run, carrying the HTTP status the console sees.
 #[derive(Debug, Clone)]
@@ -68,6 +39,11 @@ impl ActionFailure {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
+    /// The object changed since it was read; the editor must show both versions.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
     /// The apiserver could not be reached or refused for a reason other than access.
     pub fn upstream(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, message)
@@ -90,6 +66,9 @@ impl From<ActionError> for ActionFailure {
         match &error {
             ActionError::Request(kube::Error::Api(response)) if response.code == 403 => {
                 Self::forbidden(error.to_string())
+            }
+            ActionError::Request(kube::Error::Api(response)) if response.code == 409 => {
+                Self::conflict(error.to_string())
             }
             ActionError::Request(_) => Self::upstream(error.to_string()),
             ActionError::ConfirmationMismatch { .. }

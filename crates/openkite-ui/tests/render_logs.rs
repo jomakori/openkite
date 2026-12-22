@@ -2,9 +2,12 @@
 
 use dioxus::prelude::*;
 use openkite_ui::logs::{
-    DockAction, Level, LogDock, LogPane, PodChoice, FRAME_BUDGET_BYTES, PANE_CAPACITY,
+    DockAction, DockTabRef, Level, LogDock, LogPane, PodChoice, FRAME_BUDGET_BYTES, PANE_CAPACITY,
 };
-use openkite_ui::logs_view::Dock;
+use openkite_ui::logs_view::{
+    add_menu_shell_action, dock_drag_action, dock_keyboard_move, parse_dock_tab_ref, Dock,
+    DOCK_SHORTCUT_SCRIPT, DOCK_TAB_DRAG_SCRIPT,
+};
 use openkite_ui::HostCapabilities;
 
 fn pod(name: &str) -> PodChoice {
@@ -299,6 +302,17 @@ fn render(dock: LogDock) -> String {
     dioxus_ssr::render(&dom)
 }
 
+fn button_html<'a>(html: &'a str, needle: &str) -> &'a str {
+    let start = html
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing {needle}: {html}"));
+    let end = html[start..]
+        .find("</button>")
+        .map(|at| start + at)
+        .unwrap_or(html.len());
+    &html[start..end]
+}
+
 fn running_dock() -> LogDock {
     let mut dock = LogDock::default();
     let mut p = LogPane::new(pod("api-7d9c4f8b6-2xqzt"));
@@ -320,6 +334,8 @@ fn a_collapsed_dock_renders_its_bar_only() {
     assert!(html.contains("data-act=\"toggle\""), "{html}");
     assert!(!html.contains("class=\"dock open\""), "{html}");
     assert!(!html.contains("log-body"), "{html}");
+    assert!(html.contains("class=\"dock-handle\""), "{html}");
+    assert!(!html.contains("handle-badge"), "{html}");
 }
 
 #[test]
@@ -331,8 +347,105 @@ fn the_dock_has_exactly_one_toggle() {
         "two toggles would leave the user guessing which one closes it: {html}"
     );
     assert!(
-        !html.contains("dock-handle"),
-        "the orb handle is gone; the bar toggle is the only control: {html}"
+        html.contains("id=\"dockHandle\""),
+        "the floating handle opens the closed dock: {html}"
+    );
+    assert!(
+        html.contains("title=\"Show logs &amp; terminal (Ctrl+`)\""),
+        "the handle carries its shortcut tooltip: {html}"
+    );
+}
+
+#[test]
+fn dock_handle_badge_counts_extra_tabs_and_hides_on_an_open_dock() {
+    let mut dock = running_dock();
+    dock.panes[0].pinned = true;
+    dock.open_pod(pod("worker-6b8f7d5c4-zz2lt"));
+    assert_eq!(dock.dock_handle_badge(), 2);
+
+    let open = render(dock.clone());
+    assert!(open.contains("aria-pressed=\"true\""), "{open}");
+    assert!(
+        open.contains("aria-label=\"Hide logs and terminal\""),
+        "{open}"
+    );
+    assert!(
+        !open.contains("handle-badge"),
+        "an open dock must not duplicate the tab badge on its handle: {open}"
+    );
+
+    dock.open = false;
+    let closed = render(dock);
+    assert!(closed.contains("aria-pressed=\"false\""), "{closed}");
+    assert!(
+        closed.contains("aria-label=\"Show logs and terminal\""),
+        "{closed}"
+    );
+    assert!(closed.contains("class=\"handle-badge\""), "{closed}");
+    assert!(closed.contains(">2</span>"), "{closed}");
+}
+
+#[test]
+fn dock_shortcut_script_guards_editable_terminal_and_clicks_handle() {
+    let html = render(LogDock::default());
+    assert!(
+        html.contains("id=\"dockHandle\"") || html.contains("id='dockHandle'"),
+        "the shortcut clicks the live handle, which the dock markup carries: {html}"
+    );
+    assert!(
+        html.contains("class=\"dock-handle\""),
+        "the handle identifies the same toggle path as the pointer: {html}"
+    );
+
+    let script = DOCK_SHORTCUT_SCRIPT;
+    assert!(
+        script.contains("window.__okDockShortcut"),
+        "the document listener must install once across re-renders: {script}"
+    );
+    assert!(
+        script.contains("document.getElementById('ok-shell-root')"),
+        "resolve the live hydrated root, not the retired SSR copy: {script}"
+    );
+    assert!(
+        script.contains("input, textarea, select"),
+        "editable fields must own their keys: {script}"
+    );
+    assert!(
+        script.contains("isContentEditable") && script.contains("[contenteditable]"),
+        "contenteditable regions must own their keys: {script}"
+    );
+    assert!(
+        script.contains(".dpane.term")
+            && script.contains("[data-testid=\"term-pane\"]")
+            && script.contains(".term-prompt")
+            && script.contains(".xterm"),
+        "terminal panes must keep the chord: {script}"
+    );
+    assert!(
+        script.contains("root.querySelector('.dock-handle')") && script.contains("handle.click()"),
+        "the shortcut uses the handle's real click path: {script}"
+    );
+    assert!(
+        script.contains("(event.key !== '`' && event.code !== 'Backquote')"),
+        "the chord matches Backquote by key or code: {script}"
+    );
+    assert_eq!(
+        script.matches("preventDefault").count(),
+        1,
+        "preventDefault happens once, only on the guarded path: {script}"
+    );
+    let guard = script
+        .find("terminal(event.target)")
+        .expect("terminal guard precedes preventDefault");
+    let prevent = script
+        .find("event.preventDefault()")
+        .expect("guarded shortcut prevents the default");
+    let click = script
+        .find("handle.click()")
+        .expect("guarded shortcut clicks the handle");
+    assert!(
+        guard < prevent && prevent < click,
+        "guard, then preventDefault, then the real toggle click: {script}"
     );
 }
 
@@ -412,4 +525,397 @@ fn a_search_with_no_hits_says_so_instead_of_showing_a_blank_pane() {
     let html = render(dock);
     assert!(html.contains("No lines match the search."), "{html}");
     assert!(html.contains("0 of 5 lines match"), "{html}");
+}
+
+#[test]
+fn tab_strip_renders_close_pin_temporary_and_number_badges() {
+    let mut dock = LogDock {
+        open: true,
+        ..LogDock::default()
+    };
+    dock.set_choices(vec![pod("api"), pod("worker")]);
+    dock.open_pod(pod("api"));
+    dock.apply(DockAction::NewTerminal);
+    dock.apply(DockAction::Split);
+    dock.apply(DockAction::FocusTab(openkite_ui::logs::DockTabRef::Log(0)));
+    let before_pin = render(dock.clone());
+    assert!(
+        before_pin.contains("dock-tab active focused temporary"),
+        "{before_pin}"
+    );
+    assert!(
+        before_pin.contains("data-act=\"close-tab\""),
+        "{before_pin}"
+    );
+    assert!(before_pin.contains("data-act=\"pin\""), "{before_pin}");
+    assert!(before_pin.contains("tab-badge"), "{before_pin}");
+    assert!(
+        before_pin.contains("aria-label=\"Close tab\""),
+        "{before_pin}"
+    );
+    dock.apply(DockAction::TogglePin);
+    let after_pin = render(dock);
+    assert!(
+        after_pin.contains("class=\"dock-tab active focused\""),
+        "{after_pin}"
+    );
+    assert!(
+        !after_pin.contains("dock-tab active focused temporary"),
+        "{after_pin}"
+    );
+    assert!(after_pin.contains("tab-btn pinned"), "{after_pin}");
+}
+
+#[test]
+fn add_tab_menu_renders_search_grouped_containers_and_new_terminal() {
+    let mut dock = LogDock {
+        open: true,
+        ..LogDock::default()
+    };
+    dock.set_choices(vec![pod("api"), pod("worker")]);
+    dock.apply(DockAction::OpenAddMenu);
+    let html = render(dock);
+    assert!(html.contains("id=\"addTab\""), "{html}");
+    assert!(html.contains("class=\"add-menu\""), "{html}");
+    assert!(html.contains("Search pods"), "{html}");
+    assert!(html.contains("Logs · main"), "{html}");
+    assert!(html.contains("Shell · main"), "{html}");
+    assert!(html.contains("data-container=\"main\""), "{html}");
+    assert!(html.contains("data-add=\"terminal\""), "{html}");
+    assert!(html.contains("New terminal"), "{html}");
+    assert!(html.contains("add-menu-backdrop"), "{html}");
+}
+
+#[test]
+fn add_tab_shell_click_targets_selected_container_and_closes_menu() {
+    let mut dock = LogDock {
+        open: true,
+        ..LogDock::default()
+    };
+    dock.set_choices(vec![pod("api"), pod("worker")]);
+    assert!(dock.apply(DockAction::OpenAddMenu));
+
+    let rows = dock.add_menu_rows();
+    assert_eq!(
+        rows.len(),
+        2,
+        "only real workload rows are offered: {rows:?}"
+    );
+    let row = rows
+        .iter()
+        .find(|row| row.label == "api")
+        .expect("the api pod is a real choice");
+    assert_eq!(row.namespace, "prod");
+    assert_eq!(row.containers, vec!["main", "istio-proxy"]);
+
+    let html = render(dock.clone());
+    assert!(html.contains("class=\"add-menu\""), "{html}");
+    assert!(html.contains("Shell · main"), "{html}");
+    assert!(html.contains("Shell · istio-proxy"), "{html}");
+    assert!(!html.contains("Shell · sidecar"), "{html}");
+
+    let action = add_menu_shell_action(&row.pod_id, row.containers.get(1).map(String::as_str));
+    assert_eq!(
+        action,
+        DockAction::OpenShellIn {
+            pod_id: "pod/prod/api".to_string(),
+            container: "istio-proxy".to_string(),
+        }
+    );
+    assert_eq!(
+        add_menu_shell_action(&row.pod_id, None),
+        DockAction::OpenShell("pod/prod/api".to_string()),
+        "the containerless row stays a pod-default shell"
+    );
+
+    assert!(dock.apply(action));
+    assert!(dock.apply(DockAction::CloseAddMenu));
+    assert!(!dock.add_menu.open, "the menu closes after picking a shell");
+
+    let (choice, container) = dock
+        .active_terminal_choice()
+        .expect("the picked shell is the active pod-bound terminal");
+    assert_eq!(choice.id, "pod/prod/api");
+    assert_eq!(choice.namespace, "prod");
+    assert_eq!(container.as_deref(), Some("istio-proxy"));
+    assert_eq!(dock.extra_terms.len(), 1);
+    assert_eq!(dock.extra_terms[0].label, "sh · api · istio-proxy");
+    assert_eq!(
+        dock.extra_terms[0].container.as_deref(),
+        Some("istio-proxy")
+    );
+}
+
+#[test]
+fn split_panes_render_per_pane_close_and_swap_controls() {
+    let mut dock = running_dock();
+    dock.apply(DockAction::Split);
+    let html = render(dock);
+    assert!(html.contains("data-act=\"swap\""), "{html}");
+    assert!(html.contains("data-act=\"close-pane\""), "{html}");
+    assert!(html.contains("aria-label=\"Close pane\""), "{html}");
+    assert_eq!(html.matches("data-act=\"close-pane\"").count(), 2, "{html}");
+}
+
+#[test]
+fn log_tools_render_previous_next_hit_and_highlight_state() {
+    let mut dock = running_dock();
+    let off = render(dock.clone());
+    assert!(off.contains("data-k=\"previous\""), "{off}");
+    assert!(off.contains("data-k=\"next\""), "{off}");
+    assert!(off.contains("aria-label=\"Previous search hit\""), "{off}");
+    assert!(off.contains("aria-label=\"Next search hit\""), "{off}");
+    let hl = button_html(&off, "data-k=\"hl\"");
+    assert!(hl.contains("aria-pressed=\"false\""), "{hl}");
+    assert!(!off.contains("hl-mode"), "{off}");
+
+    let seq = dock.panes[0].lines[1].seq;
+    dock.panes[0].filter = "slow".to_string();
+    dock.panes[0].highlight_mode = true;
+    assert!(dock.apply(DockAction::PreviousHit));
+    assert!(dock.panes[0].toggle_highlight(seq));
+    let on = render(dock);
+    let hl = button_html(&on, "data-k=\"hl\"");
+    assert!(hl.contains("aria-pressed=\"true\""), "{hl}");
+    assert!(on.contains("log-body hl-mode"), "{on}");
+    assert!(on.contains("log-line hit hl"), "{on}");
+}
+
+#[test]
+fn log_search_matches_render_as_mark_and_escape_markup() {
+    let mut dock = LogDock::default();
+    let mut p = LogPane::new(pod("api"));
+    p.ingest(&["10:24:00.000 INFO <img src=x onerror=alert(1)> alpha & beta".to_string()]);
+    p.filter = "alpha".to_string();
+    dock.panes.push(p);
+    dock.open = true;
+    let html = render(dock);
+    assert!(
+        html.contains("&lt;img src=x onerror=alert(1)&gt; <mark>alpha</mark> &amp; beta"),
+        "{html}"
+    );
+    assert!(!html.contains("<img"), "raw markup leaked: {html}");
+    assert_eq!(html.matches("<mark>alpha</mark>").count(), 1, "{html}");
+}
+
+#[test]
+fn drag_bridge_maps_reorders_and_pane_drops_to_model_actions() {
+    // Dropping before index 2 in [0, 1, 2] lands after index 0: final index 1.
+    assert_eq!(
+        dock_drag_action("reorder:0:2:0", 3),
+        Some(DockAction::MoveTab { from: 0, to: 1 })
+    );
+    // Dropping the last tab after index 0 in [0, 1, 2] lands at final index 1.
+    assert_eq!(
+        dock_drag_action("reorder:2:0:1", 3),
+        Some(DockAction::MoveTab { from: 2, to: 1 })
+    );
+    assert_eq!(
+        dock_drag_action("reorder:1:2:1", 3),
+        Some(DockAction::MoveTab { from: 1, to: 2 })
+    );
+    assert_eq!(
+        dock_drag_action("pane:Log(0):1", 2),
+        Some(DockAction::DropTabOnPane {
+            tab: DockTabRef::Log(0),
+            zone: 1,
+        })
+    );
+    assert_eq!(
+        dock_drag_action("pane:Terminal(2):0", 2),
+        Some(DockAction::DropTabOnPane {
+            tab: DockTabRef::Terminal(2),
+            zone: 0,
+        })
+    );
+    for bad in [
+        "reorder:0:0:1",
+        "reorder:0:3:0",
+        "reorder:0:2:2",
+        "reorder:x:2:0",
+        "reorder:0:2",
+        "reorder:0:2:0:extra",
+        "reorder:3:2:0",
+        "pane:Log(0):2",
+        "pane:Log(0)",
+        "pane:Log(x):0",
+        "pane:Watch(0):1",
+        "pane:Log(0):0:extra",
+        "pane::1",
+        "unknown:0:1",
+        "",
+    ] {
+        assert_eq!(dock_drag_action(bad, 3), None, "{bad}");
+    }
+}
+
+#[test]
+fn drag_tab_ref_tokens_only_accept_known_numeric_refs() {
+    assert_eq!(parse_dock_tab_ref("Log(0)"), Some(DockTabRef::Log(0)));
+    assert_eq!(parse_dock_tab_ref("Log(12)"), Some(DockTabRef::Log(12)));
+    assert_eq!(
+        parse_dock_tab_ref("Terminal(0)"),
+        Some(DockTabRef::Terminal(0))
+    );
+    assert_eq!(
+        parse_dock_tab_ref("Terminal(7)"),
+        Some(DockTabRef::Terminal(7))
+    );
+    for bad in [
+        "Log()",
+        "Log(x)",
+        "Log(0",
+        "Log(0))",
+        "log(0)",
+        "Terminal",
+        "Terminal(-1)",
+        "Terminal(2)x",
+        "Pod(0)",
+        "",
+    ] {
+        assert_eq!(parse_dock_tab_ref(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn keyboard_tab_reorder_accepts_only_shift_arrow_left_and_right() {
+    assert_eq!(dock_keyboard_move(Key::ArrowLeft, true, 1, 3), Some(0));
+    assert_eq!(dock_keyboard_move(Key::ArrowRight, true, 1, 3), Some(2));
+    assert_eq!(dock_keyboard_move(Key::ArrowLeft, false, 1, 3), None);
+    assert_eq!(dock_keyboard_move(Key::ArrowRight, false, 1, 3), None);
+    assert_eq!(dock_keyboard_move(Key::ArrowDown, true, 1, 3), None);
+    assert_eq!(dock_keyboard_move(Key::ArrowUp, true, 1, 3), None);
+    assert_eq!(dock_keyboard_move(Key::Home, true, 1, 3), None);
+    assert_eq!(dock_keyboard_move(Key::ArrowLeft, true, 0, 3), None);
+    assert_eq!(dock_keyboard_move(Key::ArrowRight, true, 2, 3), None);
+    assert_eq!(dock_keyboard_move(Key::ArrowLeft, true, 0, 1), None);
+}
+
+#[test]
+fn dock_render_exposes_tab_drag_bridge_stage_and_pane_refs() {
+    let mut dock = running_dock();
+    assert!(dock.apply(DockAction::Split));
+    let html = render(dock);
+    assert!(html.contains("class=\"dock-stage\""), "{html}");
+    assert!(html.contains("id=\"dockDragBridge\""), "{html}");
+    assert!(html.contains("class=\"dock-drag-bridge\""), "{html}");
+    assert!(html.contains("type=\"hidden\""), "{html}");
+    assert!(html.contains("data-tab-drag-bridge=\"true\""), "{html}");
+    assert!(html.contains("data-tab-ref=\"Log(0)\""), "{html}");
+    assert!(html.contains("data-tab-ref=\"Log(1)\""), "{html}");
+    assert!(html.contains("data-pane-ref=\"Log(0)\""), "{html}");
+    assert!(html.contains("data-pane-ref=\"Log(1)\""), "{html}");
+}
+
+#[test]
+fn tab_drag_script_has_threshold_capture_ghost_hints_and_cleanup() {
+    let script = DOCK_TAB_DRAG_SCRIPT;
+    for needle in [
+        "window.__okDockTabDrag",
+        "setPointerCapture",
+        "releasePointerCapture",
+        ".tab-main",
+        "event.target.closest('button') !== main",
+        "moved < 6",
+        "moved > 10",
+        "300",
+        "pointercancel",
+        "lostpointercapture",
+        "pointerleave",
+        "event.key === 'Escape'",
+        "pointermove",
+        "pointerup",
+        "tab-ghost",
+        "data-tab-drag-ghost",
+        "drop-before",
+        "drop-after",
+        "drop-hint",
+        "data-drop-hint",
+        "dataset.zone",
+        "dataset.mode",
+        "tab-dragging",
+        "classList.add('dragging')",
+        "dockDragBridge",
+        "dispatchEvent(new Event('input'",
+        "'reorder:'",
+        "'pane:'",
+        "dataset.tabRef",
+        "dataset.paneRef",
+    ] {
+        assert!(script.contains(needle), "missing {needle}");
+    }
+    assert!(
+        script.contains("if (drag.type === 'touch')"),
+        "touch long-press path missing"
+    );
+    assert!(
+        script.contains("const suppressClick") && script.contains("setTimeout"),
+        "post-drag click suppression missing"
+    );
+}
+
+#[test]
+fn log_toolbar_renders_download_control() {
+    let html = render(running_dock());
+    let download = button_html(&html, "data-k=\"dl\"");
+    assert!(
+        download.contains("aria-label=\"Download logs\""),
+        "{download}"
+    );
+    assert!(
+        download.contains("title=\"Download buffered log text\""),
+        "{download}"
+    );
+    assert!(download.contains("Download"), "{download}");
+}
+
+#[test]
+fn generated_console_css_styles_dock_handle_badge_swap_open_and_motion() {
+    let css = include_str!("../assets/console.css");
+    for needle in [
+        ".dock-handle{position:fixed;right:20px;bottom:12px;z-index:54;",
+        ".dock-handle:hover{",
+        ".dock-handle:focus-visible{outline:2px solid var(--accent);outline-offset:3px}",
+        "body.dock-open .dock-handle{bottom:calc(var(--dock-h) + 24px)}",
+        ".dock-handle .ic .icon{width:18px;height:18px;",
+        ".dock-handle .ic-dock{display:inline-flex}",
+        ".dock-handle .ic-down{display:none}",
+        ".dock-handle[aria-pressed=\"true\"] .ic-dock{display:none}",
+        ".dock-handle[aria-pressed=\"true\"] .ic-down{display:inline-flex}",
+        ".handle-badge{position:absolute;top:-4px;right:-4px;",
+        ".dock-handle[aria-pressed=\"true\"] .handle-badge{display:none}",
+        "body.dock-open .dock-handle{bottom:calc(74px + var(--dock-h) + 16px)}",
+        ".dock-handle{display:none}",
+        "@media (prefers-reduced-motion:reduce){ .dock-handle,.drop-hint{transition:none} }",
+        "#dockDragBridge,.dock-drag-bridge{display:none !important}",
+    ] {
+        assert!(css.contains(needle), "missing CSS rule: {needle}");
+    }
+}
+
+#[test]
+fn generated_console_css_styles_add_menu_markup_classes_and_backdrop() {
+    let css = include_str!("../assets/console.css");
+    for needle in [
+        ".add-menu-backdrop{position:fixed;inset:0;z-index:129;background:transparent}",
+        ".add-menu{position:fixed;right:12px;bottom:64px;z-index:130;",
+        ".am-search{display:flex;align-items:center;gap:6px;",
+        ".am-mode{flex:0 0 auto;min-height:36px;",
+        ".am-group{padding:8px 8px 3px;",
+        ".am-pod{display:flex;align-items:center;gap:4px;",
+        ".am-pod.selected{background:color-mix(in oklab,var(--accent) 13%, var(--mix))}",
+        ".am-pod .am-row{width:auto;flex:0 0 auto;",
+    ] {
+        assert!(css.contains(needle), "missing add-menu CSS rule: {needle}");
+    }
+}
+
+#[test]
+fn mobile_console_dock_trigger_remains_in_shell() {
+    let shell = include_str!("../src/shell.rs");
+    assert!(shell.contains("\"data-action\": \"dock-tab\""), "{shell}");
+    assert!(
+        shell.contains("Console"),
+        "mobile Console tab label missing"
+    );
 }

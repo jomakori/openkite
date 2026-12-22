@@ -414,6 +414,38 @@ impl Actions {
         Ok(plan)
     }
 
+    /// Server-side applies an edited manifest through the update permission.
+    pub async fn apply_manifest(
+        &self,
+        resource: &kube::api::ApiResource,
+        namespace: Option<&str>,
+        name: &str,
+        manifest: &str,
+        dry_run: bool,
+    ) -> Result<DynamicObject, ActionError> {
+        if name.trim().is_empty() {
+            return Err(ActionError::MissingName);
+        }
+        let body: DynamicObject = serde_yaml_ng::from_str(manifest)
+            .map_err(|error| ActionError::Malformed(format!("manifest YAML: {error}")))?;
+        if body.metadata.name.as_deref() != Some(name) {
+            return Err(ActionError::Malformed(format!(
+                "manifest metadata.name must match '{name}'"
+            )));
+        }
+        let api: Api<DynamicObject> = match namespace {
+            Some(namespace) => Api::namespaced_with(self.client.clone(), namespace, resource),
+            None => Api::all_with(self.client.clone(), resource),
+        };
+        let params = PatchParams {
+            dry_run,
+            field_manager: Some("openkite".to_owned()),
+            ..PatchParams::default()
+        };
+        let applied = api.patch(name, &params, &Patch::Apply(&body)).await?;
+        Ok(applied)
+    }
+
     /// Evicts one pod through the `eviction` subresource.
     async fn evict(&self, namespace: &str, name: &str, grace: Duration) -> Result<(), ActionError> {
         let api: Api<DynamicObject> = Api::namespaced_with(

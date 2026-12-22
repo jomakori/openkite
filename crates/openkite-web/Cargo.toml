@@ -37,6 +37,7 @@ dioxus.workspace = true
 openkite-ui = { path = "../openkite-ui", version = "0.1.0", features = ["web"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 
 # Server-only: the axum server, the live cluster adapter and the fixture apiserver
 # never build for wasm32 (mio/tokio have no net support on that target), so every
@@ -55,7 +56,6 @@ openkite-engine = { path = "../openkite-engine", version = "0.1.0" }
 openkite-engine-testkit = { path = "../openkite-engine-testkit", version = "0.1.0", optional = true }
 reqwest.workspace = true
 ring.workspace = true
-serde_yaml_ng.workspace = true
 tokio.workspace = true
 time.workspace = true
 tracing.workspace = true
