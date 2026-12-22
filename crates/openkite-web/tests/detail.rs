@@ -86,16 +86,49 @@ async fn detail_returns_the_pods_containers_manifest_and_events() {
 }
 
 #[tokio::test]
-async fn detail_without_a_metrics_source_says_so_instead_of_failing() {
+async fn detail_reports_seeded_pod_usage_against_requests() {
     let (_apiserver, live) = live_with_access(&[("get", "", "pods"), ("list", "", "events")]).await;
     let (status, body) = post_detail(live, cache_pod()).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    // The fixture cluster has no metrics.k8s.io, so usage is absent and the panel is told
-    // why rather than left to invent a number.
+    let metrics = body["detail"]["metrics"]["cards"]
+        .as_array()
+        .expect("pod metrics cards");
+    assert_eq!(metrics.len(), 2, "{metrics:?}");
+    assert_eq!(metrics[0]["label"], "CPU");
+    assert_eq!(metrics[0]["value"], "310m / 250m");
+    assert_eq!(metrics[0]["pct"].as_u64(), Some(100));
+    assert!(
+        !metrics[0]["samples"]
+            .as_array()
+            .expect("cpu samples")
+            .is_empty(),
+        "the just-measured reading is in the series"
+    );
+    assert_eq!(metrics[1]["label"], "Memory");
+    assert_eq!(metrics[1]["value"], "420Mi / 256Mi");
+    assert_eq!(metrics[1]["pct"].as_u64(), Some(100));
+    assert!(
+        body["detail"]["note"].is_null(),
+        "a pod with a reading needs no note: {body}"
+    );
+}
+
+#[tokio::test]
+async fn detail_for_a_pod_without_a_sample_says_only_running_pods_report() {
+    let (_apiserver, live) = live_with_access(&[("get", "", "pods"), ("list", "", "events")]).await;
+    let (status, body) = post_detail(
+        live,
+        json!({ "group": "", "kind": "pods", "namespace": demo::NAMESPACE, "name": "frontend-8c4d-pqrst" }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The metrics API is served, but a Pending pod has no reading to return. That is a
+    // different answer from "this cluster has no metrics source".
     assert!(body["detail"]["metrics"].is_null(), "{body}");
     let note = body["detail"]["note"].as_str().expect("note");
-    assert!(note.contains("metrics"), "{note}");
+    assert!(note.contains("only reports running pods"), "{note}");
 }
 
 #[tokio::test]

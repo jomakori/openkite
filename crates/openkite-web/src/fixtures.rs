@@ -84,6 +84,8 @@ async fn apiserver() -> &'static FakeApiserver {
                         ("argoproj.io", "appprojects"),
                         ("apiextensions.k8s.io", "customresourcedefinitions"),
                         (demo::GADGET_GROUP, demo::GADGET_PLURAL),
+                        (demo::METRICS_GROUP, "pods"),
+                        (demo::METRICS_GROUP, "nodes"),
                     ] {
                         for verb in ["list", "get", "watch"] {
                             server.allow_access(verb, group, resource, None);
