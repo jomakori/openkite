@@ -174,8 +174,10 @@ fn overview_panel(data: &InspectorData, on_goto: EventHandler<String>) -> Elemen
                             span { "{card.label}" }
                             span { class: "mono", "{card.value}" }
                         }
-                        div { class: "meter-track",
-                            span { class: "meter-fill", style: "width:{card.pct.min(100)}%" }
+                        if let Some(pct) = card.pct {
+                            div { class: "meter-track",
+                                span { class: "meter-fill", style: "width:{pct.min(100)}%" }
+                            }
                         }
                     }
                 }
@@ -1072,7 +1074,7 @@ mod tests {
         MetricCard {
             label: label.to_string(),
             value: value.to_string(),
-            pct: samples.last().copied().unwrap_or(0),
+            pct: samples.last().copied(),
             samples: samples.to_vec(),
             reported: 1,
             wanted: 1,
@@ -1233,5 +1235,18 @@ mod tests {
         assert!(html.contains(">Usage<"), "{html}");
         assert_eq!(html.matches("class=\"meter\"").count(), 2, "{html}");
         assert!(html.contains("width:20%"), "{html}");
+    }
+
+    #[test]
+    fn a_card_without_a_request_draws_no_meter_track() {
+        let mut no_request = card("CPU", "180m of no request", &[]);
+        no_request.pct = None;
+        let html = render_overview(vec![no_request]);
+        assert!(html.contains("class=\"meter\""), "{html}");
+        assert!(
+            !html.contains("meter-track"),
+            "a missing request omits the meter: {html}"
+        );
+        assert!(!html.contains("width:0%"), "{html}");
     }
 }

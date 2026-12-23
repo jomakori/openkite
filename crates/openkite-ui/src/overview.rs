@@ -820,8 +820,8 @@ impl OverviewData {
         rows
     }
 
-    /// Recomputes namespace-aware cards from the full cluster rows. Capacity,
-    /// nodes and cluster metric windows stay cluster-wide, matching the mockup.
+    /// Recomputes namespace-aware cards from the full cluster rows. Capacity and
+    /// nodes stay cluster-wide, matching the mockup.
     pub fn scoped(&self, selected: &[String]) -> Self {
         if selected.is_empty() {
             return self.clone();
@@ -890,49 +890,25 @@ impl OverviewData {
             .filter(|(namespace, _)| wanted(namespace))
             .cloned()
             .collect();
-        if !self.namespace_metrics.is_empty() {
-            let chosen: Vec<&crate::metrics::MetricsView> = self
-                .namespace_metrics
-                .iter()
-                .filter(|(namespace, _)| wanted(namespace))
-                .map(|(_, metrics)| metrics)
-                .collect();
-            let mut merged = self.metrics.clone();
-            merged.cpu = sum_series(chosen.iter().map(|metrics| &metrics.cpu));
-            merged.mem = sum_series(chosen.iter().map(|metrics| &metrics.mem));
-            merged.net = sum_series(chosen.iter().map(|metrics| &metrics.net));
-            merged.disk = sum_series(chosen.iter().map(|metrics| &metrics.disk));
-            scoped.metrics = merged;
+        let chosen: Vec<&crate::metrics::MetricsView> = self
+            .namespace_metrics
+            .iter()
+            .filter(|(namespace, _)| wanted(namespace))
+            .map(|(_, metrics)| metrics)
+            .collect();
+        let mut merged = self.metrics.clone();
+        merged.ranges.clear();
+        if let [only] = chosen.as_slice() {
+            merged.ranges = only.ranges.clone();
         }
+        // Each namespace series is a share of its own request total; percentages
+        // cannot be added, so a multi-namespace selection shows no chart rather
+        // than an invented weighted aggregate.
+        scoped.metrics = merged;
         scoped.counts = self.counts.clone();
         scoped.counts.insert("pods".to_owned(), scoped.pods_total);
         scoped
     }
-}
-
-/// Point-wise sum of aligned series tails, clamped to a percentage. The series
-/// are shares of the same cluster allocatable, so adding selected namespaces
-/// gives the selected share without inventing samples.
-fn sum_series<'a>(
-    series: impl Iterator<Item = &'a crate::metrics::Series>,
-) -> crate::metrics::Series {
-    let lines: Vec<&crate::metrics::Series> = series.filter(|line| !line.is_empty()).collect();
-    let longest = lines.iter().map(|line| line.len()).max().unwrap_or(0);
-    let mut out = crate::metrics::Series::default();
-    for index in 0..longest {
-        let total: u32 = lines
-            .iter()
-            .filter_map(|line| {
-                let skip = longest - line.len();
-                line.samples()
-                    .get(index.checked_sub(skip)?)
-                    .copied()
-                    .map(u32::from)
-            })
-            .sum();
-        out.push(total.min(100) as u8);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1077,38 +1053,49 @@ mod tests {
     #[allow(clippy::field_reassign_with_default)]
     fn scoped_usage_recomputes_from_selected_namespaces_only() {
         let mut data = OverviewData::default();
-        data.metrics = crate::metrics::MetricsView {
+        let mut metrics = crate::metrics::MetricsView {
             source: crate::metrics::MetricSource::MetricsServer,
-            cpu: crate::metrics::Series::with_samples([10u8, 20]),
-            mem: crate::metrics::Series::with_samples([30u8, 40]),
             ..Default::default()
         };
-        data.namespace_metrics = vec![
-            (
-                "prod".to_owned(),
-                crate::metrics::MetricsView {
-                    source: crate::metrics::MetricSource::MetricsServer,
-                    cpu: crate::metrics::Series::with_samples([4u8, 8]),
-                    mem: crate::metrics::Series::with_samples([10u8, 15]),
-                    ..Default::default()
-                },
-            ),
-            (
-                "staging".to_owned(),
-                crate::metrics::MetricsView {
-                    source: crate::metrics::MetricSource::MetricsServer,
-                    cpu: crate::metrics::Series::with_samples([3u8]),
-                    mem: crate::metrics::Series::with_samples([5u8]),
-                    ..Default::default()
-                },
-            ),
-        ];
+        metrics.offer("1h", "cpu", 10);
+        metrics.offer("1h", "cpu", 20);
+        metrics.offer("1h", "mem", 30);
+        metrics.offer("1h", "mem", 40);
+        data.metrics = metrics;
+        let mut prod = crate::metrics::MetricsView {
+            source: crate::metrics::MetricSource::MetricsServer,
+            ..Default::default()
+        };
+        prod.offer("1h", "cpu", 4);
+        prod.offer("1h", "cpu", 8);
+        prod.offer("1h", "mem", 10);
+        prod.offer("1h", "mem", 15);
+        let mut staging = crate::metrics::MetricsView {
+            source: crate::metrics::MetricSource::MetricsServer,
+            ..Default::default()
+        };
+        staging.offer("1h", "cpu", 3);
+        staging.offer("1h", "mem", 5);
+        data.namespace_metrics = vec![("prod".to_owned(), prod), ("staging".to_owned(), staging)];
         let scoped = data.scoped(&["prod".to_owned(), "staging".to_owned()]);
-        assert_eq!(scoped.metrics.cpu.samples(), &[4, 11]);
-        assert_eq!(scoped.metrics.mem.samples(), &[10, 20]);
+        assert!(
+            scoped.metrics.series("1h", "cpu").is_none(),
+            "per-namespace request shares cannot be summed into a selection"
+        );
         let only_prod = data.scoped(&["prod".to_owned()]);
-        assert_eq!(only_prod.metrics.cpu.samples(), &[4, 8]);
-        assert_eq!(only_prod.metrics.mem.samples(), &[10, 15]);
+        assert_eq!(
+            only_prod.metrics.series("1h", "cpu").unwrap().samples(),
+            &[4, 8]
+        );
+        assert_eq!(
+            only_prod.metrics.series("1h", "mem").unwrap().samples(),
+            &[10, 15]
+        );
+        let missing = data.scoped(&["missing".to_owned()]);
+        assert!(
+            missing.metrics.series("1h", "cpu").is_none(),
+            "a namespace with no chart data must not show the cluster chart"
+        );
     }
 
     #[test]

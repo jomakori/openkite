@@ -23,6 +23,10 @@ pub fn requested() -> bool {
 /// the port every client built against it points at.
 static APISERVER: OnceCell<FakeApiserver> = OnceCell::const_new();
 
+/// One-time fixture history bootstrap: seed history, then keep appending through the
+/// same sampler the cluster path uses so every chart window stays live.
+static DEMO_HISTORY: OnceCell<()> = OnceCell::const_new();
+
 /// A handle to a dedicated, never-torn-down Tokio runtime that the apiserver's listener
 /// task runs on. `#[tokio::test]` gives each test its own runtime that is dropped
 /// (aborting every task spawned on it) the moment that test function returns; since
@@ -109,7 +113,19 @@ pub async fn connect() -> Live {
         namespace = demo::NAMESPACE,
         "serving fixture data"
     );
-    Live::from_engine(Engine::from_client(apiserver.client(), CONTEXT))
+    let live = Live::from_engine(Engine::from_client(apiserver.client(), CONTEXT));
+    if let Some(client) = live.client() {
+        // Seed once and keep sampling on the background runtime: the sampler must
+        // outlive whichever test runtime happened to connect first, matching the
+        // apiserver's own lifetime.
+        DEMO_HISTORY
+            .get_or_init(|| async move {
+                crate::live::seed_demo_history(client.clone()).await;
+                drop(background_runtime().spawn(crate::live::sample_pod_metrics(client)));
+            })
+            .await;
+    }
+    live
 }
 
 /// The shared fixture apiserver's base URL. Exposed so tests can confirm that every

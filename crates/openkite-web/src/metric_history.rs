@@ -51,6 +51,16 @@ impl MetricKey {
             label: label.to_owned(),
         }
     }
+
+    /// Aggregate cluster usage as a share of node allocatable.
+    pub fn cluster(label: &str) -> Self {
+        MetricKey::object("cluster", None, "summary", label)
+    }
+
+    /// Aggregate namespace usage as a share of active pod requests.
+    pub fn namespace_summary(namespace: &str, label: &str) -> Self {
+        MetricKey::object("namespaces", Some(namespace), "summary", label)
+    }
 }
 
 #[derive(Debug)]
@@ -223,16 +233,19 @@ pub fn series(key: &MetricKey, range: Range, now: i64) -> Vec<u8> {
 }
 
 /// The process-wide series for `key` in `range` plus its mean percentage when the
-/// stored history covers enough of the window to stand for it.
+/// stored history covers enough of the window to stand for it. A window without that
+/// coverage yields no samples, so a partial run cannot be drawn as the full range.
 pub fn window(key: &MetricKey, range: Range, now: i64) -> (Option<u8>, Vec<u8>) {
     let history = history();
     let samples = history.in_range(key, range, now);
-    let aggregate = aggregate_of(&samples, range, now);
+    let Some(aggregate) = aggregate_of(&samples, range, now) else {
+        return (None, Vec::new());
+    };
     let series = downsample(samples)
         .into_iter()
         .map(|sample| sample.pct)
         .collect();
-    (aggregate, series)
+    (Some(aggregate), series)
 }
 
 #[cfg(test)]

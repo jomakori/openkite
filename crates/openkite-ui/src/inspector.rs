@@ -462,9 +462,10 @@ pub struct MetricCard {
     pub label: String,
     #[serde(default)]
     pub value: String,
-    /// Usage as a share of the reserved request, clamped to 100 when drawn.
+    /// Usage as a share of the reserved request, clamped to 100 when drawn; `None` when
+    /// nothing was requested to measure against.
     #[serde(default)]
-    pub pct: u8,
+    pub pct: Option<u8>,
     /// Readings inside the requested window, oldest first.
     #[serde(default)]
     pub samples: Vec<u8>,
@@ -913,7 +914,7 @@ mod tests {
         let whole = MetricCard {
             label: "CPU".into(),
             value: "12m/40m".into(),
-            pct: 30,
+            pct: Some(30),
             samples: vec![20, 26, 30],
             reported: 3,
             wanted: 3,

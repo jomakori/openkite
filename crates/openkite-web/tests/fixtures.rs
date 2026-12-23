@@ -48,17 +48,23 @@ async fn overview_counts_the_seeded_cluster() {
         "metrics-server",
         "seeded NodeMetrics must answer the overview usage source"
     );
-    // The shared fixture server keeps one feed per card, so earlier requests in this
-    // process may already have appended the same seeded reading; check the latest.
     assert_eq!(
-        data.metrics.cpu.samples().last(),
+        data.metrics
+            .series("1h", "cpu")
+            .and_then(|s| s.samples().last()),
         Some(&32),
         "cluster CPU share"
     );
     assert_eq!(
-        data.metrics.mem.samples().last(),
+        data.metrics
+            .series("1h", "mem")
+            .and_then(|s| s.samples().last()),
         Some(&29),
         "cluster memory share"
+    );
+    assert!(
+        data.metrics.series("24h", "cpu").is_some(),
+        "seeded history covers every selectable range"
     );
 
     // The fixture apiserver serves metrics.k8s.io, so no chart card is left claiming

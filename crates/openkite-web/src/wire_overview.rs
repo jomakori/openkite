@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use openkite_ui::metrics::{MetricSource, MetricsView, Series, Threshold};
+use openkite_ui::metrics::{MetricSource, MetricWindow, MetricsView, Series, Threshold};
 use openkite_ui::overview::{
     Attention, CapacityGauge, EventRow, Group, Lane, NodeRow, OverviewData, OverviewLayout,
     ProblemRow, Size, WidgetId,
@@ -513,19 +513,51 @@ impl From<ThresholdWire> for Threshold {
     }
 }
 
-/// Serializable mirror of [`MetricsView`]. `Series` keeps its sample cap private, so
+/// Serializable mirror of [`MetricWindow`]. `Series` keeps its sample cap private, so
 /// the wire form carries only the samples (oldest first); rebuilding goes through
 /// [`Series::with_samples`], which re-applies the crate's own default cap.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default)]
-pub struct MetricsViewWire {
-    pub source: MetricSourceWire,
-    pub threshold: ThresholdWire,
+pub struct MetricWindowWire {
+    #[serde(default)]
     pub cpu: Vec<u8>,
+    #[serde(default)]
     pub mem: Vec<u8>,
     #[serde(default)]
     pub net: Vec<u8>,
     #[serde(default)]
     pub disk: Vec<u8>,
+}
+
+impl From<&MetricWindow> for MetricWindowWire {
+    fn from(window: &MetricWindow) -> Self {
+        MetricWindowWire {
+            cpu: window.cpu.samples().to_vec(),
+            mem: window.mem.samples().to_vec(),
+            net: window.net.samples().to_vec(),
+            disk: window.disk.samples().to_vec(),
+        }
+    }
+}
+
+impl From<MetricWindowWire> for MetricWindow {
+    fn from(wire: MetricWindowWire) -> Self {
+        MetricWindow {
+            cpu: Series::with_samples(wire.cpu),
+            mem: Series::with_samples(wire.mem),
+            net: Series::with_samples(wire.net),
+            disk: Series::with_samples(wire.disk),
+        }
+    }
+}
+
+/// Serializable mirror of [`MetricsView`]: the source, threshold and one sample window
+/// per selectable range id (`1h`, `6h`, `24h`).
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct MetricsViewWire {
+    pub source: MetricSourceWire,
+    pub threshold: ThresholdWire,
+    #[serde(default)]
+    pub ranges: BTreeMap<String, MetricWindowWire>,
 }
 
 impl Default for ThresholdWire {
@@ -539,10 +571,11 @@ impl From<&MetricsView> for MetricsViewWire {
         MetricsViewWire {
             source: view.source.into(),
             threshold: view.threshold.into(),
-            cpu: view.cpu.samples().to_vec(),
-            mem: view.mem.samples().to_vec(),
-            net: view.net.samples().to_vec(),
-            disk: view.disk.samples().to_vec(),
+            ranges: view
+                .ranges
+                .iter()
+                .map(|(range, window)| (range.clone(), MetricWindowWire::from(window)))
+                .collect(),
         }
     }
 }
@@ -552,10 +585,11 @@ impl From<MetricsViewWire> for MetricsView {
         MetricsView {
             source: wire.source.into(),
             threshold: wire.threshold.into(),
-            cpu: Series::with_samples(wire.cpu),
-            mem: Series::with_samples(wire.mem),
-            net: Series::with_samples(wire.net),
-            disk: Series::with_samples(wire.disk),
+            ranges: wire
+                .ranges
+                .into_iter()
+                .map(|(range, window)| (range, MetricWindow::from(window)))
+                .collect(),
         }
     }
 }
@@ -801,18 +835,31 @@ mod tests {
                 pct: 52,
                 tone: "warn",
             }],
-            metrics: MetricsView {
-                source: MetricSource::MetricsServer,
-                threshold: Threshold::new(70, 85),
-                cpu: Series::with_samples([10u8, 20, 30]),
-                mem: Series::with_samples([40u8, 50, 60]),
-                net: Series::with_samples([5u8, 6]),
-                disk: Series::with_samples([7u8]),
-            },
+            metrics: fixture_metrics(),
             ..OverviewData::default()
         };
         data.counts.insert("pods".to_owned(), 12);
         data
+    }
+
+    fn fixture_metrics() -> MetricsView {
+        let mut metrics = MetricsView {
+            source: MetricSource::MetricsServer,
+            threshold: Threshold::new(70, 85),
+            ..MetricsView::default()
+        };
+        for sample in [10u8, 20, 30] {
+            metrics.offer("1h", "cpu", sample);
+        }
+        for sample in [40u8, 50, 60] {
+            metrics.offer("1h", "mem", sample);
+        }
+        metrics.offer("1h", "net", 5);
+        metrics.offer("1h", "net", 6);
+        metrics.offer("1h", "disk", 7);
+        metrics.offer("6h", "cpu", 12);
+        metrics.offer("6h", "cpu", 24);
+        metrics
     }
 
     fn fixture_layout() -> OverviewLayout {
@@ -842,9 +889,18 @@ mod tests {
         assert_eq!(restored.capacity, data.capacity);
         assert_eq!(restored.counts, data.counts);
         assert_eq!(
-            restored.metrics.cpu.samples(),
-            data.metrics.cpu.samples(),
+            restored.metrics.ranges.keys().collect::<Vec<_>>(),
+            data.metrics.ranges.keys().collect::<Vec<_>>(),
+            "each range must survive the round trip"
+        );
+        assert_eq!(
+            restored.metrics.series("1h", "cpu").map(|s| s.samples()),
+            data.metrics.series("1h", "cpu").map(|s| s.samples()),
             "metric samples must survive the round trip"
+        );
+        assert_eq!(
+            restored.metrics.series("6h", "cpu").map(|s| s.samples()),
+            data.metrics.series("6h", "cpu").map(|s| s.samples()),
         );
 
         // Attention entries: computed from rows that all round-tripped above, so the
@@ -915,12 +971,29 @@ mod tests {
 
     #[test]
     fn unknown_metric_source_falls_back_to_absent() {
-        let json =
-            r#"{"source":"not-a-real-source","threshold":{"warn":70,"crit":85},"cpu":[],"mem":[]}"#;
+        let json = r#"{"source":"not-a-real-source","threshold":{"warn":70,"crit":85}}"#;
         let wire: MetricsViewWire =
             serde_json::from_str(json).expect("unknown source still parses");
         let view = MetricsView::from(wire);
         assert_eq!(view.source, MetricSource::Absent);
+        assert!(view.ranges.is_empty());
+    }
+
+    #[test]
+    fn metric_windows_serialize_keyed_by_range() {
+        let wire = MetricsViewWire::from(&fixture_metrics());
+        let json = serde_json::to_value(&wire).expect("metrics view serializes");
+        assert_eq!(json["ranges"]["1h"]["cpu"], serde_json::json!([10, 20, 30]));
+        assert_eq!(json["ranges"]["6h"]["cpu"], serde_json::json!([12, 24]));
+        assert!(json["ranges"].get("24h").is_none());
+
+        let parsed: MetricsViewWire = serde_json::from_value(json).expect("metrics view parses");
+        let restored = MetricsView::from(parsed);
+        assert_eq!(
+            restored.series("6h", "cpu").map(|s| s.samples()),
+            Some(&[12, 24][..])
+        );
+        assert!(restored.series("24h", "cpu").is_none());
     }
 
     #[test]

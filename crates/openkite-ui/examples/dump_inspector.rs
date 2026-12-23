@@ -109,7 +109,7 @@ fn data() -> InspectorData {
             MetricCard {
                 label: "CPU".to_string(),
                 value: "180m / 500m".to_string(),
-                pct: 36,
+                pct: Some(36),
                 samples: vec![24, 30, 28, 33, 36],
                 reported: 1,
                 wanted: 1,
@@ -117,7 +117,7 @@ fn data() -> InspectorData {
             MetricCard {
                 label: "Memory".to_string(),
                 value: "420Mi / 512Mi".to_string(),
-                pct: 82,
+                pct: Some(82),
                 samples: vec![62, 68, 74, 78, 82],
                 reported: 1,
                 wanted: 1,
