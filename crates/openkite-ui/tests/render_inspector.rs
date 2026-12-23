@@ -345,7 +345,7 @@ fn metrics_panel_draws_a_chart_card_per_metric() {
             MetricCard {
                 label: "CPU".to_string(),
                 value: "180m / 500m".to_string(),
-                pct: 36,
+                pct: Some(36),
                 samples: vec![24, 30, 36],
                 reported: 1,
                 wanted: 1,
@@ -353,7 +353,7 @@ fn metrics_panel_draws_a_chart_card_per_metric() {
             MetricCard {
                 label: "Memory".to_string(),
                 value: "420Mi / 512Mi".to_string(),
-                pct: 82,
+                pct: Some(82),
                 samples: vec![70, 76, 82],
                 reported: 2,
                 wanted: 3,

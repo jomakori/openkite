@@ -4,7 +4,7 @@
 //! slice, so one flaky query degrades a widget instead of failing the whole page.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
@@ -22,7 +22,7 @@ use openkite_engine::catalogue::{columns_for, CatalogueEntry};
 use openkite_engine::Engine;
 use openkite_ui::detail::{DetailEvent, DetailMetrics, ObjectDetail};
 use openkite_ui::inspector::{Container, MetricCard, Range, ResourceLink, Scheduling, SchemaNode};
-use openkite_ui::metrics::{ChartFeed, MetricSource, MetricsView, Series, SourceProbe, SAMPLE_CAP};
+use openkite_ui::metrics::{MetricSource, MetricsView, Series, SourceProbe};
 use openkite_ui::overview::{
     CapacityGauge, DeploymentRow, EventRow, NodeRow, OverviewData, OverviewLayout,
 };
@@ -544,14 +544,19 @@ impl Live {
         let node_usage = node_usage.unwrap_or_default();
 
         let pressure = Pressure::read(&nodes_raw, &pods);
-        let counts = Counts::new()
+        let active_pods = pods.iter().filter(|pod| pod_is_active(pod)).count();
+        let mut counts = Counts::new()
             .with("pods", pods.len())
             .with("nodes", nodes_raw.len())
             .with("namespaces", namespaces_raw.len())
             .with("events", events_raw.len())
-            .with("deployments", deployments.len())
-            .with("cpu_pct", pressure.cpu_pct() as usize)
-            .with("mem_pct", pressure.mem_pct() as usize);
+            .with("deployments", deployments.len());
+        if let Some(cpu_pct) = pressure.cpu_pct() {
+            counts = counts.with("cpu_pct", usize::from(cpu_pct));
+        }
+        if let Some(mem_pct) = pressure.mem_pct() {
+            counts = counts.with("mem_pct", usize::from(mem_pct));
+        }
 
         let threshold = OverviewLayout::default().threshold;
         let mut data = OverviewData::from_counts(engine.context(), &counts)
@@ -559,20 +564,18 @@ impl Live {
             .with_deployments(deployment_rows(&deployments))
             .with_metrics(metrics_view(
                 &pods,
-                &nodes_raw,
-                &node_usage,
                 pod_usage_answered || node_usage_answered,
             ));
         data.nodes = node_rows(&nodes_raw, &node_usage);
         data.events = event_rows(&events_raw);
         data.namespaces = namespace_cpu(&pods, &pod_usage);
         data.namespace_metrics = namespace_metrics(
-            &nodes_raw,
+            &pods,
             &pod_usage,
             data.metrics.source,
             data.metrics.threshold,
         );
-        data.capacity = pressure.gauges(pods.len());
+        data.capacity = pressure.gauges(active_pods);
         data
     }
 
@@ -941,13 +944,6 @@ impl Live {
             );
             match (nodes, usage) {
                 (Some(nodes), Some(usage)) => {
-                    let sampled = nodes.iter().any(|node| {
-                        node.metadata.name.as_deref().is_some_and(|name| {
-                            usage.cpu.contains_key(name) || usage.mem.contains_key(name)
-                        })
-                    });
-                    let cpu_used: f64 = usage.cpu.values().sum();
-                    let mem_used: f64 = usage.mem.values().sum();
                     let allocatable = |key: &str| -> f64 {
                         nodes
                             .iter()
@@ -957,19 +953,23 @@ impl Live {
                             .filter_map(|quantity| parse_quantity(&quantity.0))
                             .sum()
                     };
-                    let cpu_total = allocatable("cpu");
-                    let mem_total = allocatable("memory");
-                    if cpu_total <= 0.0 && mem_total <= 0.0 {
+                    if allocatable("cpu") <= 0.0 && allocatable("memory") <= 0.0 {
                         Err("The cluster reports no node capacity.".to_owned())
-                    } else if !sampled {
-                        Err("No metrics-server readings are available for nodes.".to_owned())
                     } else {
-                        Ok((
-                            usage_pair(cpu_used, cpu_total, format_cpu),
-                            usage_pair(mem_used, mem_total, format_memory),
-                            percent(cpu_used, cpu_total),
-                            percent(mem_used, mem_total),
-                        ))
+                        let cpu = sampled_node_totals(&nodes, &usage, "cpu");
+                        let mem = sampled_node_totals(&nodes, &usage, "memory");
+                        if cpu.is_none() && mem.is_none() {
+                            Err("No metrics-server readings are available for nodes.".to_owned())
+                        } else {
+                            Ok((
+                                cpu.map(|(used, total)| usage_pair(used, total, format_cpu))
+                                    .unwrap_or_else(|| "—".to_owned()),
+                                mem.map(|(used, total)| usage_pair(used, total, format_memory))
+                                    .unwrap_or_else(|| "—".to_owned()),
+                                cpu.and_then(|(used, total)| percent(used, total)),
+                                mem.and_then(|(used, total)| percent(used, total)),
+                            ))
+                        }
                     }
                 }
                 _ => Err("No metrics-server readings are available for nodes.".to_owned()),
@@ -993,50 +993,21 @@ impl Live {
             );
             match (pods, usage) {
                 (Some(pods), Some(usage)) => {
-                    let mut cpu_used = 0.0;
-                    let mut mem_used = 0.0;
-                    let mut cpu_request = 0.0;
-                    let mut mem_request = 0.0;
-                    let mut matched = 0usize;
-                    let mut sampled = false;
-                    for pod in &pods {
-                        let pod_ns = pod.metadata.namespace.as_deref().unwrap_or_default();
-                        if ns.is_some_and(|wanted| wanted != pod_ns) {
-                            continue;
-                        }
-                        let name = pod.metadata.name.as_deref().unwrap_or_default();
-                        if name.is_empty() || pod_ns.is_empty() {
-                            continue;
-                        }
-                        if !pod_belongs_to(kind_key, pod, &owned_replicasets) {
-                            continue;
-                        }
-                        matched += 1;
-                        let key = format!("{pod_ns}/{name}");
-                        if let Some(used) = usage.cpu.get(&key) {
-                            cpu_used += used;
-                            sampled = true;
-                        }
-                        if let Some(used) = usage.mem.get(&key) {
-                            mem_used += used;
-                            sampled = true;
-                        }
-                        cpu_request += pod_cpu_request(pod);
-                        mem_request += pod_memory_request(pod);
-                    }
-                    if matched == 0 {
+                    let totals =
+                        PodUsageTotals::collect(&pods, &usage, kind_key, &owned_replicasets, ns);
+                    if totals.matched == 0 {
                         Err("No pods match this list; there is no usage to sample.".to_owned())
-                    } else if !sampled {
+                    } else if !totals.sampled {
                         Err(
                             "No metrics-server readings are available for these resources."
                                 .to_owned(),
                         )
                     } else {
                         Ok((
-                            usage_pair(cpu_used, cpu_request, format_cpu),
-                            usage_pair(mem_used, mem_request, format_memory),
-                            percent(cpu_used, cpu_request),
-                            percent(mem_used, mem_request),
+                            usage_pair(totals.cpu_used, totals.cpu_request, format_cpu),
+                            usage_pair(totals.mem_used, totals.mem_request, format_memory),
+                            totals.cpu_pct(),
+                            totals.mem_pct(),
                         ))
                     }
                 }
@@ -1061,8 +1032,12 @@ impl Live {
             label: "Memory".to_owned(),
             ..cpu_key.clone()
         };
-        metric_history::record(&cpu_key, cpu_pct, now);
-        metric_history::record(&mem_key, mem_pct, now);
+        if let Some(cpu_pct) = cpu_pct {
+            metric_history::record(&cpu_key, cpu_pct, now);
+        }
+        if let Some(mem_pct) = mem_pct {
+            metric_history::record(&mem_key, mem_pct, now);
+        }
         summary.ranges = usage_ranges(&cpu_key, &mem_key, now, |key, range| {
             metric_history::window(key, range, now)
         });
@@ -2023,40 +1998,239 @@ fn mounts_of(container: &serde_json::Value) -> String {
     }
 }
 
-/// Feeds the per-object history while the server runs, so a chart has the samples from
-/// before the inspector was opened, not only the ones its own refreshes fetched.
-async fn sample_pod_metrics(client: kube::Client) {
+/// Feeds pod, namespace and cluster history while the server runs, so charts have the
+/// samples from before a page rendered rather than one appended per request.
+///
+/// `pub(crate)` so the fixtures module can spawn it too: a fixture preview needs the
+/// same live cadence as a real cluster connection, not just the one-off demo seed.
+pub(crate) async fn sample_pod_metrics(client: kube::Client) {
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
     loop {
         ticker.tick().await;
-        let (pods, usage) = tokio::join!(
-            timed(list_all::<Pod>(client.clone())),
-            timed(fetch_pod_usage(client.clone())),
-        );
-        let (Some(pods), Some(usage)) = (pods, usage) else {
+        sample_metrics_once(&client).await;
+    }
+}
+
+/// Records one timestamped round of pod, namespace and cluster readings. A missing
+/// metrics API skips its part silently, without logging or recording zeroes.
+async fn sample_metrics_once(client: &kube::Client) {
+    let (pods, pod_usage) = tokio::join!(
+        quiet(list_all::<Pod>(client.clone())),
+        quiet(fetch_pod_usage(client.clone())),
+    );
+    let at = now_secs();
+    if let (Some(pods), Some(pod_usage)) = (pods, pod_usage) {
+        record_pod_metrics(&pods, &pod_usage, at);
+        record_namespace_metrics(&pods, &pod_usage, at);
+    }
+    let (nodes, node_usage) = tokio::join!(
+        quiet(list_all::<Node>(client.clone())),
+        quiet(fetch_node_usage(client.clone())),
+    );
+    if let (Some(nodes), Some(node_usage)) = (nodes, node_usage) {
+        record_cluster_metrics(&nodes, &node_usage, at);
+    }
+}
+
+/// Records cluster CPU and memory shares of node allocatable at `at`.
+fn record_cluster_metrics(nodes: &[Node], node_usage: &Usage, at: i64) {
+    for (label, unit) in [("CPU", "cpu"), ("Memory", "memory")] {
+        if let Some(pct) = aggregate_pct(nodes, node_usage, unit) {
+            metric_history::record(&MetricKey::cluster(label), pct, at);
+        }
+    }
+}
+
+/// Spacing between fixture history points, matching the live sampler cadence.
+#[cfg(any(test, feature = "fixtures"))]
+const DEMO_SAMPLE_SECS: i64 = 15;
+
+/// Timestamps fixture history is seeded at, oldest first: the full retention window at
+/// the live sampler cadence. Dense coverage leaves every selectable range with the span
+/// its aggregate needs, even after the background sampler takes over.
+#[cfg(any(test, feature = "fixtures"))]
+fn demo_history_timestamps(now: i64) -> impl Iterator<Item = i64> {
+    let steps = metric_history::RETENTION_SECS / DEMO_SAMPLE_SECS;
+    (0..=steps).map(move |step| now - metric_history::RETENTION_SECS + step * DEMO_SAMPLE_SECS)
+}
+
+/// Seeds demo history across the selectable ranges so fixture previews show windowed
+/// charts without waiting for a real hour of sampling.
+#[cfg(feature = "fixtures")]
+pub(crate) async fn seed_demo_history(client: kube::Client) {
+    let (pods, nodes, pod_usage, node_usage) = tokio::join!(
+        quiet(list_all::<Pod>(client.clone())),
+        quiet(list_all::<Node>(client.clone())),
+        quiet(fetch_pod_usage(client.clone())),
+        quiet(fetch_node_usage(client.clone())),
+    );
+    let now = now_secs();
+    for at in demo_history_timestamps(now) {
+        if let (Some(nodes), Some(node_usage)) = (&nodes, &node_usage) {
+            record_cluster_metrics(nodes, node_usage, at);
+        }
+        if let (Some(pods), Some(pod_usage)) = (&pods, &pod_usage) {
+            record_namespace_metrics(pods, pod_usage, at);
+            record_pod_metrics(pods, pod_usage, at);
+        }
+    }
+}
+
+/// Records CPU and memory usage per active pod as a share of its requests at `at`.
+fn record_pod_metrics(pods: &[Pod], pod_usage: &Usage, at: i64) {
+    for pod in pods {
+        if !pod_is_active(pod) {
             continue;
-        };
-        let at = now_secs();
-        for pod in &pods {
-            let name = pod.metadata.name.as_deref().unwrap_or_default();
-            let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
-            if name.is_empty() || namespace.is_empty() {
-                continue;
-            }
-            let key = format!("{namespace}/{name}");
-            let cpu = usage.cpu.get(&key).copied();
-            let mem = usage.mem.get(&key).copied();
-            for (label, used, request) in [
-                ("CPU", cpu, pod_cpu_request(pod)),
-                ("Memory", mem, pod_memory_request(pod)),
-            ] {
-                let Some(used) = used else {
-                    continue;
-                };
-                let pct = percent(used, request);
-                metric_history::record(&MetricKey::pod(namespace, name, label), pct, at);
+        }
+        let name = pod.metadata.name.as_deref().unwrap_or_default();
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
+        if name.is_empty() || namespace.is_empty() {
+            continue;
+        }
+        let key = format!("{namespace}/{name}");
+        for (label, used, request) in [
+            (
+                "CPU",
+                pod_usage.cpu.get(&key).copied(),
+                pod_cpu_request(pod),
+            ),
+            (
+                "Memory",
+                pod_usage.mem.get(&key).copied(),
+                pod_memory_request(pod),
+            ),
+        ] {
+            if let Some(used) = used {
+                if let Some(pct) = percent(used, request) {
+                    metric_history::record(&MetricKey::pod(namespace, name, label), pct, at);
+                }
             }
         }
+    }
+}
+
+type NamespaceUsage = BTreeMap<String, (f64, f64)>;
+
+/// Records each namespace's active sampled pod usage as a share of those pods' requests.
+fn record_namespace_metrics(pods: &[Pod], pod_usage: &Usage, at: i64) {
+    let (cpu_ns, mem_ns) = namespace_usage(pods, pod_usage);
+    for (label, totals) in [("CPU", &cpu_ns), ("Memory", &mem_ns)] {
+        for (namespace, (used, request)) in totals {
+            if let Some(pct) = percent(*used, *request) {
+                metric_history::record(&MetricKey::namespace_summary(namespace, label), pct, at);
+            }
+        }
+    }
+}
+
+/// CPU and memory usage against requests, summed per namespace over active pods that
+/// have both a usage sample and a positive request.
+fn namespace_usage(pods: &[Pod], pod_usage: &Usage) -> (NamespaceUsage, NamespaceUsage) {
+    let mut cpu: NamespaceUsage = BTreeMap::new();
+    let mut mem: NamespaceUsage = BTreeMap::new();
+    for pod in pods {
+        if !pod_is_active(pod) {
+            continue;
+        }
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
+        let name = pod.metadata.name.as_deref().unwrap_or_default();
+        if namespace.is_empty() || name.is_empty() {
+            continue;
+        }
+        let key = format!("{namespace}/{name}");
+        if let (Some(used), request) = (pod_usage.cpu.get(&key).copied(), pod_cpu_request(pod)) {
+            if request > 0.0 {
+                let entry = cpu.entry(namespace.to_owned()).or_insert((0.0, 0.0));
+                entry.0 += used;
+                entry.1 += request;
+            }
+        }
+        if let (Some(used), request) = (pod_usage.mem.get(&key).copied(), pod_memory_request(pod)) {
+            if request > 0.0 {
+                let entry = mem.entry(namespace.to_owned()).or_insert((0.0, 0.0));
+                entry.0 += used;
+                entry.1 += request;
+            }
+        }
+    }
+    (cpu, mem)
+}
+
+/// A pod that can hold scheduler requests and be reported by metrics-server: everything
+/// except terminal pods, whose reservations are released.
+fn pod_is_active(pod: &Pod) -> bool {
+    !matches!(
+        pod.status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref()),
+        Some("Succeeded") | Some("Failed")
+    )
+}
+
+/// Pod usage and request sums for one summary list, accumulated independently per
+/// resource over active pods that have that resource's sample and a positive request.
+#[derive(Default)]
+struct PodUsageTotals {
+    matched: usize,
+    sampled: bool,
+    cpu_used: f64,
+    cpu_request: f64,
+    mem_used: f64,
+    mem_request: f64,
+}
+
+impl PodUsageTotals {
+    fn collect(
+        pods: &[Pod],
+        usage: &Usage,
+        kind_key: &str,
+        owned_replicasets: &BTreeSet<(String, String)>,
+        namespace: Option<&str>,
+    ) -> Self {
+        let mut totals = PodUsageTotals::default();
+        for pod in pods {
+            let pod_ns = pod.metadata.namespace.as_deref().unwrap_or_default();
+            if namespace.is_some_and(|wanted| wanted != pod_ns) {
+                continue;
+            }
+            let name = pod.metadata.name.as_deref().unwrap_or_default();
+            if name.is_empty() || pod_ns.is_empty() {
+                continue;
+            }
+            if !pod_belongs_to(kind_key, pod, owned_replicasets) {
+                continue;
+            }
+            totals.matched += 1;
+            if !pod_is_active(pod) {
+                continue;
+            }
+            let key = format!("{pod_ns}/{name}");
+            if let Some(used) = usage.cpu.get(&key).copied() {
+                totals.sampled = true;
+                let request = pod_cpu_request(pod);
+                if request > 0.0 {
+                    totals.cpu_used += used;
+                    totals.cpu_request += request;
+                }
+            }
+            if let Some(used) = usage.mem.get(&key).copied() {
+                totals.sampled = true;
+                let request = pod_memory_request(pod);
+                if request > 0.0 {
+                    totals.mem_used += used;
+                    totals.mem_request += request;
+                }
+            }
+        }
+        totals
+    }
+
+    fn cpu_pct(&self) -> Option<u8> {
+        percent(self.cpu_used, self.cpu_request)
+    }
+
+    fn mem_pct(&self) -> Option<u8> {
+        percent(self.mem_used, self.mem_request)
     }
 }
 
@@ -2081,6 +2255,13 @@ async fn pod_detail_metrics(
     };
     if !metrics_served {
         return (None, Some(NO_SOURCE.to_owned()));
+    }
+    if matches!(
+        raw.pointer("/status/phase")
+            .and_then(serde_json::Value::as_str),
+        Some("Succeeded") | Some("Failed")
+    ) {
+        return (None, Some(NO_SAMPLE.to_owned()));
     }
     let resource = ApiResource::from_gvk_with_plural(
         &GroupVersionKind {
@@ -2135,7 +2316,9 @@ async fn pod_detail_metrics(
     ] {
         let pct = percent(used, request);
         let key = MetricKey::pod(namespace, name, label);
-        metric_history::record(&key, pct, now);
+        if let Some(pct) = pct {
+            metric_history::record(&key, pct, now);
+        }
         cards.push(MetricCard {
             label: label.to_owned(),
             value: usage_pair(used, request, format),
@@ -2345,6 +2528,15 @@ where
     }
 }
 
+/// Like [`timed`], but silent: the background sampler must not log-spam on a cluster
+/// that does not serve the metrics API.
+async fn quiet<F, T>(fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = Result<T, kube::Error>>,
+{
+    tokio::time::timeout(QUERY_TIMEOUT, fut).await.ok()?.ok()
+}
+
 /// Lists every object of a typed kind, cluster-wide, in one page.
 async fn list_all<K>(client: kube::Client) -> Result<Vec<K>, kube::Error>
 where
@@ -2353,29 +2545,6 @@ where
     let api: Api<K> = Api::all(client);
     let list = api.list(&ListParams::default()).await?;
     Ok(list.items)
-}
-
-/// Walks a dotted path into a `DynamicObject`'s free-form data and reads a string leaf.
-/// Where a trend column keeps its history: one feed per row id, so a row's line survives
-/// page loads for as long as the process lives. A feed that was told its surface is
-/// hidden records nothing until it is shown again.
-static TRENDS: LazyLock<Mutex<BTreeMap<String, ChartFeed>>> = LazyLock::new(Default::default);
-
-/// Offers one reading to a row's feed and returns the window to draw.
-///
-/// `visible` is the caller's answer to "is the trend column on screen". A hidden column
-/// pauses its feed instead of plotting a line nobody sees, which is the ticket's
-/// requirement stated as code rather than as an intention.
-fn feed_trend(row_id: &str, pct: u8, visible: bool) -> Option<Series> {
-    let mut feeds = TRENDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let feed = feeds
-        .entry(row_id.to_string())
-        .or_insert_with(|| ChartFeed::new(SAMPLE_CAP));
-    feed.set_visible(visible);
-    feed.offer(pct);
-    Some(feed.series().clone())
 }
 
 /// Live usage as the metrics API reports it, keyed `namespace/name`.
@@ -2658,16 +2827,6 @@ fn pod_belongs_to(
     }
 }
 
-/// What a pod's usage is measured against: the request it reserved for that resource, so
-/// `100%` means "using exactly what it asked for". A pod with no request has no scale and
-/// gets no trend rather than a made-up one.
-fn usage_pct(used: f64, reserved: f64) -> Option<u8> {
-    if reserved <= 0.0 {
-        return None;
-    }
-    Some(((used / reserved) * 100.0).round().clamp(0.0, 999.0) as u8)
-}
-
 /// Attaches per-object metric history to rows of the measured list kinds. The key carries
 /// `None` namespace for cluster-scoped objects; absent history leaves the row without a
 /// trend rather than inventing one.
@@ -2689,6 +2848,7 @@ fn attach_history_trends(rows: &mut [Row], kind: &str, series_for: impl Fn(&Metr
 /// Pod rows for both the overview board and the pods table. Columns mirror
 /// `crates/openkite-ui/src/table_columns.rs`'s `pods` entry; no new columns invented.
 fn pod_rows(pods: &[Pod], usage: &Usage, visible: bool) -> Vec<Row> {
+    let now = now_secs();
     pods.iter()
         .map(|pod| {
             let name = pod.metadata.name.clone().unwrap_or_default();
@@ -2733,13 +2893,17 @@ fn pod_rows(pods: &[Pod], usage: &Usage, visible: bool) -> Vec<Row> {
                 .unwrap_or_default();
 
             let key = format!("{namespace}/{name}");
-            let pct = usage
-                .cpu
-                .get(&key)
-                .copied()
-                .and_then(|used| usage_pct(used, pod_cpu_request(pod)));
+            let pct = pod_is_active(pod)
+                .then(|| {
+                    usage
+                        .cpu
+                        .get(&key)
+                        .copied()
+                        .and_then(|used| percent(used, pod_cpu_request(pod)))
+                })
+                .flatten();
             let mut row = Row::new(format!("pod/{namespace}/{name}"), name.clone())
-                .with_namespace(namespace)
+                .with_namespace(&namespace)
                 .with_cell("status", status)
                 .with_cell("ready", format!("{ready_count}/{total}"))
                 .with_cell("restarts", restarts.to_string())
@@ -2747,11 +2911,15 @@ fn pod_rows(pods: &[Pod], usage: &Usage, visible: bool) -> Vec<Row> {
                 .with_cell("node", node)
                 .with_cell("qos", qos)
                 .with_cell("age", age_of(pod.metadata.creation_timestamp.as_ref()));
-            // A hidden trend column pauses the feed instead of collecting samples no one
-            // draws; a pod without usage keeps no history at all.
-            if let Some(series) = feed_trend(&key, pct.unwrap_or(0), visible && pct.is_some()) {
-                if visible && pct.is_some() {
-                    row = row.with_trend(series);
+            // A hidden trend column draws nothing; a pod without usage keeps no history.
+            if visible && pct.is_some() {
+                let samples = metric_history::series(
+                    &MetricKey::pod(&namespace, &name, "CPU"),
+                    Range::OneHour,
+                    now,
+                );
+                if !samples.is_empty() {
+                    row = row.with_trend(Series::with_samples(samples));
                 }
             }
             row
@@ -3320,21 +3488,12 @@ fn aggregated_events(events: &[Event]) -> Vec<openkite_engine::projection::Row> 
         .collect()
 }
 
-/// Cluster-wide pressure, measured as *scheduled requests* against node allocatable.
+/// Cluster-wide usage, measured as sampled node usage against node allocatable.
 ///
-/// This is the accounting the scheduler itself uses, and it comes from the pod and node
-/// lists already in hand — no `metrics-server` round trip. Live CPU/memory *usage* would
-/// need `metrics.k8s.io`, which this slice deliberately does not query (see the ticket
-/// report), so the usage meters and capacity gauges both speak in requests.
 /// What the overview's charts draw from: the source that answered, the default band, and
-/// one window per aggregate metric with this refresh appended. The windows live as long as
-/// the process, so a second visit to the board has a second point to join.
-fn metrics_view(
-    pods: &[Pod],
-    nodes: &[Node],
-    node_usage: &Usage,
-    usage_answered: bool,
-) -> MetricsView {
+/// one window per selectable range read from the background sampler's timestamped history.
+/// A range without enough stored history stays empty; no request-pressure fallback.
+fn metrics_view(pods: &[Pod], usage_answered: bool) -> MetricsView {
     let mut probe = SourceProbe::default();
     for pod in pods {
         probe.observe(
@@ -3355,48 +3514,35 @@ fn metrics_view(
         source,
         ..MetricsView::default()
     };
-    // The cluster already keeps one feed per trend column; reusing it means the band grows
-    // a sample per page load instead of resetting to a single point on every request.
-    // No request-pressure fallback: absent node metrics leave the series empty.
-    if let Some(cpu) = aggregate_pct(nodes, node_usage, "cpu") {
-        if let Some(window) = feed_trend("cluster/cpu", cpu, true) {
-            view.cpu = window;
-        }
-    }
-    if let Some(mem) = aggregate_pct(nodes, node_usage, "memory") {
-        if let Some(window) = feed_trend("cluster/mem", mem, true) {
-            view.mem = window;
+    let now = now_secs();
+    for (label, metric) in [("CPU", "cpu"), ("Memory", "mem")] {
+        let key = MetricKey::cluster(label);
+        for range in [Range::OneHour, Range::SixHours, Range::OneDay] {
+            let (pct, samples) = metric_history::window(&key, range, now);
+            if pct.is_some() {
+                for sample in samples {
+                    view.offer(range.id(), metric, sample);
+                }
+            }
         }
     }
     view
 }
 
-/// Real per-namespace CPU/memory windows as a share of the same cluster
-/// allocatable the cluster aggregate uses. Namespaces with no pod usage sample
-/// are omitted rather than plotted as zero.
+/// Real per-namespace CPU/memory windows from the background sampler, on the same
+/// active-sampled-pod request basis as the namespace usage summaries. A namespace without
+/// enough history keeps empty windows rather than falling back to the cluster chart.
 fn namespace_metrics(
-    nodes: &[Node],
+    pods: &[Pod],
     pod_usage: &Usage,
     source: MetricSource,
     threshold: openkite_ui::metrics::Threshold,
 ) -> Vec<(String, MetricsView)> {
-    let total_cpu = allocatable_total(nodes, "cpu");
-    let total_mem = allocatable_total(nodes, "memory");
-    let mut cpu_by_ns: BTreeMap<String, f64> = BTreeMap::new();
-    let mut mem_by_ns: BTreeMap<String, f64> = BTreeMap::new();
-    for (key, value) in &pod_usage.cpu {
-        if let Some((namespace, _)) = key.split_once('/') {
-            *cpu_by_ns.entry(namespace.to_owned()).or_default() += *value;
-        }
-    }
-    for (key, value) in &pod_usage.mem {
-        if let Some((namespace, _)) = key.split_once('/') {
-            *mem_by_ns.entry(namespace.to_owned()).or_default() += *value;
-        }
-    }
-    let mut namespaces: Vec<String> = cpu_by_ns.keys().chain(mem_by_ns.keys()).cloned().collect();
+    let (cpu_ns, mem_ns) = namespace_usage(pods, pod_usage);
+    let mut namespaces: Vec<String> = cpu_ns.keys().chain(mem_ns.keys()).cloned().collect();
     namespaces.sort();
     namespaces.dedup();
+    let now = now_secs();
 
     let mut out = Vec::new();
     for namespace in namespaces {
@@ -3405,49 +3551,40 @@ fn namespace_metrics(
             threshold,
             ..MetricsView::default()
         };
-        if let Some(cpu) = pct_share(cpu_by_ns.get(&namespace).copied(), total_cpu) {
-            if let Some(window) = feed_trend(&format!("ns/{namespace}/cpu"), cpu, true) {
-                view.cpu = window;
+        for range in [Range::OneHour, Range::SixHours, Range::OneDay] {
+            for (label, metric) in [("CPU", "cpu"), ("Memory", "mem")] {
+                let (pct, samples) = metric_history::window(
+                    &MetricKey::namespace_summary(&namespace, label),
+                    range,
+                    now,
+                );
+                if pct.is_some() {
+                    for sample in samples {
+                        view.offer(range.id(), metric, sample);
+                    }
+                }
             }
         }
-        if let Some(mem) = pct_share(mem_by_ns.get(&namespace).copied(), total_mem) {
-            if let Some(window) = feed_trend(&format!("ns/{namespace}/mem"), mem, true) {
-                view.mem = window;
-            }
-        }
-        if !view.cpu.is_empty() || !view.mem.is_empty() {
-            out.push((namespace, view));
-        }
+        out.push((namespace, view));
     }
     out
 }
 
-fn allocatable_total(nodes: &[Node], key: &str) -> f64 {
-    nodes
-        .iter()
-        .filter_map(|node| node.status.as_ref())
-        .filter_map(|status| status.allocatable.as_ref())
-        .filter_map(|entries| entries.get(key))
-        .filter_map(|quantity| parse_quantity(&quantity.0))
-        .sum()
-}
-
-fn pct_share(used: Option<f64>, total: f64) -> Option<u8> {
-    let used = used?;
-    if total <= 0.0 {
-        return None;
-    }
-    Some(((used / total) * 100.0).round().clamp(0.0, 100.0) as u8)
-}
-
-/// Cluster usage as a share of allocatable, from `NodeMetrics` and the node list. `None`
-/// when the cluster reports no allocatable total, which leaves the caller's fallback in
-/// charge rather than plotting a fabricated zero.
-fn aggregate_pct(nodes: &[Node], usage: &Usage, key: &str) -> Option<u8> {
+/// Sums usage and the allocatable of those same nodes for `key`, using only nodes that
+/// actually reported a sample for that resource. `None` when no node reported one, so
+/// callers never turn a missing resource into a fabricated 0.
+fn sampled_node_totals(nodes: &[Node], usage: &Usage, key: &str) -> Option<(f64, f64)> {
+    let by_node = if key == "cpu" { &usage.cpu } else { &usage.mem };
+    let mut sampled = false;
     let mut used = 0.0;
     let mut total = 0.0;
     for node in nodes {
         let name = node.metadata.name.as_deref().unwrap_or_default();
+        let Some(sample) = by_node.get(name).copied() else {
+            continue;
+        };
+        sampled = true;
+        used += sample;
         total += node
             .status
             .as_ref()
@@ -3455,13 +3592,17 @@ fn aggregate_pct(nodes: &[Node], usage: &Usage, key: &str) -> Option<u8> {
             .and_then(|entries| entries.get(key))
             .and_then(|quantity| parse_quantity(&quantity.0))
             .unwrap_or(0.0);
-        let by_node = if key == "cpu" { &usage.cpu } else { &usage.mem };
-        used += by_node.get(name).copied().unwrap_or(0.0);
     }
-    if total <= 0.0 {
-        return None;
-    }
-    Some(((used / total) * 100.0).round().clamp(0.0, 100.0) as u8)
+    sampled.then_some((used, total))
+}
+
+/// Cluster usage as a share of allocatable, from `NodeMetrics` and the node list. `None`
+/// when no node reported a sample for that resource or the sampled nodes report no
+/// allocatable total, which leaves the caller's fallback in charge rather than plotting
+/// a fabricated zero.
+fn aggregate_pct(nodes: &[Node], usage: &Usage, key: &str) -> Option<u8> {
+    let (used, total) = sampled_node_totals(nodes, usage, key)?;
+    percent(used, total)
 }
 
 struct Pressure {
@@ -3483,20 +3624,21 @@ impl Pressure {
                 .filter_map(|quantity| parse_quantity(&quantity.0))
                 .sum()
         };
+        let active = || pods.iter().filter(|pod| pod_is_active(pod));
         Pressure {
-            cpu_used: pods.iter().map(pod_cpu_request).sum(),
+            cpu_used: active().map(pod_cpu_request).sum(),
             cpu_total: allocatable("cpu"),
-            mem_used: pods.iter().map(pod_memory_request).sum(),
+            mem_used: active().map(pod_memory_request).sum(),
             mem_total: allocatable("memory"),
             pod_slots: allocatable("pods"),
         }
     }
 
-    fn cpu_pct(&self) -> u8 {
+    fn cpu_pct(&self) -> Option<u8> {
         percent(self.cpu_used, self.cpu_total)
     }
 
-    fn mem_pct(&self) -> u8 {
+    fn mem_pct(&self) -> Option<u8> {
         percent(self.mem_used, self.mem_total)
     }
 
@@ -3536,20 +3678,18 @@ impl Pressure {
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Used-share of a total, rounded and clamped; `0` when the cluster reports no total.
-fn percent(used: f64, total: f64) -> u8 {
+/// Used-share of a total, rounded and clamped; `None` when there is no total to
+/// measure against, so a missing denominator never reads as `0%`.
+fn percent(used: f64, total: f64) -> Option<u8> {
     if total <= 0.0 {
-        return 0;
+        return None;
     }
-    ((used / total) * 100.0).round().clamp(0.0, 100.0) as u8
+    Some(((used / total) * 100.0).round().clamp(0.0, 100.0) as u8)
 }
 
 /// A gauge row, or `None` when the cluster reported no capacity to measure against.
 fn gauge(label: &str, value: String, used: f64, total: f64) -> Option<CapacityGauge> {
-    if total <= 0.0 {
-        return None;
-    }
-    let pct = percent(used, total);
+    let pct = percent(used, total)?;
     Some(CapacityGauge {
         label: label.to_owned(),
         value,
@@ -3650,6 +3790,9 @@ fn parse_quantity(raw: &str) -> Option<f64> {
 fn namespace_cpu(pods: &[Pod], usage: &Usage) -> Vec<(String, f64)> {
     let mut totals: BTreeMap<String, f64> = BTreeMap::new();
     for pod in pods {
+        if !pod_is_active(pod) {
+            continue;
+        }
         let Some(namespace) = pod.metadata.namespace.as_deref() else {
             continue;
         };
@@ -4455,11 +4598,15 @@ mod tests {
     ) -> Vec<UsageRange> {
         usage_ranges(cpu, mem, now, |key, range| {
             let pct = history.aggregate(key, range, now);
-            let samples = history
-                .samples(key, range, now)
-                .into_iter()
-                .map(|sample| sample.pct)
-                .collect();
+            let samples = if pct.is_some() {
+                history
+                    .samples(key, range, now)
+                    .into_iter()
+                    .map(|sample| sample.pct)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (pct, samples)
         })
     }
@@ -4534,9 +4681,280 @@ mod tests {
         assert!(ranges
             .iter()
             .all(|range| range.cpu_pct.is_none() && range.mem_pct.is_none()));
-        assert!(ranges
+        assert!(
+            ranges
+                .iter()
+                .all(|range| range.cpu_samples.is_empty() && range.mem_samples.is_empty()),
+            "a partial run must not be drawn as a full window"
+        );
+    }
+
+    fn pod_with_requests(namespace: &str, name: &str, phase: &str, cpu: &str, memory: &str) -> Pod {
+        let mut requests = serde_json::Map::new();
+        if !cpu.is_empty() {
+            requests.insert("cpu".to_owned(), json!(cpu));
+        }
+        if !memory.is_empty() {
+            requests.insert("memory".to_owned(), json!(memory));
+        }
+        serde_json::from_value(json!({
+            "metadata": {"namespace": namespace, "name": name},
+            "spec": {"containers": [{
+                "name": "app",
+                "resources": {"requests": requests}
+            }]},
+            "status": {"phase": phase}
+        }))
+        .expect("pod json")
+    }
+
+    fn node_with_allocatable(cpu: &str, memory: &str, pods: &str) -> Node {
+        serde_json::from_value(json!({
+            "metadata": {"name": "node-a"},
+            "status": {"allocatable": {"cpu": cpu, "memory": memory, "pods": pods}}
+        }))
+        .expect("node json")
+    }
+
+    #[test]
+    fn terminal_pods_are_excluded_from_pressure_and_pod_slots() {
+        let nodes = vec![node_with_allocatable("10", "10Gi", "10")];
+        let pods = vec![
+            pod_with_requests("prod", "running", "Running", "1", "2Gi"),
+            pod_with_requests("prod", "pending", "Pending", "500m", ""),
+            pod_with_requests("prod", "done", "Succeeded", "4", "1Gi"),
+            pod_with_requests("prod", "failed", "Failed", "3", "1Gi"),
+        ];
+        let pressure = Pressure::read(&nodes, &pods);
+        assert_eq!(pressure.cpu_used, 1.5);
+        assert_eq!(pressure.mem_used, 2.0 * GIB);
+        let active = pods.iter().filter(|pod| pod_is_active(pod)).count();
+        assert_eq!(active, 2, "running and pending pods stay active");
+        let gauges = pressure.gauges(active);
+        let slots = gauges
             .iter()
-            .all(|range| !range.cpu_samples.is_empty() && !range.mem_samples.is_empty()));
+            .find(|gauge| gauge.label == "Pods")
+            .expect("pod slot gauge");
+        assert_eq!(slots.value, "2 / 10");
+        assert_eq!(slots.pct, 20);
+    }
+
+    #[test]
+    fn node_summary_totals_ignore_unsampled_nodes_and_missing_resources() {
+        let node_a = node_with_allocatable("10", "10Gi", "10");
+        let node_b: Node = serde_json::from_value(json!({
+            "metadata": {"name": "node-b"},
+            "status": {"allocatable": {"cpu": "10", "memory": "10Gi", "pods": "10"}}
+        }))
+        .expect("node json");
+        let cpu_only = Usage {
+            cpu: BTreeMap::from([("node-a".to_owned(), 4.0)]),
+            mem: BTreeMap::new(),
+        };
+        assert_eq!(
+            sampled_node_totals(&[node_a.clone(), node_b.clone()], &cpu_only, "cpu"),
+            Some((4.0, 10.0)),
+            "sampled node usage over sampled node allocatable"
+        );
+        assert_eq!(
+            sampled_node_totals(&[node_a.clone(), node_b.clone()], &cpu_only, "memory"),
+            None,
+            "missing memory map yields no totals, not a zero percentage"
+        );
+        let mem_only = Usage {
+            cpu: BTreeMap::new(),
+            mem: BTreeMap::from([("node-b".to_owned(), 2.0)]),
+        };
+        assert_eq!(
+            sampled_node_totals(&[node_a.clone(), node_b.clone()], &mem_only, "cpu"),
+            None
+        );
+        assert_eq!(
+            sampled_node_totals(&[node_a, node_b], &mem_only, "memory"),
+            Some((2.0, 10.0 * GIB))
+        );
+    }
+
+    #[test]
+    fn cluster_aggregate_uses_only_nodes_with_a_sample_for_that_resource() {
+        let node_a = node_with_allocatable("10", "10Gi", "10");
+        let node_b: Node = serde_json::from_value(json!({
+            "metadata": {"name": "node-b"},
+            "status": {"allocatable": {"cpu": "10", "memory": "10Gi", "pods": "10"}}
+        }))
+        .expect("node json");
+        let usage = Usage {
+            cpu: BTreeMap::from([("node-a".to_owned(), 4.0)]),
+            mem: BTreeMap::new(),
+        };
+        assert_eq!(
+            aggregate_pct(&[node_a.clone(), node_b.clone()], &usage, "cpu"),
+            Some(40),
+            "10 cores of sampled allocatable (40%), not 20 (20%)"
+        );
+        assert_eq!(
+            aggregate_pct(&[node_a, node_b], &usage, "memory"),
+            None,
+            "no memory sample means no percentage, not 0%"
+        );
+    }
+
+    #[test]
+    fn missing_denominators_never_read_as_zero_percent() {
+        assert_eq!(percent(0.5, 0.0), None);
+        assert_eq!(percent(0.0, 0.0), None);
+        assert_eq!(percent(1.0, 4.0), Some(25));
+        assert_eq!(percent(9.0, 4.0), Some(100), "shares clamp at 100");
+        let zero = pod_with_requests("prod", "zero", "Running", "", "");
+        let totals =
+            PodUsageTotals::collect(&[zero], &Usage::default(), "pods", &BTreeSet::new(), None);
+        assert!(totals.cpu_pct().is_none());
+        assert!(totals.mem_pct().is_none());
+    }
+
+    #[test]
+    fn summary_cpu_and_memory_use_their_own_sampled_active_pods() {
+        let pods = vec![
+            pod_with_requests("prod", "cpu-only", "Running", "1", "4Gi"),
+            pod_with_requests("prod", "mem-only", "Running", "2", "2Gi"),
+            pod_with_requests("prod", "zero-request", "Running", "", ""),
+            pod_with_requests("prod", "finished", "Succeeded", "8", "8Gi"),
+        ];
+        let usage = Usage {
+            cpu: BTreeMap::from([
+                ("prod/cpu-only".to_owned(), 0.8),
+                ("prod/zero-request".to_owned(), 0.5),
+                ("prod/finished".to_owned(), 7.0),
+            ]),
+            mem: BTreeMap::from([
+                ("prod/mem-only".to_owned(), GIB),
+                ("prod/zero-request".to_owned(), GIB),
+                ("prod/finished".to_owned(), 7.0 * GIB),
+            ]),
+        };
+        let totals = PodUsageTotals::collect(&pods, &usage, "pods", &BTreeSet::new(), None);
+        assert_eq!(totals.matched, 4, "terminal pods still count as list rows");
+        assert_eq!(
+            totals.cpu_request, 1.0,
+            "only the CPU-sampled pod's request"
+        );
+        assert_eq!(
+            totals.mem_request,
+            2.0 * GIB,
+            "only the memory-sampled pod's request"
+        );
+        assert_eq!(totals.cpu_pct(), Some(80));
+        assert_eq!(totals.mem_pct(), Some(50));
+    }
+
+    #[test]
+    fn namespace_usage_uses_active_sampled_pod_requests_as_its_basis() {
+        let pods = vec![
+            pod_with_requests("ns-basis", "sampled", "Running", "2", "2Gi"),
+            pod_with_requests("ns-basis", "unsampled", "Running", "2", "2Gi"),
+            pod_with_requests("ns-basis", "done", "Failed", "4", "2Gi"),
+        ];
+        let usage = Usage {
+            cpu: BTreeMap::from([
+                ("ns-basis/sampled".to_owned(), 1.0),
+                ("ns-basis/done".to_owned(), 4.0),
+            ]),
+            mem: BTreeMap::from([
+                ("ns-basis/sampled".to_owned(), GIB),
+                ("ns-basis/done".to_owned(), 2.0 * GIB),
+            ]),
+        };
+        let (cpu, mem) = namespace_usage(&pods, &usage);
+        assert_eq!(cpu.get("ns-basis"), Some(&(1.0, 2.0)));
+        assert_eq!(mem.get("ns-basis"), Some(&(GIB, 2.0 * GIB)));
+        assert_eq!(percent(cpu["ns-basis"].0, cpu["ns-basis"].1), Some(50));
+        assert_eq!(percent(mem["ns-basis"].0, mem["ns-basis"].1), Some(50));
+    }
+
+    #[test]
+    fn recorded_windows_include_only_samples_inside_their_own_range() {
+        let now = 1_800_000_000;
+        let cpu = MetricKey::cluster("range-test-cpu");
+        metric_history::record(&cpu, 10, now - 6 * 3600);
+        metric_history::record(&cpu, 20, now - 2 * 3600);
+        metric_history::record(&cpu, 30, now);
+        let (short_pct, short_samples) = metric_history::window(&cpu, Range::OneHour, now);
+        assert_eq!(short_pct, None);
+        assert!(
+            short_samples.is_empty(),
+            "older samples are outside 1h and do not span the window"
+        );
+        let (six_pct, six_samples) = metric_history::window(&cpu, Range::SixHours, now);
+        assert_eq!(six_pct, Some(20));
+        assert_eq!(six_samples, vec![10, 20, 30]);
+
+        let fresh = MetricKey::cluster("range-test-fresh");
+        metric_history::record(&fresh, 40, now - 10);
+        let (_, fresh_short) = metric_history::window(&fresh, Range::OneHour, now);
+        assert!(
+            fresh_short.is_empty(),
+            "one recent sample does not stand for a full hour"
+        );
+        let (_, fresh_day) = metric_history::window(&fresh, Range::OneDay, now);
+        assert!(fresh_day.is_empty());
+    }
+
+    #[test]
+    fn demo_seed_and_sampler_cover_every_range_as_time_advances() {
+        let now = 1_800_000_000i64;
+        let key = MetricKey::cluster("demo-seed-range-test");
+        let mut history = metric_history::MetricHistory::default();
+        let seeded: Vec<i64> = demo_history_timestamps(now).collect();
+        assert_eq!(
+            seeded.first().copied(),
+            Some(now - metric_history::RETENTION_SECS)
+        );
+        assert_eq!(seeded.last().copied(), Some(now));
+        assert_eq!(
+            seeded.len(),
+            (metric_history::RETENTION_SECS / DEMO_SAMPLE_SECS + 1) as usize
+        );
+        for at in seeded {
+            history.record(&key, 32, at);
+        }
+
+        // Six minutes after seeding, before the sampler contributes, the seeded span
+        // alone still satisfies the hour window; the longer ranges keep more margin.
+        for range in [Range::OneHour, Range::SixHours, Range::OneDay] {
+            assert_eq!(
+                history.aggregate(&key, range, now + 6 * 60),
+                Some(32),
+                "{range:?} seeded coverage at +6m"
+            );
+            assert!(
+                !history.samples(&key, range, now + 6 * 60).is_empty(),
+                "{range:?} seeded samples at +6m"
+            );
+        }
+
+        // The live sampler then appends a reading every 15 seconds, keeping every
+        // selectable range populated long after the seed alone would go stale.
+        let mut at = now;
+        for advance in [6 * 60i64, 31 * 60, 61 * 60] {
+            while at < now + advance {
+                at += DEMO_SAMPLE_SECS;
+                history.record(&key, 32, at);
+            }
+            for range in [Range::OneHour, Range::SixHours, Range::OneDay] {
+                assert_eq!(
+                    history.aggregate(&key, range, now + advance),
+                    Some(32),
+                    "{range:?} at +{advance}s"
+                );
+                let samples = history.samples(&key, range, now + advance);
+                assert!(!samples.is_empty(), "{range:?} at +{advance}s has samples");
+                assert_eq!(
+                    samples.last().map(|sample| sample.at),
+                    Some(now + advance),
+                    "{range:?} at +{advance}s ends at the newest sample"
+                );
+            }
+        }
     }
 
     #[test]

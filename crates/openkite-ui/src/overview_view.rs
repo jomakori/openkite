@@ -219,7 +219,7 @@ pub fn Overview(props: OverviewProps) -> Element {
     let drag_state = use_signal(|| None::<DragState>);
     let drop_lane = use_signal(|| None::<Lane>);
     let drop_before = use_signal(|| None::<WidgetId>);
-    let mut metric_detail = use_signal(|| None::<String>);
+    let mut metric_detail = use_signal(|| None::<(String, String)>);
     let mut drag = DragCtx {
         state: drag_state,
         drop_lane,
@@ -343,8 +343,8 @@ pub fn Overview(props: OverviewProps) -> Element {
                     }
                 }
             }
-            if let Some(metric) = open_metric {
-                {metric_pane(metric, &data, scope_label.clone(), EventHandler::new(move |_: ()| metric_detail.set(None)))}
+            if let Some((metric, range)) = open_metric {
+                {metric_pane(metric, range, &data, scope_label.clone(), EventHandler::new(move |_: ()| metric_detail.set(None)))}
             }
             if editing {
                 div { class: "ov-tray",
@@ -386,7 +386,7 @@ fn card(
     action: EventHandler<BoardAction>,
     mut drag: DragCtx,
     lane: Option<Lane>,
-    metric_detail: Signal<Option<String>>,
+    metric_detail: Signal<Option<(String, String)>>,
     scope: String,
 ) -> Element {
     let size = layout.size(id);
@@ -539,7 +539,7 @@ fn body(
     action: EventHandler<BoardAction>,
     drag: DragCtx,
     lane: Option<Lane>,
-    metric_detail: Signal<Option<String>>,
+    metric_detail: Signal<Option<(String, String)>>,
     scope: String,
 ) -> Element {
     match id {
@@ -668,7 +668,7 @@ fn tile(
 fn usage(
     data: &OverviewData,
     _action: EventHandler<BoardAction>,
-    metric_detail: Signal<Option<String>>,
+    metric_detail: Signal<Option<(String, String)>>,
     scope: String,
     drag: DragCtx,
     lane: Option<Lane>,
@@ -719,19 +719,19 @@ enum RangeUnavailable {
     NoSamples,
 }
 
-/// Select the samples a usage card draws for `metric`.
+/// Select the samples a usage card draws for `metric` in the selected range.
 ///
-/// [`Series`] is an untimed run of readings, so it cannot be sliced to the
-/// selected range. A non-empty series still draws as the samples the source
-/// has returned; an empty one stays unavailable until the first scrape.
+/// A range only carries samples the server recorded inside its own window; a
+/// range without enough history stays unavailable instead of reusing another.
 fn usage_series<'a>(
     metrics: &'a MetricsView,
+    range: &str,
     metric: &str,
 ) -> Result<&'a Series, RangeUnavailable> {
     if !metrics.source.is_available() {
         return Err(RangeUnavailable::Source);
     }
-    let Some(series) = metrics.series(metric) else {
+    let Some(series) = metrics.series(range, metric) else {
         return Err(RangeUnavailable::NoSamples);
     };
     if series.is_empty() {
@@ -747,7 +747,7 @@ struct UsageChartsProps {
     metrics: MetricsView,
     range: UsageRange,
     scope: String,
-    metric_detail: Signal<Option<String>>,
+    metric_detail: Signal<Option<(String, String)>>,
 }
 
 #[component]
@@ -767,8 +767,10 @@ fn UsageCharts(props: UsageChartsProps) -> Element {
         div { class: "chart-grid", "data-od-id": "usage-trends", "data-range": "{range_id}",
             for (key, label, colour) in cards {
                 {
-                    let on_open = EventHandler::new(move |metric: String| metric_detail.set(Some(metric)));
-                    match usage_series(&metrics, key) {
+                    let on_open = EventHandler::new(move |metric: String| {
+                        metric_detail.set(Some((metric, range_id.to_owned())))
+                    });
+                    match usage_series(&metrics, range_id, key) {
                         Ok(window) => {
                             let series = vec![WorkloadSeries::new(label, colour, window.clone())];
                             rsx! {
@@ -816,6 +818,7 @@ fn UsageCharts(props: UsageChartsProps) -> Element {
 /// current reading. The full Overview stays mounted behind it.
 fn metric_pane(
     metric: String,
+    range: String,
     data: &OverviewData,
     scope: String,
     on_back: EventHandler<()>,
@@ -833,7 +836,11 @@ fn metric_pane(
         "net" => "var(--success)",
         _ => "var(--warn)",
     };
-    let window = data.metrics.series(&metric).cloned().unwrap_or_default();
+    let window = data
+        .metrics
+        .series(&range, &metric)
+        .cloned()
+        .unwrap_or_default();
     let latest = window.samples().last().copied();
     let reading = latest
         .map(|pct| format!("{pct}%"))
@@ -882,7 +889,7 @@ fn metric_pane(
 #[derive(Props, Clone, PartialEq)]
 struct UsageCardProps {
     data: OverviewData,
-    metric_detail: Signal<Option<String>>,
+    metric_detail: Signal<Option<(String, String)>>,
     scope: String,
     drag: DragCtx,
     lane: Option<Lane>,
@@ -1466,7 +1473,7 @@ mod tests {
 
     #[allow(non_snake_case)]
     fn UsageChartsHarness(props: UsageChartsHarnessProps) -> Element {
-        let metric_detail = use_signal(|| None::<String>);
+        let metric_detail = use_signal(|| None::<(String, String)>);
         rsx! {
             UsageCharts {
                 metrics: props.metrics.clone(),
@@ -1487,39 +1494,44 @@ mod tests {
     }
 
     #[test]
-    fn usage_range_selection_plots_untimed_samples_for_each_range() {
+    fn usage_range_selection_plots_only_that_ranges_samples() {
         use crate::metrics::MetricSource;
 
-        let metrics = MetricsView {
+        let mut metrics = MetricsView {
             source: MetricSource::MetricsServer,
-            cpu: Series::with_samples([10, 20, 30]),
             ..MetricsView::default()
         };
-        let mut rendered = Vec::new();
-        for range in UsageRange::ALL {
-            let html = render_usage(metrics.clone(), range);
-            assert!(
-                html.contains("class=\"line\""),
-                "untimed samples must plot for the {} range: {html}",
-                range.id()
-            );
-            assert!(
-                html.contains(&format!("data-range=\"{}\"", range.id())),
-                "{html}"
-            );
-            assert!(
-                html.contains(&format!("{} window", range.id())),
-                "the selected range is named on the chart: {html}"
-            );
-            assert!(
-                !html.contains("Range unavailable"),
-                "non-empty samples are not a range failure: {html}"
-            );
-            assert!(!html.contains("data-unavailable=\"timestamps\""), "{html}");
-            rendered.push(html);
-        }
-        assert_ne!(rendered[0], rendered[1]);
-        assert_ne!(rendered[1], rendered[2]);
+        metrics.offer("1h", "cpu", 10);
+        metrics.offer("1h", "cpu", 20);
+        metrics.offer("6h", "cpu", 40);
+        metrics.offer("6h", "cpu", 50);
+        metrics.offer("6h", "cpu", 60);
+        let one_hour = render_usage(metrics.clone(), UsageRange::OneHour);
+        let six_hours = render_usage(metrics.clone(), UsageRange::SixHours);
+        let day = render_usage(metrics, UsageRange::OneDay);
+
+        assert!(one_hour.contains("data-range=\"1h\""), "{one_hour}");
+        assert!(one_hour.contains("class=\"line\""), "{one_hour}");
+        assert!(one_hour.contains("1h window"), "{one_hour}");
+        assert!(
+            !one_hour.contains("6h window"),
+            "the 1h view must not draw the 6h window: {one_hour}"
+        );
+
+        assert!(six_hours.contains("data-range=\"6h\""), "{six_hours}");
+        assert!(six_hours.contains("class=\"line\""), "{six_hours}");
+        assert!(six_hours.contains("6h window"), "{six_hours}");
+        assert!(
+            !six_hours.contains("1h window"),
+            "the 6h view must not draw the 1h window: {six_hours}"
+        );
+
+        assert!(
+            !day.contains("class=\"line\""),
+            "a range without its own history must not borrow another range's samples: {day}"
+        );
+        assert!(day.contains("24h unavailable"), "{day}");
+        assert_ne!(one_hour, six_hours);
     }
 
     #[test]
@@ -1531,13 +1543,25 @@ mod tests {
             ..MetricsView::default()
         };
         assert_eq!(
-            usage_series(&metrics, "cpu"),
+            usage_series(&metrics, "1h", "cpu"),
             Err(RangeUnavailable::NoSamples)
         );
-        metrics.cpu = Series::with_samples([10, 20]);
-        assert_eq!(usage_series(&metrics, "cpu"), Ok(&metrics.cpu));
+        metrics.offer("1h", "cpu", 10);
+        metrics.offer("1h", "cpu", 20);
+        assert_eq!(
+            usage_series(&metrics, "1h", "cpu"),
+            Ok(metrics.series("1h", "cpu").unwrap())
+        );
+        assert_eq!(
+            usage_series(&metrics, "6h", "cpu"),
+            Err(RangeUnavailable::NoSamples),
+            "samples recorded for one range do not stand in for another"
+        );
         metrics.source = MetricSource::Absent;
-        assert_eq!(usage_series(&metrics, "cpu"), Err(RangeUnavailable::Source));
+        assert_eq!(
+            usage_series(&metrics, "1h", "cpu"),
+            Err(RangeUnavailable::Source)
+        );
     }
 
     #[test]

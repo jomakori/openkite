@@ -1,9 +1,10 @@
-//! Metrics model: where samples come from, the bounded history a chart draws, the
-//! pause rule for hidden surfaces, and the threshold a reading is judged against.
+//! Metrics model: where samples come from, the bounded history a chart draws, and
+//! the threshold a reading is judged against.
 //!
-//! Nothing here queries. The caller decides which source answered and feeds samples
-//! in; a surface that is not on screen never asks for one, which is what lets a
-//! hidden chart cost nothing.
+//! Nothing here queries: the server supplies timestamped windows and a chart draws
+//! only the range selected.
+
+use std::collections::BTreeMap;
 
 /// Samples a series keeps. One minute at a 5 s scrape fills this; older samples age out.
 pub const SAMPLE_CAP: usize = 60;
@@ -69,13 +70,9 @@ impl MetricSource {
     }
 }
 
-/// The metrics a surface draws with: which source answered, the band it judges by, and
-/// the window of aggregate samples for each metric. This is what the overview board
-/// carries so its charts need no second fetch.
+/// The windows for one time range.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct MetricsView {
-    pub source: MetricSource,
-    pub threshold: Threshold,
+pub struct MetricWindow {
     pub cpu: Series,
     pub mem: Series,
     /// Network throughput window; empty until a real source supplies samples
@@ -85,7 +82,7 @@ pub struct MetricsView {
     pub disk: Series,
 }
 
-impl MetricsView {
+impl MetricWindow {
     /// The window for a metric key (`"cpu"`, `"mem"`, `"net"`, `"disk"`).
     pub fn series(&self, metric: &str) -> Option<&Series> {
         match metric {
@@ -109,9 +106,47 @@ impl MetricsView {
     }
 
     /// Tone of a metric's latest reading.
-    pub fn tone(&self, metric: &str) -> Tone {
+    pub fn tone(&self, metric: &str, threshold: Threshold) -> Tone {
         self.series(metric)
-            .map(|series| series.tone(self.threshold))
+            .map(|series| series.tone(threshold))
+            .unwrap_or_default()
+    }
+}
+
+/// The metrics a surface draws with: which source answered, the band it judges by, and
+/// the server-provided windows for each selectable range. This is what the overview board
+/// carries so its charts need no second fetch.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct MetricsView {
+    pub source: MetricSource,
+    pub threshold: Threshold,
+    /// Samples per range id (`1h`, `6h`, `24h`); a missing range has no history yet.
+    pub ranges: BTreeMap<String, MetricWindow>,
+}
+
+impl MetricsView {
+    /// The windows for `range`, when that range has any recorded history.
+    pub fn window(&self, range: &str) -> Option<&MetricWindow> {
+        self.ranges.get(range)
+    }
+
+    /// The window for a metric in `range` (`"cpu"`, `"mem"`, `"net"`, `"disk"`).
+    pub fn series(&self, range: &str, metric: &str) -> Option<&Series> {
+        self.ranges.get(range)?.series(metric)
+    }
+
+    /// Offers one reading to a metric's window for `range`; unknown keys are dropped.
+    pub fn offer(&mut self, range: &str, metric: &str, pct: u8) {
+        self.ranges
+            .entry(range.to_owned())
+            .or_default()
+            .offer(metric, pct);
+    }
+
+    /// Tone of a metric's latest reading in `range`.
+    pub fn tone(&self, range: &str, metric: &str) -> Tone {
+        self.window(range)
+            .map(|window| window.tone(metric, self.threshold))
             .unwrap_or_default()
     }
 }
@@ -251,62 +286,6 @@ pub struct Spark {
     pub area: String,
 }
 
-/// A chart's live buffer. It takes a sample only while its surface is visible, so a
-/// folded panel or an off-screen list stops accumulating; `skipped` is the count of
-/// samples offered while hidden, which is what the pause behaviour is asserted on.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ChartFeed {
-    series: Series,
-    visible: bool,
-    skipped: usize,
-}
-
-impl Default for ChartFeed {
-    fn default() -> Self {
-        ChartFeed::new(SAMPLE_CAP)
-    }
-}
-
-impl ChartFeed {
-    pub fn new(cap: usize) -> Self {
-        ChartFeed {
-            series: Series::new(cap),
-            visible: true,
-            skipped: 0,
-        }
-    }
-
-    /// Show or hide the surface the feed belongs to. Hiding keeps the history, so the
-    /// chart comes back with the window it had rather than an empty box.
-    pub fn set_visible(&mut self, visible: bool) {
-        self.visible = visible;
-    }
-
-    pub fn is_visible(&self) -> bool {
-        self.visible
-    }
-
-    /// Offers one sample. Returns whether it was taken; a hidden feed drops it and
-    /// counts the drop.
-    pub fn offer(&mut self, sample: u8) -> bool {
-        if !self.visible {
-            self.skipped += 1;
-            return false;
-        }
-        self.series.push(sample);
-        true
-    }
-
-    pub fn series(&self) -> &Series {
-        &self.series
-    }
-
-    /// Samples dropped because the surface was hidden.
-    pub fn skipped(&self) -> usize {
-        self.skipped
-    }
-}
-
 /// The band a reading is judged against: `warn` from 70, `crit` from 85, matching the
 /// reference gauges. A threshold also draws the marked line on a chart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -441,35 +420,21 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_chart_takes_no_samples_and_says_how_many_it_dropped() {
-        let mut feed = ChartFeed::default();
-        assert!(feed.offer(40));
-        feed.set_visible(false);
-        for _ in 0..5 {
-            assert!(!feed.offer(90));
-        }
-        assert_eq!(feed.series().len(), 1);
-        assert_eq!(feed.skipped(), 5);
-
-        feed.set_visible(true);
-        assert!(feed.offer(55));
-        assert_eq!(feed.series().samples(), &[40, 55]);
-        assert_eq!(feed.skipped(), 5);
-    }
-
-    #[test]
-    fn a_view_feeds_each_metric_its_own_window() {
+    fn a_view_feeds_each_metric_its_own_window_per_range() {
         let mut view = MetricsView::default();
         assert_eq!(view.source, MetricSource::Absent);
-        view.offer("cpu", 30);
-        view.offer("cpu", 88);
-        view.offer("mem", 12);
-        view.offer("gpu", 99);
-        assert_eq!(view.series("cpu").unwrap().samples(), &[30, 88]);
-        assert_eq!(view.series("mem").unwrap().samples(), &[12]);
-        assert_eq!(view.tone("cpu"), Tone::Crit);
-        assert_eq!(view.tone("mem"), Tone::Normal);
-        assert!(view.series("gpu").is_none());
+        view.offer("1h", "cpu", 30);
+        view.offer("1h", "cpu", 88);
+        view.offer("1h", "mem", 12);
+        view.offer("6h", "cpu", 44);
+        view.offer("1h", "gpu", 99);
+        assert_eq!(view.series("1h", "cpu").unwrap().samples(), &[30, 88]);
+        assert_eq!(view.series("1h", "mem").unwrap().samples(), &[12]);
+        assert_eq!(view.series("6h", "cpu").unwrap().samples(), &[44]);
+        assert_eq!(view.tone("1h", "cpu"), Tone::Crit);
+        assert_eq!(view.tone("1h", "mem"), Tone::Normal);
+        assert!(view.series("1h", "gpu").is_none());
+        assert!(view.series("24h", "cpu").is_none());
     }
 
     #[test]

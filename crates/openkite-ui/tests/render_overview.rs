@@ -343,8 +343,12 @@ fn the_everywhere_widgets_cover_the_data_they_claim() {
 fn usage_has_four_clickable_chart_cards_and_no_gauges() {
     let mut d = data();
     d.metrics.source = openkite_ui::metrics::MetricSource::MetricsServer;
-    d.metrics.cpu = openkite_ui::metrics::Series::with_samples([12u8, 30, 48]);
-    d.metrics.mem = openkite_ui::metrics::Series::with_samples([40u8, 55, 70]);
+    for pct in [12u8, 30, 48] {
+        d.metrics.offer("1h", "cpu", pct);
+    }
+    for pct in [40u8, 55, 70] {
+        d.metrics.offer("1h", "mem", pct);
+    }
     let html = render(layout(), d);
     assert!(!html.contains("class=\"meter\""), "gauges are gone: {html}");
     assert!(!html.contains("UsageGauges"), "{html}");
@@ -409,11 +413,15 @@ fn the_usage_panel_is_always_open_with_range_tabs() {
 }
 
 #[test]
-fn the_usage_panel_plots_non_empty_untimed_samples_instead_of_range_unavailable() {
+fn the_usage_panel_plots_the_selected_range_samples_and_marks_empty_metrics_no_samples() {
     let mut d = data();
     d.metrics.source = openkite_ui::metrics::MetricSource::MetricsServer;
-    d.metrics.cpu = openkite_ui::metrics::Series::with_samples([12u8, 30, 48]);
-    d.metrics.mem = openkite_ui::metrics::Series::with_samples([40u8, 55, 70]);
+    for pct in [12u8, 30, 48] {
+        d.metrics.offer("1h", "cpu", pct);
+    }
+    for pct in [40u8, 55, 70] {
+        d.metrics.offer("1h", "mem", pct);
+    }
     let html = render(layout(), d);
     let band = html
         .split("data-od-id=\"usage-trends\"")
