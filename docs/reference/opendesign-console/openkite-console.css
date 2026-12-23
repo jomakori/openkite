@@ -469,6 +469,10 @@ button:focus-visible,input:focus-visible,[tabindex]:focus-visible{
   overflow:hidden;
 }
 .table-wrap{overflow-x:auto}
+.table-wrap.virtual-scroll{max-height:min(70vh,640px);overflow-y:auto}
+.table-wrap.virtual-scroll .resource-table thead th{position:sticky;top:0;z-index:1;background:var(--surface)}
+.resource-table tbody tr.virtual-gap{cursor:default}
+.resource-table tbody tr.virtual-gap td{padding:0;border:0}
 .resource-table{
   width:100%;
   border-collapse:collapse;
