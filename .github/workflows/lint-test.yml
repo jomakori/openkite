@@ -224,7 +224,7 @@ jobs:
       - name: Run the test suite
         run: cargo test --workspace --exclude openkite-desktop
       - name: Run the parity gate against a seeded cluster
-        run: cargo test -p openkite-web --features fixtures --test parity
+        run: cargo test -p openkite-web --features fixtures --test parity --test dock_choices
 
   benchmark-volume:
     name: Benchmark Volume
@@ -281,7 +281,7 @@ jobs:
     needs: require-label
     if: needs.require-label.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
@@ -333,6 +333,61 @@ jobs:
           ls -l dist/openkite_bg.wasm
       - name: Run the hydrate feature tests against the built bundle
         run: OPENKITE_WEB_ASSETS="$PWD/dist" cargo test -p openkite-web --features hydrate
+      - name: Build the browser binary for end-to-end checks
+        env:
+          OPENKITE_WEB_ASSETS: ${{ github.workspace }}/dist
+        run: cargo build -p openkite-web --features hydrate,fixtures
+      - name: Install Python for the browser test runner
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the browser test runner
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check playwright==1.49.1
+          python3 -m playwright install --with-deps chromium
+      - name: Start the fixtures console
+        run: |
+          set -euo pipefail
+          PORT=18080 OPENKITE_DATA_MODE=fixtures OPENKITE_WEB_ASSETS="$PWD/dist" \
+            ./target/debug/openkite-web >"$RUNNER_TEMP/openkite-e2e.log" 2>&1 &
+          echo $! >"$RUNNER_TEMP/openkite-e2e.pid"
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "the fixtures console did not become healthy" >&2
+          cat "$RUNNER_TEMP/openkite-e2e.log" >&2
+          exit 1
+      - name: Run the console dock browser checks
+        env:
+          OPENKITE_URL: http://127.0.0.1:18080
+          OPENKITE_E2E_SHOT: artifacts/console-add-menu.png
+        run: python3 scripts/console_dock_e2e.py
+      - name: Upload the console dock evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: console-dock-e2e
+          path: |
+            artifacts/console-add-menu.png
+            ${{ runner.temp }}/openkite-e2e.log
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Stop the fixtures console
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/openkite-e2e.pid" ]; then
+            pid="$(cat "$RUNNER_TEMP/openkite-e2e.pid")"
+            kill "$pid" 2>/dev/null || true
+            for _ in $(seq 1 10); do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            kill -9 "$pid" 2>/dev/null || true
+          fi
 
   resolve-version:
     name: Resolve Version

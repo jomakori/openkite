@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{Event, Namespace, Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::api::{Api, ListParams};
@@ -72,6 +73,19 @@ pub enum PodLookup {
     Found,
     Missing,
     Unknown(String),
+}
+
+/// One add-tab choice: the workload row the dock offers and the pod it resolves to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DockChoice {
+    pub id: String,
+    pub name: String,
+    pub namespace: String,
+    pub containers: Vec<String>,
+    pub workload_kind: String,
+    pub workload_name: String,
+    pub subtitle: String,
+    pub status: Option<String>,
 }
 
 /// Minimal valid manifest for the create dialog. The console asks only for a name and
@@ -1129,6 +1143,233 @@ impl Live {
                 ActionFailure::bad_request(format!("no pods found for {kind_key} '{name}'"))
             })?;
         Ok((chosen.1.clone(), chosen.2.clone()))
+    }
+
+    /// Workload choices for the dock's add-tab menu, one per workload row with a pod target.
+    pub async fn dock_choices(&self) -> Vec<DockChoice> {
+        let Live::Connected(engine) = self else {
+            return Vec::new();
+        };
+        let Some(mut pods) = timed(list_all::<Pod>(engine.client())).await else {
+            return Vec::new();
+        };
+        pods.retain(|pod| pod_ns_name(pod).is_some());
+        pods.sort_by(|a, b| pod_ns_name(a).cmp(&pod_ns_name(b)));
+        let pods: Vec<&Pod> = pods.iter().collect();
+        let mut choices: Vec<DockChoice> = Vec::new();
+
+        for pod in &pods {
+            let Some((namespace, name)) = pod_ns_name(pod) else {
+                continue;
+            };
+            choices.push(DockChoice {
+                id: format!("pod/{namespace}/{name}"),
+                name: name.to_owned(),
+                namespace: namespace.to_owned(),
+                containers: pod_containers(pod),
+                workload_kind: "Pods".to_owned(),
+                workload_name: name.to_owned(),
+                subtitle: pod_subtitle(pod, namespace),
+                status: pod.status.as_ref().and_then(|status| status.phase.clone()),
+            });
+        }
+
+        let fixture_targets = cfg!(feature = "fixtures") && engine.context() == "fixtures";
+        let replica_sets = timed(list_all::<ReplicaSet>(engine.client())).await;
+        if let Some(mut deployments) = timed(list_all::<Deployment>(engine.client())).await {
+            deployments.sort_by_key(|obj| {
+                (
+                    obj.metadata.namespace.clone().unwrap_or_default(),
+                    obj.metadata.name.clone().unwrap_or_default(),
+                )
+            });
+            for deployment in &deployments {
+                let Some((namespace, name)) = meta_ns_name(&deployment.metadata) else {
+                    continue;
+                };
+                let owned = replica_sets
+                    .as_ref()
+                    .map(|sets| replica_sets_owned_by_deployment(sets, name))
+                    .unwrap_or_default();
+                let target = best_pod(&pods, |pod| {
+                    pod_ns_name(pod).is_some_and(|(pod_ns, _)| pod_ns == namespace)
+                        && controller_owner(pod).is_some_and(|(kind, owner)| {
+                            kind == "ReplicaSet"
+                                && owned.contains(&(namespace.to_owned(), owner.to_owned()))
+                        })
+                })
+                .or_else(|| {
+                    if !fixture_targets {
+                        return None;
+                    }
+                    best_pod(&pods, |pod| {
+                        pod_ns_name(pod).is_some_and(|(pod_ns, _)| pod_ns == namespace)
+                            && pod_matches_name(pod, name)
+                    })
+                });
+                let Some(pod) = target else {
+                    continue;
+                };
+                let status = deployment.status.as_ref().map(|status| {
+                    let desired = deployment.spec.replicas.or(status.replicas).unwrap_or(0);
+                    let ready = status
+                        .available_replicas
+                        .or(status.ready_replicas)
+                        .unwrap_or(0);
+                    format!("{ready}/{desired}")
+                });
+                push_workload_choice(&mut choices, pod, "Deployments", "deployment", name, status);
+            }
+        }
+
+        if let Some(mut sets) = timed(list_all::<StatefulSet>(engine.client())).await {
+            sets.sort_by_key(|obj| {
+                (
+                    obj.metadata.namespace.clone().unwrap_or_default(),
+                    obj.metadata.name.clone().unwrap_or_default(),
+                )
+            });
+            for set in &sets {
+                let Some((namespace, name)) = meta_ns_name(&set.metadata) else {
+                    continue;
+                };
+                let target = best_pod(&pods, |pod| owned_by(pod, namespace, "StatefulSet", name));
+                let Some(pod) = target else {
+                    continue;
+                };
+                let status = set.status.as_ref().map(|status| {
+                    let desired = set.spec.replicas.unwrap_or(status.replicas);
+                    format!("{}/{}", status.ready_replicas.unwrap_or(0), desired)
+                });
+                push_workload_choice(
+                    &mut choices,
+                    pod,
+                    "StatefulSets",
+                    "statefulset",
+                    name,
+                    status,
+                );
+            }
+        }
+
+        if let Some(mut sets) = timed(list_all::<DaemonSet>(engine.client())).await {
+            sets.sort_by_key(|obj| {
+                (
+                    obj.metadata.namespace.clone().unwrap_or_default(),
+                    obj.metadata.name.clone().unwrap_or_default(),
+                )
+            });
+            for set in &sets {
+                let Some((namespace, name)) = meta_ns_name(&set.metadata) else {
+                    continue;
+                };
+                let target = best_pod(&pods, |pod| owned_by(pod, namespace, "DaemonSet", name));
+                let Some(pod) = target else {
+                    continue;
+                };
+                let status = set.status.as_ref().map(|status| {
+                    format!(
+                        "{}/{}",
+                        status.number_ready, status.desired_number_scheduled
+                    )
+                });
+                push_workload_choice(&mut choices, pod, "DaemonSets", "daemonset", name, status);
+            }
+        }
+
+        let mut jobs = timed(list_all::<Job>(engine.client())).await;
+        if let Some(list) = jobs.as_mut() {
+            list.sort_by_key(|obj| {
+                (
+                    obj.metadata.namespace.clone().unwrap_or_default(),
+                    obj.metadata.name.clone().unwrap_or_default(),
+                )
+            });
+        }
+        if let Some(list) = &jobs {
+            for job in list {
+                let Some((namespace, name)) = meta_ns_name(&job.metadata) else {
+                    continue;
+                };
+                let target = best_pod(&pods, |pod| owned_by(pod, namespace, "Job", name));
+                let Some(pod) = target else {
+                    continue;
+                };
+                push_workload_choice(&mut choices, pod, "Jobs", "job", name, job_status(job));
+            }
+        }
+
+        if let Some(mut cronjobs) = timed(list_all::<CronJob>(engine.client())).await {
+            cronjobs.sort_by_key(|obj| {
+                (
+                    obj.metadata.namespace.clone().unwrap_or_default(),
+                    obj.metadata.name.clone().unwrap_or_default(),
+                )
+            });
+            for cronjob in &cronjobs {
+                let Some((namespace, name)) = meta_ns_name(&cronjob.metadata) else {
+                    continue;
+                };
+                let owned_jobs: BTreeSet<(String, String)> = jobs
+                    .as_ref()
+                    .map(|list| {
+                        list.iter()
+                            .filter(|job| {
+                                job.metadata.namespace.as_deref() == Some(namespace)
+                                    && job.metadata.owner_references.as_ref().is_some_and(
+                                        |owners| {
+                                            owners.iter().any(|owner| {
+                                                owner.kind == "CronJob" && owner.name == name
+                                            })
+                                        },
+                                    )
+                            })
+                            .filter_map(|job| {
+                                Some((namespace.to_owned(), job.metadata.name.clone()?))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let target = best_pod(&pods, |pod| {
+                    pod_ns_name(pod).is_some_and(|(pod_ns, _)| pod_ns == namespace)
+                        && controller_owner(pod).is_some_and(|(kind, owner)| {
+                            kind == "Job"
+                                && owned_jobs.contains(&(namespace.to_owned(), owner.to_owned()))
+                        })
+                });
+                let Some(pod) = target else {
+                    continue;
+                };
+                let suspended = cronjob.spec.suspend.unwrap_or(false);
+                let status = Some(if suspended { "Suspended" } else { "Active" }.to_owned());
+                push_workload_choice(&mut choices, pod, "CronJobs", "cronjob", name, status);
+            }
+        }
+
+        if let Some(mut sets) = replica_sets {
+            sets.sort_by_key(|obj| {
+                (
+                    obj.metadata.namespace.clone().unwrap_or_default(),
+                    obj.metadata.name.clone().unwrap_or_default(),
+                )
+            });
+            for set in &sets {
+                let Some((namespace, name)) = meta_ns_name(&set.metadata) else {
+                    continue;
+                };
+                let target = best_pod(&pods, |pod| owned_by(pod, namespace, "ReplicaSet", name));
+                let Some(pod) = target else {
+                    continue;
+                };
+                let status = set.status.as_ref().map(|status| {
+                    let desired = set.spec.replicas.unwrap_or(status.replicas);
+                    format!("{}/{}", status.ready_replicas.unwrap_or(0), desired)
+                });
+                push_workload_choice(&mut choices, pod, "ReplicaSets", "replicaset", name, status);
+            }
+        }
+
+        choices
     }
 
     /// Dry-run or apply an edited manifest, gated by the same update permission as edit.
@@ -2226,6 +2467,120 @@ fn metric_key(item: &DynamicObject) -> Option<String> {
         Some(namespace) => format!("{namespace}/{name}"),
         None => name,
     })
+}
+
+/// Namespace and name of an object's metadata, when both are non-empty.
+fn meta_ns_name(
+    meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta,
+) -> Option<(&str, &str)> {
+    let namespace = meta.namespace.as_deref()?;
+    let name = meta.name.as_deref()?;
+    (!namespace.is_empty() && !name.is_empty()).then_some((namespace, name))
+}
+
+/// Namespace and name of a pod, when both are non-empty.
+fn pod_ns_name(pod: &Pod) -> Option<(&str, &str)> {
+    meta_ns_name(&pod.metadata)
+}
+
+/// Container names declared on a pod.
+fn pod_containers(pod: &Pod) -> Vec<String> {
+    pod.spec
+        .as_ref()
+        .map(|spec| spec.containers.iter().map(|c| c.name.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Whether a pod reports the Running phase.
+fn pod_running(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        == Some("Running")
+}
+
+/// Add-menu sub-line for a pod row: `namespace · node`, or the namespace alone.
+fn pod_subtitle(pod: &Pod, namespace: &str) -> String {
+    match pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.node_name.as_deref())
+        .filter(|node| !node.is_empty())
+    {
+        Some(node) => format!("{namespace} · {node}"),
+        None => namespace.to_owned(),
+    }
+}
+
+/// Whether a pod's labels or name prefix tie it to a deployment when owner refs are absent.
+fn pod_matches_name(pod: &Pod, workload: &str) -> bool {
+    let labelled = pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get("app"))
+        .is_some_and(|app| app == workload);
+    let prefixed = pod
+        .metadata
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(&format!("{workload}-")));
+    labelled || prefixed
+}
+
+/// Whether a pod's controller owner is the named workload kind in that namespace.
+fn owned_by(pod: &Pod, namespace: &str, kind: &str, name: &str) -> bool {
+    pod_ns_name(pod).is_some_and(|(pod_ns, _)| pod_ns == namespace)
+        && controller_owner(pod)
+            .is_some_and(|(owner_kind, owner)| owner_kind == kind && owner == name)
+}
+
+/// Best pod target from sorted pods: the first Running one, else the first.
+fn best_pod<'a>(pods: &[&'a Pod], matches: impl Fn(&Pod) -> bool) -> Option<&'a Pod> {
+    let candidates: Vec<&Pod> = pods.iter().copied().filter(|pod| matches(pod)).collect();
+    candidates
+        .iter()
+        .copied()
+        .find(|pod| pod_running(pod))
+        .or_else(|| candidates.first().copied())
+}
+
+/// Status pill text for a Job row.
+fn job_status(job: &Job) -> Option<String> {
+    let status = job.status.as_ref()?;
+    if status.failed.unwrap_or(0) > 0 {
+        Some("Failed".to_owned())
+    } else if status.succeeded.unwrap_or(0) > 0 {
+        Some("Complete".to_owned())
+    } else if status.active.unwrap_or(0) > 0 {
+        Some("Active".to_owned())
+    } else {
+        None
+    }
+}
+
+/// Appends one workload row whose target pod resolved to a real pod.
+fn push_workload_choice(
+    choices: &mut Vec<DockChoice>,
+    pod: &Pod,
+    kind: &str,
+    prefix: &str,
+    workload: &str,
+    status: Option<String>,
+) {
+    let Some((namespace, name)) = pod_ns_name(pod) else {
+        return;
+    };
+    choices.push(DockChoice {
+        id: format!("{prefix}/{namespace}/{workload}"),
+        name: name.to_owned(),
+        namespace: namespace.to_owned(),
+        containers: pod_containers(pod),
+        workload_kind: kind.to_owned(),
+        workload_name: workload.to_owned(),
+        subtitle: format!("{namespace} · {name}"),
+        status,
+    });
 }
 
 /// The controlling owner reference of a pod, when one names it.

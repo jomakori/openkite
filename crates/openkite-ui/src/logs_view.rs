@@ -77,6 +77,20 @@ pub const DOCK_SHORTCUT_SCRIPT: &str = r#"(() => {
   });
 })()"#;
 
+/// Positions the open add-tab menu next to the `#addTab` anchor, flipping above on overflow.
+pub const ADD_MENU_POSITION_SCRIPT: &str = r#"(() => {
+  const menu = document.querySelector('.add-menu');
+  const anchor = document.querySelector('#addTab');
+  if (!menu || !anchor) return;
+  menu.hidden = false;
+  const r = anchor.getBoundingClientRect(), w = menu.offsetWidth, h = menu.offsetHeight;
+  menu.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left)) + 'px';
+  const top = r.bottom + h + 8 > window.innerHeight ? Math.max(8, r.top - h - 4) : r.bottom + 4;
+  menu.style.top = Math.max(8, Math.min(window.innerHeight - h - 8, top)) + 'px';
+  const inp = menu.querySelector('#amInput');
+  if (inp && window.matchMedia && window.matchMedia('(hover:hover)').matches) inp.focus();
+})()"#;
+
 /// Browser tab drag: reorder in the strip, or drop on the dock body's left/right (top/bottom on
 /// narrow screens) split zones. The gesture mirrors the console mockup — 6 px pointer threshold,
 /// 300 ms touch long-press with a 10 px cancel radius, pointer capture for the whole drag, a
@@ -420,6 +434,7 @@ pub fn Dock(props: DockProps) -> Element {
     let add_rows = dock.add_menu_rows();
     let add_selected = dock.add_menu.selected;
     let add_query = dock.add_menu.query.clone();
+    let add_query_trim = add_query.trim().to_string();
     let add_mode = dock.add_menu.mode;
     let menu_key = move |event: KeyboardEvent| {
         let key = match event.key() {
@@ -427,7 +442,7 @@ pub fn Dock(props: DockProps) -> Element {
             Key::ArrowDown => Some(AddMenuKey::Down),
             Key::Enter => Some(AddMenuKey::Enter),
             Key::Escape => Some(AddMenuKey::Escape),
-            Key::Tab => Some(AddMenuKey::Tab),
+            Key::Tab if !event.modifiers().contains(Modifiers::SHIFT) => Some(AddMenuKey::Tab),
             _ => None,
         };
         if let Some(key) = key {
@@ -629,158 +644,6 @@ pub fn Dock(props: DockProps) -> Element {
                         span { class: "ic", dangerous_inner_html: "{icon(\"close\")}" }
                     }
                 }
-                if add_open {
-                    div {
-                        class: "add-menu-backdrop",
-                        style: "position:fixed;inset:0;z-index:129;background:transparent",
-                        onclick: move |_| action.call(DockAction::CloseAddMenu),
-                    }
-                    div { class: "add-menu", style: "position:fixed;right:12px;bottom:64px;z-index:130;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-sm);box-shadow:var(--shadow-terminal)",
-                        div { class: "am-search",
-                            label { class: "search-field",
-                                input {
-                                    r#type: "search",
-                                    placeholder: "Search pods…",
-                                    aria_label: "Search pods for a log tab",
-                                    value: "{add_query}",
-                                    oninput: move |event| action.call(DockAction::SetAddMenuQuery(event.value())),
-                                    onkeydown: menu_key,
-                                }
-                            }
-                            button {
-                                class: if add_mode == AddMenuMode::Shell { "am-mode active" } else { "am-mode" },
-                                r#type: "button",
-                                aria_pressed: if add_mode == AddMenuMode::Shell { "true" } else { "false" },
-                                onclick: move |_| {
-                                    let next = if add_mode == AddMenuMode::Shell {
-                                        AddMenuMode::Logs
-                                    } else {
-                                        AddMenuMode::Shell
-                                    };
-                                    action.call(DockAction::SetAddMenuMode(next));
-                                },
-                                "Shell"
-                            }
-                        }
-                        div { class: "am-list", role: "listbox", onkeydown: menu_key,
-                            if add_rows.is_empty() {
-                                p { class: "muted-note am-empty", "No pod matches this search." }
-                            }
-                            for (at, row) in add_rows.iter().enumerate() {
-                                {
-                                    let pod_id = row.pod_id.clone();
-                                    let label = row.label.clone();
-                                    let detail = row.detail.clone();
-                                    let group = row.group.clone();
-                                    let show_group = at == 0 || add_rows[at - 1].group != group;
-                                    let containers = row.containers.clone();
-                                    let selected_row = at == add_selected;
-                                    rsx! {
-                                        if show_group {
-                                            div { class: "am-group", role: "presentation", "{group}" }
-                                        }
-                                        div {
-                                            class: if selected_row { "am-pod selected" } else { "am-pod" },
-                                            "data-pod": "{pod_id}",
-                                            span { class: "am-main",
-                                                span { class: "am-l", "{label}" }
-                                                span { class: "am-s", "{detail}" }
-                                            }
-                                            if containers.is_empty() {
-                                                button {
-                                                    r#type: "button",
-                                                    class: "am-row",
-                                                    role: "option",
-                                                    "aria-selected": if selected_row { "true" } else { "false" },
-                                                    "data-add": "logs",
-                                                    onclick: {
-                                                        let pod_id = pod_id.clone();
-                                                        move |_| {
-                                                            action.call(DockAction::AddPane(pod_id.clone()));
-                                                            action.call(DockAction::CloseAddMenu);
-                                                        }
-                                                    },
-                                                    "Logs"
-                                                }
-                                                button {
-                                                    r#type: "button",
-                                                    class: "am-row",
-                                                    role: "option",
-                                                    "data-add": "shell",
-                                                    disabled: !can_terminal,
-                                                    onclick: {
-                                                        let pod_id = pod_id.clone();
-                                                        move |_| {
-                                                            action.call(add_menu_shell_action(
-                                                                &pod_id, None,
-                                                            ));
-                                                            action.call(DockAction::CloseAddMenu);
-                                                        }
-                                                    },
-                                                    "Shell"
-                                                }
-                                            } else {
-                                                for container in containers.iter() {
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "am-row",
-                                                        role: "option",
-                                                        "aria-selected": if selected_row { "true" } else { "false" },
-                                                        "data-add": "logs",
-                                                        "data-container": "{container}",
-                                                        onclick: {
-                                                            let pod_id = pod_id.clone();
-                                                            let container = container.clone();
-                                                            move |_| {
-                                                                action.call(DockAction::AddPane(pod_id.clone()));
-                                                                action.call(DockAction::SetContainer(container.clone()));
-                                                                action.call(DockAction::CloseAddMenu);
-                                                            }
-                                                        },
-                                                        "Logs · {container}"
-                                                    }
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "am-row",
-                                                        role: "option",
-                                                        "data-add": "shell",
-                                                        "data-container": "{container}",
-                                                        disabled: !can_terminal,
-                                                        onclick: {
-                                                            let pod_id = pod_id.clone();
-                                                            let container = container.clone();
-                                                            move |_| {
-                                                                action.call(add_menu_shell_action(
-                                                                    &pod_id,
-                                                                    Some(container.as_str()),
-                                                                ));
-                                                                action.call(DockAction::CloseAddMenu);
-                                                            }
-                                                        },
-                                                        "Shell · {container}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        div { class: "am-foot",
-                            button {
-                                r#type: "button",
-                                class: "menu-item",
-                                "data-add": "terminal",
-                                onclick: move |_| {
-                                    action.call(DockAction::NewTerminal);
-                                    action.call(DockAction::CloseAddMenu);
-                                },
-                                span { class: "ic", dangerous_inner_html: "{icon(\"terminal\")}" }
-                                span { "New terminal" }
-                            }
-                        }
-                    }
-                }
             }
             input {
                 id: "dockDragBridge",
@@ -884,6 +747,117 @@ pub fn Dock(props: DockProps) -> Element {
                 }
             }
             }
+            }
+            if add_open {
+                div {
+                    class: "add-menu-backdrop",
+                    style: "position:fixed;inset:0;z-index:129;background:transparent",
+                    onclick: move |_| action.call(DockAction::CloseAddMenu),
+                }
+                div { class: "row-menu add-menu", role: "menu",
+                    div { class: "am-search",
+                        label { class: "search-field",
+                            svg { class: "icon", "aria-hidden": "true", use { href: "#i-search" } }
+                            input {
+                                id: "amInput",
+                                r#type: "search",
+                                placeholder: "Search pods, deployments, jobs…",
+                                aria_label: "Search workloads for logs",
+                                role: "combobox",
+                                aria_expanded: "true",
+                                aria_controls: "amList",
+                                autocomplete: "off",
+                                spellcheck: "false",
+                                value: "{add_query}",
+                                oninput: move |event| action.call(DockAction::SetAddMenuQuery(event.value())),
+                                onkeydown: menu_key,
+                            }
+                        }
+                    }
+                    div { class: "am-modes", role: "group", aria_label: "Open as",
+                        button {
+                            class: if add_mode == AddMenuMode::Logs { "chip active" } else { "chip" },
+                            r#type: "button",
+                            "data-mode": "logs",
+                            aria_pressed: if add_mode == AddMenuMode::Logs { "true" } else { "false" },
+                            onclick: move |_| action.call(DockAction::SetAddMenuMode(AddMenuMode::Logs)),
+                            "Logs"
+                        }
+                        button {
+                            class: if add_mode == AddMenuMode::Shell { "chip active" } else { "chip" },
+                            r#type: "button",
+                            "data-mode": "shell",
+                            aria_pressed: if add_mode == AddMenuMode::Shell { "true" } else { "false" },
+                            onclick: move |_| action.call(DockAction::SetAddMenuMode(AddMenuMode::Shell)),
+                            "Shell"
+                        }
+                    }
+                    div { class: "am-list", id: "amList", role: "listbox", onkeydown: menu_key,
+                        if add_rows.is_empty() {
+                            p { class: "muted-note am-empty", "No pod or workload matches “{add_query_trim}”." }
+                        }
+                        for (at, row) in add_rows.iter().enumerate() {
+                            {
+                                let label = row.label.clone();
+                                let detail = row.detail.clone();
+                                let group = row.group.clone();
+                                let status_text = row.status.clone().unwrap_or_default();
+                                let status_pill = if status_text.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("pill {}", status_tone(&status_text))
+                                };
+                                let status_dot = if status_text.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("dot {}", tone_dot(status_tone(&status_text)))
+                                };
+                                let kind_icon = workload_icon(&row.group);
+                                let show_group = at == 0 || add_rows[at - 1].group != group;
+                                let selected_row = at == add_selected;
+                                rsx! {
+                                    if show_group {
+                                        div { class: "menu-group", role: "presentation", "{group}" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "am-row",
+                                        role: "option",
+                                        id: "am{at}",
+                                        "data-i": "{at}",
+                                        "aria-selected": if selected_row { "true" } else { "false" },
+                                        onclick: move |_| action.call(DockAction::PickAddMenuRow(at)),
+                                        onpointerenter: move |_| action.call(DockAction::SelectAddMenuRow(at)),
+                                        svg { class: "icon", "aria-hidden": "true", use { href: "#i-{kind_icon}" } }
+                                        span { class: "am-main",
+                                            span { class: "am-l", "{label}" }
+                                            span { class: "am-s", "{detail}" }
+                                        }
+                                        if !status_text.is_empty() {
+                                            span { class: "{status_pill}",
+                                                span { class: "{status_dot}" }
+                                                "{status_text}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "am-foot",
+                        button {
+                            r#type: "button",
+                            class: "cm-act",
+                            "data-new": "term",
+                            onclick: move |_| {
+                                action.call(DockAction::NewTerminal);
+                                action.call(DockAction::CloseAddMenu);
+                            },
+                            svg { class: "icon", "aria-hidden": "true", use { href: "#i-terminal" } }
+                            "New terminal"
+                        }
+                    }
+                }
             }
         }
     }
@@ -1141,4 +1115,46 @@ fn log_line_class(hit: bool, highlighted: bool) -> String {
 
 fn icon(name: &str) -> String {
     format!("<svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-{name}\"></use></svg>")
+}
+
+/// Mockup icon symbol for a workload kind group label.
+fn workload_icon(kind: &str) -> &'static str {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "deployments" | "replicasets" => "deploy",
+        "statefulsets" => "storage",
+        "daemonsets" => "node",
+        "jobs" => "check",
+        "cronjobs" => "clock",
+        _ => "pods",
+    }
+}
+
+/// Status pill tone for an add-menu row status text.
+fn status_tone(status: &str) -> &'static str {
+    let trimmed = status.trim();
+    if let Some((ready, want)) = trimmed.split_once('/') {
+        if let (Ok(ready), Ok(want)) = (ready.trim().parse::<u32>(), want.trim().parse::<u32>()) {
+            return if ready >= want {
+                "success"
+            } else if ready == 0 {
+                "danger"
+            } else {
+                "warn"
+            };
+        }
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "running" | "ready" | "active" | "complete" | "completed" | "succeeded" => "success",
+        "failed" | "error" | "crashloopbackoff" | "oomkilled" => "danger",
+        _ => "warn",
+    }
+}
+
+/// Dot tone token inside a status pill, matching the mockup `toneDot` map.
+fn tone_dot(tone: &str) -> &'static str {
+    match tone {
+        "success" => "ok",
+        "danger" => "err",
+        _ => "warn",
+    }
 }

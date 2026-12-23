@@ -20,6 +20,18 @@ with the console's own rules (the fill/radius rungs, the Liquid Glass layer, the
 settings pane, the ambient field). Where they differ from a fresh grab, the
 in-repo rule is the shipped one; re-grabbing means re-applying those edits.
 
+## Add-tab menu runtime contract
+
+`openkite-console.js` does not ship the add-tab menu as static HTML: `openAddMenu` builds the
+popup (search field, `Logs`/`Shell` mode chips, `#amList`, `New terminal` footer) and `amRender`
+fills it with `.menu-group` headings, `.am-row` options and the empty-query note at runtime. The
+menu focuses `#amInput` on open only when `matchMedia('(hover:hover)')` matches, and every status
+pill is `span.pill.{tone}` with a `span.dot.{ok|warn|err}` child; the console mirrors that contract
+in `crates/openkite-ui/src/logs_view.rs`; the gates live in
+`crates/openkite-ui/tests/mockup_add_menu.rs` (mockup markers, rendered DOM, generated CSS) and
+`scripts/console_dock_e2e.py` (hydrated browser flow). The three `.css` sheets remain the style
+edit surface; the `.js` and `.html` files stay read-only references.
+
 ## Source
 
 | | |
@@ -51,9 +63,9 @@ manifest stays as provenance. Current bytes, which the generator reproduces:
 
 | File (current) | Bytes | sha256 |
 |---|---|---|
-| `openkite-console.css` | 33569 | `48627f3a5de32bc1d9e0ffdbd6499c831a0af8c688ea15afcbc51869cc72385b` |
-| `openkite-workloads.css` | 23034 | `b9185c7d666b18d76af3f2e127118c2ee7fa1ea7df0a592bd194655399ef2123` |
-| `openkite-charts.css` | 121349 | `97189952058580f99f1544de7a4ba92f827f28ce422a33fb3e018be24fef5ba0` |
+| `openkite-console.css` | 37613 | `28d6367a24ce5ad294111552cb0074a1c5125e2c4222b2ecff5e52fb3caab926` |
+| `openkite-workloads.css` | 25118 | `24b5dae428d3c2e09506452cf501816bf5ba25de0fcce5e3cad2b8b472a91a39` |
+| `openkite-charts.css` | 123668 | `7da15959f8b410de6d8ae01d650e7effa7889ccd37892f8b84f7fc703f102c4c` |
 
 Nothing pins the fetch-time hashes; what is enforced is that
 `crates/openkite-ui/assets/console.css` reproduces from these sheets —

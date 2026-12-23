@@ -1,11 +1,12 @@
 //! Model and render tests for the log dock.
 
 use dioxus::prelude::*;
+use openkite_ui::logs::AddMenuMode;
 use openkite_ui::logs::{
     DockAction, DockTabRef, Level, LogDock, LogPane, PodChoice, FRAME_BUDGET_BYTES, PANE_CAPACITY,
 };
 use openkite_ui::logs_view::{
-    add_menu_shell_action, dock_drag_action, dock_keyboard_move, parse_dock_tab_ref, Dock,
+    dock_drag_action, dock_keyboard_move, parse_dock_tab_ref, Dock, ADD_MENU_POSITION_SCRIPT,
     DOCK_SHORTCUT_SCRIPT, DOCK_TAB_DRAG_SCRIPT,
 };
 use openkite_ui::HostCapabilities;
@@ -313,6 +314,18 @@ fn button_html<'a>(html: &'a str, needle: &str) -> &'a str {
     &html[start..end]
 }
 
+fn button_containing<'a>(html: &'a str, needle: &str) -> &'a str {
+    let at = html
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing {needle}: {html}"));
+    let start = html[..at].rfind("<button").unwrap_or(0);
+    let end = html[at..]
+        .find("</button>")
+        .map(|offset| at + offset)
+        .unwrap_or(html.len());
+    &html[start..end]
+}
+
 fn running_dock() -> LogDock {
     let mut dock = LogDock::default();
     let mut p = LogPane::new(pod("api-7d9c4f8b6-2xqzt"));
@@ -566,84 +579,249 @@ fn tab_strip_renders_close_pin_temporary_and_number_badges() {
     assert!(after_pin.contains("tab-btn pinned"), "{after_pin}");
 }
 
-#[test]
-fn add_tab_menu_renders_search_grouped_containers_and_new_terminal() {
-    let mut dock = LogDock {
-        open: true,
-        ..LogDock::default()
-    };
-    dock.set_choices(vec![pod("api"), pod("worker")]);
-    dock.apply(DockAction::OpenAddMenu);
-    let html = render(dock);
-    assert!(html.contains("id=\"addTab\""), "{html}");
-    assert!(html.contains("class=\"add-menu\""), "{html}");
-    assert!(html.contains("Search pods"), "{html}");
-    assert!(html.contains("Logs · main"), "{html}");
-    assert!(html.contains("Shell · main"), "{html}");
-    assert!(html.contains("data-container=\"main\""), "{html}");
-    assert!(html.contains("data-add=\"terminal\""), "{html}");
-    assert!(html.contains("New terminal"), "{html}");
-    assert!(html.contains("add-menu-backdrop"), "{html}");
+fn workload_pod() -> PodChoice {
+    PodChoice::new("pod/prod/checkout-7f-abc", "checkout-7f-abc", "prod")
+        .with_workload("Deployments", "checkout")
+        .with_subtitle("prod · checkout-7f-abc")
+        .with_status("Running")
 }
 
 #[test]
-fn add_tab_shell_click_targets_selected_container_and_closes_menu() {
+fn add_tab_menu_renders_mockup_modes_search_groups_and_footer() {
     let mut dock = LogDock {
         open: true,
         ..LogDock::default()
     };
-    dock.set_choices(vec![pod("api"), pod("worker")]);
+    dock.set_choices(vec![pod("api"), pod("worker"), workload_pod()]);
+    dock.apply(DockAction::OpenAddMenu);
+    let html = render(dock.clone());
+    assert!(html.contains("id=\"addTab\""), "{html}");
+    assert!(html.contains("row-menu add-menu"), "{html}");
+    assert!(
+        !html.contains("position:fixed;right:12px;bottom:64px"),
+        "menu must be placed by the position script: {html}"
+    );
+    assert!(
+        html.contains("placeholder=\"Search pods, deployments, jobs…\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("aria-label=\"Search workloads for logs\""),
+        "{html}"
+    );
+    assert!(html.contains("role=\"combobox\""), "{html}");
+    assert!(html.contains("aria-controls=\"amList\""), "{html}");
+    assert!(html.contains("autocomplete=\"off\""), "{html}");
+    assert!(html.contains("spellcheck=\"false\""), "{html}");
+    assert!(html.contains("class=\"am-modes\""), "{html}");
+    assert!(html.contains("aria-label=\"Open as\""), "{html}");
+    let logs = button_containing(&html, "data-mode=\"logs\"");
+    assert!(logs.contains("class=\"chip active\""), "{logs}");
+    assert!(logs.contains("aria-pressed=\"true\""), "{logs}");
+    let shell = button_containing(&html, "data-mode=\"shell\"");
+    assert!(shell.contains("class=\"chip\""), "{shell}");
+    assert!(!shell.contains("active"), "{shell}");
+    assert!(shell.contains("aria-pressed=\"false\""), "{shell}");
+    assert!(html.contains("class=\"am-list\""), "{html}");
+    assert!(html.contains("id=\"amList\""), "{html}");
+    assert!(html.contains("class=\"menu-group\""), "{html}");
+    assert!(html.contains("Pods"), "{html}");
+    assert!(html.contains("Deployments"), "{html}");
+    assert!(html.contains("class=\"am-row\""), "{html}");
+    let first = button_containing(&html, "id=\"am0\"");
+    assert!(first.contains("role=\"option\""), "{first}");
+    assert!(first.contains("data-i=\"0\""), "{first}");
+    assert!(first.contains("aria-selected=\"true\""), "{first}");
+    assert!(first.contains("class=\"am-main\""), "{first}");
+    assert!(first.contains("class=\"am-l\""), "{first}");
+    assert!(first.contains("class=\"am-s\""), "{first}");
+    let deployed = button_containing(&html, "id=\"am2\"");
+    assert!(deployed.contains("checkout"), "{deployed}");
+    assert!(deployed.contains("prod · checkout-7f-abc"), "{deployed}");
+    assert!(deployed.contains("class=\"pill success\""), "{deployed}");
+    assert!(deployed.contains("class=\"dot ok\""), "{deployed}");
+    assert!(deployed.contains("Running"), "{deployed}");
+    assert!(!deployed.contains("aria-selected=\"true\""), "{deployed}");
+    for forbidden in [
+        "am-pod",
+        "am-group",
+        "data-container=",
+        "Shell ·",
+        "Logs ·",
+        "data-add=",
+    ] {
+        assert!(
+            !html.contains(forbidden),
+            "old add-menu markup {forbidden}: {html}"
+        );
+    }
+    assert!(html.contains("class=\"am-foot\""), "{html}");
+    let footer = button_containing(&html, "data-new=\"term\"");
+    assert!(footer.contains("class=\"cm-act\""), "{footer}");
+    assert!(footer.contains("New terminal"), "{footer}");
+    assert_eq!(
+        html.matches("data-mode=\"").count(),
+        2,
+        "exactly two mode chips: {html}"
+    );
+
+    assert!(dock.apply(DockAction::SetAddMenuQuery("zzz".to_string())));
+    let empty = render(dock.clone());
+    assert!(empty.contains("class=\"muted-note am-empty\""), "{empty}");
+    assert!(
+        empty.contains("No pod or workload matches “zzz”."),
+        "{empty}"
+    );
+
+    dock.apply(DockAction::SetAddMenuMode(AddMenuMode::Shell));
+    let shell_mode = render(dock);
+    let logs = button_containing(&shell_mode, "data-mode=\"logs\"");
+    assert!(logs.contains("aria-pressed=\"false\""), "{logs}");
+    assert!(!logs.contains("active"), "{logs}");
+    let shell = button_containing(&shell_mode, "data-mode=\"shell\"");
+    assert!(shell.contains("class=\"chip active\""), "{shell}");
+    assert!(shell.contains("aria-pressed=\"true\""), "{shell}");
+}
+
+#[test]
+fn add_tab_menu_status_pill_dot_and_tone_follow_ready_over_desired() {
+    let choice = |name: &str, status: &str| {
+        PodChoice::new(
+            &format!("deployment/prod/{name}"),
+            &format!("{name}-7f-abc"),
+            "prod",
+        )
+        .with_workload("Deployments", name)
+        .with_subtitle(&format!("prod · {name}-7f-abc"))
+        .with_status(status)
+    };
+    let mut dock = LogDock {
+        open: true,
+        ..LogDock::default()
+    };
+    dock.set_choices(vec![
+        choice("full", "2/2"),
+        choice("partial", "1/2"),
+        choice("down", "0/2"),
+    ]);
+    assert!(dock.apply(DockAction::OpenAddMenu));
+    let html = render(dock);
+    for (at, tone, dot, text) in [
+        (0, "success", "ok", "2/2"),
+        (1, "warn", "warn", "1/2"),
+        (2, "danger", "err", "0/2"),
+    ] {
+        let row = button_containing(&html, &format!("id=\"am{at}\""));
+        assert!(
+            row.contains(&format!("class=\"pill {tone}\"")),
+            "row {at} pill tone must be {tone}: {row}"
+        );
+        assert!(
+            row.contains(&format!("class=\"dot {dot}\"")),
+            "row {at} pill dot must be {dot}: {row}"
+        );
+        assert!(
+            row.contains(&format!(">{text}<")),
+            "row {at} keeps the ready/desired text {text}: {row}"
+        );
+    }
+}
+
+#[test]
+fn add_tab_menu_picks_log_and_shell_rows_and_closes_menu() {
+    let mut dock = LogDock {
+        open: true,
+        ..LogDock::default()
+    };
+    dock.set_choices(vec![pod("api"), pod("worker"), workload_pod()]);
     assert!(dock.apply(DockAction::OpenAddMenu));
 
     let rows = dock.add_menu_rows();
-    assert_eq!(
-        rows.len(),
-        2,
-        "only real workload rows are offered: {rows:?}"
-    );
-    let row = rows
+    assert_eq!(rows.len(), 3, "only real rows are offered: {rows:?}");
+    assert_eq!(rows[0].group, "Pods");
+    assert_eq!(rows[0].label, "api");
+    assert_eq!(rows[0].namespace, "prod");
+    assert_eq!(rows[0].detail, "prod");
+    assert_eq!(rows[0].containers, vec!["main", "istio-proxy"]);
+    assert_eq!(rows[2].group, "Deployments");
+    assert_eq!(rows[2].label, "checkout");
+    assert_eq!(rows[2].status.as_deref(), Some("Running"));
+
+    let index = rows
         .iter()
-        .find(|row| row.label == "api")
-        .expect("the api pod is a real choice");
-    assert_eq!(row.namespace, "prod");
-    assert_eq!(row.containers, vec!["main", "istio-proxy"]);
-
-    let html = render(dock.clone());
-    assert!(html.contains("class=\"add-menu\""), "{html}");
-    assert!(html.contains("Shell · main"), "{html}");
-    assert!(html.contains("Shell · istio-proxy"), "{html}");
-    assert!(!html.contains("Shell · sidecar"), "{html}");
-
-    let action = add_menu_shell_action(&row.pod_id, row.containers.get(1).map(String::as_str));
-    assert_eq!(
-        action,
-        DockAction::OpenShellIn {
-            pod_id: "pod/prod/api".to_string(),
-            container: "istio-proxy".to_string(),
-        }
+        .position(|row| row.pod_id == "pod/prod/api")
+        .unwrap();
+    assert!(dock.apply(DockAction::PickAddMenuRow(index)));
+    assert!(
+        !dock.add_menu.open,
+        "the menu closes after picking a log row"
     );
-    assert_eq!(
-        add_menu_shell_action(&row.pod_id, None),
-        DockAction::OpenShell("pod/prod/api".to_string()),
-        "the containerless row stays a pod-default shell"
+    assert_eq!(dock.panes.len(), 1);
+    assert_eq!(dock.panes[0].pod.id, "pod/prod/api");
+    let strip = dock.tab_strip();
+    let tab = strip
+        .iter()
+        .find(|tab| tab.id == DockTabRef::Log(0))
+        .expect("the picked pod opens a logs tab");
+    assert_eq!(tab.label, "api");
+
+    let deploy = dock
+        .add_menu_rows()
+        .iter()
+        .position(|row| row.pod_id == "pod/prod/checkout-7f-abc")
+        .unwrap();
+    dock.apply(DockAction::OpenAddMenu);
+    assert!(dock.apply(DockAction::PickAddMenuRow(deploy)));
+    assert!(!dock.add_menu.open);
+    assert_eq!(dock.panes.len(), 2);
+    assert_eq!(dock.panes[1].pod.id, "pod/prod/checkout-7f-abc");
+    let strip = dock.tab_strip();
+    let tab = strip
+        .iter()
+        .find(|tab| tab.id == DockTabRef::Log(1))
+        .unwrap();
+    assert_eq!(tab.label, "checkout");
+
+    assert!(dock.apply(DockAction::OpenAddMenu));
+    assert!(dock.apply(DockAction::SetAddMenuMode(AddMenuMode::Shell)));
+    assert!(dock.apply(DockAction::SetAddMenuQuery("api".to_string())));
+    assert!(dock.apply(DockAction::PickAddMenuRow(0)));
+    assert!(
+        !dock.add_menu.open,
+        "the menu closes after picking a shell row"
     );
-
-    assert!(dock.apply(action));
-    assert!(dock.apply(DockAction::CloseAddMenu));
-    assert!(!dock.add_menu.open, "the menu closes after picking a shell");
-
+    assert_eq!(dock.extra_terms.len(), 1);
     let (choice, container) = dock
         .active_terminal_choice()
         .expect("the picked shell is the active pod-bound terminal");
     assert_eq!(choice.id, "pod/prod/api");
     assert_eq!(choice.namespace, "prod");
-    assert_eq!(container.as_deref(), Some("istio-proxy"));
-    assert_eq!(dock.extra_terms.len(), 1);
-    assert_eq!(dock.extra_terms[0].label, "sh · api · istio-proxy");
-    assert_eq!(
-        dock.extra_terms[0].container.as_deref(),
-        Some("istio-proxy")
-    );
+    assert_eq!(container.as_deref(), Some("main"));
+    assert_eq!(dock.extra_terms[0].label, "sh · api");
+}
+
+#[test]
+fn add_menu_position_script_matches_place_pop() {
+    for needle in [
+        "#addTab",
+        ".add-menu",
+        "getBoundingClientRect",
+        "offsetWidth",
+        "offsetHeight",
+        "window.innerWidth - w - 8",
+        "r.left",
+        "r.bottom + h + 8 > window.innerHeight",
+        "r.top - h - 4",
+        "r.bottom + 4",
+        "#amInput",
+        "matchMedia",
+        "(hover:hover)",
+    ] {
+        assert!(
+            ADD_MENU_POSITION_SCRIPT.contains(needle),
+            "position script missing {needle}: {ADD_MENU_POSITION_SCRIPT}"
+        );
+    }
 }
 
 #[test]
@@ -897,16 +1075,25 @@ fn generated_console_css_styles_dock_handle_badge_swap_open_and_motion() {
 fn generated_console_css_styles_add_menu_markup_classes_and_backdrop() {
     let css = include_str!("../assets/console.css");
     for needle in [
-        ".add-menu-backdrop{position:fixed;inset:0;z-index:129;background:transparent}",
-        ".add-menu{position:fixed;right:12px;bottom:64px;z-index:130;",
-        ".am-search{display:flex;align-items:center;gap:6px;",
-        ".am-mode{flex:0 0 auto;min-height:36px;",
-        ".am-group{padding:8px 8px 3px;",
-        ".am-pod{display:flex;align-items:center;gap:4px;",
-        ".am-pod.selected{background:color-mix(in oklab,var(--accent) 13%, var(--mix))}",
-        ".am-pod .am-row{width:auto;flex:0 0 auto;",
+        ".am-modes .chip{min-height:36px}",
+        ".am-list{height:min(300px,42vh);overflow-y:auto;padding:0 6px 6px;overscroll-behavior:contain}",
+        ".am-row[aria-selected=\"true\"]{background:color-mix(in oklab,var(--accent) 13%, var(--mix))}",
+        ".am-main{display:flex;flex-direction:column;min-width:0;flex:1;line-height:1.25}",
+        ".am-foot{display:flex;flex-direction:column;padding:6px;border-top:1px solid var(--border)}",
     ] {
         assert!(css.contains(needle), "missing add-menu CSS rule: {needle}");
+    }
+    for stale in [
+        ".am-pod",
+        ".am-mode{",
+        ".am-group{",
+        ".add-menu-backdrop",
+        "right:12px;bottom:64px",
+    ] {
+        assert!(
+            !css.contains(stale),
+            "obsolete add-menu CSS rule survived: {stale}"
+        );
     }
 }
 
