@@ -139,6 +139,8 @@ mod server {
         let actions = Router::new()
             .route("/api/actions", post(crate::actions_api::act))
             .route("/api/workload-pod", post(crate::actions_api::workload_pod))
+            // Workload choices behind the dock's add-tab menu, read like the other dock APIs.
+            .route("/api/dock-choices", get(crate::actions_api::dock_choices))
             // The inspector's lazy detail read lives beside the action route and shares its
             // narrower state: `table_page` asks for one object instead of the page shipping
             // every row's manifest.

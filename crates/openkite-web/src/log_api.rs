@@ -45,6 +45,19 @@ impl LogCall {
     }
 }
 
+/// Deterministic fixture log lines for the fixtures console, clamped to the tail.
+#[cfg(feature = "fixtures")]
+fn fixture_lines(namespace: &str, pod: &str, container: Option<&str>, tail: i64) -> Vec<String> {
+    let container = container.unwrap_or("main");
+    let lines = [
+        format!("2026-01-04T09:10:05Z INFO {namespace}/{pod} serving container={container}"),
+        format!("2026-01-04T09:10:06Z INFO {container} request handled pod={pod} status=200"),
+        format!("2026-01-04T09:10:07Z INFO {pod} healthz ok ready=true"),
+    ];
+    let keep = (tail.clamp(1, 2000) as usize).min(lines.len());
+    lines[lines.len() - keep..].to_vec()
+}
+
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
     (
         status,
@@ -58,6 +71,11 @@ pub async fn logs(State(live): State<Arc<Live>>, Json(call): Json<LogCall>) -> R
         Ok(parts) => parts,
         Err(message) => return fail(StatusCode::BAD_REQUEST, message),
     };
+    #[cfg(feature = "fixtures")]
+    if crate::term_api::stub_requested() {
+        let lines = fixture_lines(&namespace, &pod, container.as_deref(), tail_lines);
+        return Json(json!({ "ok": true, "lines": lines })).into_response();
+    }
     let Live::Connected(engine) = live.as_ref() else {
         return fail(StatusCode::BAD_GATEWAY, "engine unavailable");
     };
@@ -97,5 +115,18 @@ mod tests {
         let (_, _, container, tail) = call.validated().expect("valid call");
         assert_eq!(container, None);
         assert_eq!(tail, 2000);
+    }
+
+    #[cfg(feature = "fixtures")]
+    #[test]
+    fn fixtures_stub_names_the_target_and_clamps_the_tail() {
+        let lines = fixture_lines("demo", "api-7d9f-abcde", Some("app"), 500);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("demo/api-7d9f-abcde"));
+        assert!(lines.iter().any(|line| line.contains("container=app")));
+        assert!(lines.iter().any(|line| line.contains("request handled")));
+        let clamped = fixture_lines("demo", "api-7d9f-abcde", None, 1);
+        assert_eq!(clamped.len(), 1);
+        assert!(clamped[0].contains("healthz ok"));
     }
 }

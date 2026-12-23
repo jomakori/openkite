@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 const CONTRACT: &str = "docs/design-surfaces.md";
 
 /// Shipped contract classes the console names somewhere in its crate sources,
-/// measured when the gate landed (117 of 156). The floor only goes up: closing a
-/// gap means raising it in the same change.
-const MARKUP_FLOOR: usize = 117;
+/// measured when the add-tab menu row landed (132 of 165). The floor only goes
+/// up: closing a gap means raising it in the same change.
+const MARKUP_FLOOR: usize = 132;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -14,10 +14,14 @@ use openkite_ui::dock_target::{
 };
 #[cfg(any(target_arch = "wasm32", test))]
 use openkite_ui::logs::DockTab;
-use openkite_ui::logs::{decode_tab_order, DockAction, DockTabRef, LogDock, PodChoice};
+use openkite_ui::logs::{
+    decode_tab_order, AddMenuKey, AddMenuMode, DockAction, DockTabRef, LogDock, PodChoice,
+};
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::logs::{encode_tab_order, DOCK_TAB_ORDER_KEY};
 use openkite_ui::logs_view::Dock;
+#[cfg(target_arch = "wasm32")]
+use openkite_ui::logs_view::ADD_MENU_POSITION_SCRIPT;
 #[cfg(target_arch = "wasm32")]
 use openkite_ui::term::TermKind;
 use openkite_ui::term::{TermAction, TermLine, TermOutcome};
@@ -73,13 +77,15 @@ fn open_logs_for(dock: &mut LogDock, selected: Option<&SelectedRow>) {
         }) {
             let _ = dock.apply(DockAction::Focus(at));
         } else {
-            let id = format!("{}/{}", selected.namespace, selected.name);
-            let pod = PodChoice::new(&id, &selected.name, &selected.namespace);
-            if !dock.choices.iter().any(|choice| {
-                choice.namespace == selected.namespace && choice.name == selected.name
-            }) {
-                dock.choices.push(pod.clone());
-            }
+            let id = format!("pod/{}/{}", selected.namespace, selected.name);
+            let pod = match dock.choices.iter().find(|choice| choice.id == id).cloned() {
+                Some(choice) => choice,
+                None => {
+                    let pod = PodChoice::new(&id, &selected.name, &selected.namespace);
+                    dock.choices.push(pod.clone());
+                    pod
+                }
+            };
             dock.open_pod(pod);
         }
     }
@@ -136,6 +142,139 @@ fn persist_tab_order(tabs: &[DockTabRef]) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_tab_order(_tabs: &[DockTabRef]) {}
+
+/// Wire row of `/api/dock-choices`, mirroring `PodChoice`'s add-menu fields.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug, Clone, serde::Deserialize)]
+struct DockChoiceWire {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    containers: Vec<String>,
+    #[serde(default)]
+    workload_kind: String,
+    #[serde(default)]
+    workload_name: String,
+    #[serde(default)]
+    subtitle: String,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug, serde::Deserialize)]
+struct DockChoicesAnswer {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    choices: Vec<DockChoiceWire>,
+}
+
+/// Maps a `/api/dock-choices` body onto pod choices, skipping malformed rows.
+#[cfg(any(target_arch = "wasm32", test))]
+fn choices_from_body(body: &str) -> Option<Vec<PodChoice>> {
+    let answer: DockChoicesAnswer = serde_json::from_str(body).ok()?;
+    if !answer.ok {
+        return None;
+    }
+    let choices = answer
+        .choices
+        .into_iter()
+        .filter(|row| !row.id.is_empty() && !row.name.is_empty() && !row.namespace.is_empty())
+        .map(|row| {
+            let mut choice = PodChoice::new(&row.id, &row.name, &row.namespace);
+            let containers: Vec<&str> = row.containers.iter().map(String::as_str).collect();
+            if !containers.is_empty() {
+                choice = choice.with_containers(&containers);
+            }
+            if !row.workload_kind.is_empty() || !row.workload_name.is_empty() {
+                let kind = if row.workload_kind.is_empty() {
+                    "Pods"
+                } else {
+                    row.workload_kind.as_str()
+                };
+                let name = if row.workload_name.is_empty() {
+                    row.name.as_str()
+                } else {
+                    row.workload_name.as_str()
+                };
+                choice = choice.with_workload(kind, name);
+            }
+            if !row.subtitle.is_empty() {
+                choice = choice.with_subtitle(&row.subtitle);
+            }
+            if let Some(status) = row.status.as_deref().filter(|status| !status.is_empty()) {
+                choice = choice.with_status(status);
+            }
+            choice
+        })
+        .collect();
+    Some(choices)
+}
+
+/// Merges server choices into the dock without overriding an inspector-added choice.
+#[cfg(any(target_arch = "wasm32", test))]
+fn merge_choices(existing: &mut Vec<PodChoice>, incoming: Vec<PodChoice>) {
+    for choice in incoming {
+        if !existing.iter().any(|present| present.id == choice.id) {
+            existing.push(choice);
+        }
+    }
+}
+
+/// Reads the workload choices the dock offers, once, from the browser.
+#[cfg(target_arch = "wasm32")]
+async fn fetch_choices() -> Option<Vec<PodChoice>> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{Request, RequestInit, Response};
+
+    let window = web_sys::window()?;
+    let init = RequestInit::new();
+    init.set_method("GET");
+    let request = Request::new_with_str_and_init("/api/dock-choices", &init).ok()?;
+    let response = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .ok()?;
+    let response: Response = response.dyn_into().ok()?;
+    if !response.ok() {
+        return None;
+    }
+    let body = JsFuture::from(response.text().ok()?).await.ok()?;
+    let body = body.as_string()?;
+    choices_from_body(&body)
+}
+
+/// The pod a submitted line runs in: a pod-bound shell tab wins over the inspector row.
+fn submitted_target(
+    base: &DockTarget,
+    bound: Option<&(PodChoice, Option<String>)>,
+    selected: Option<&SelectedRow>,
+) -> (DockTarget, Option<String>) {
+    if let Some((choice, container)) = bound {
+        return (
+            DockTarget {
+                cluster: base.cluster.clone(),
+                namespace: choice.namespace.clone(),
+                pod: choice.name.clone(),
+            },
+            container.clone(),
+        );
+    }
+    let target = match selected.filter(|row| !row.name.is_empty()) {
+        Some(row) => DockTarget {
+            cluster: base.cluster.clone(),
+            namespace: row.namespace.clone(),
+            pod: row.name.clone(),
+        },
+        None => base.clone(),
+    };
+    (target, None)
+}
 
 #[allow(non_snake_case)]
 pub fn DockLive(props: DockLiveProps) -> Element {
@@ -217,6 +356,27 @@ pub fn DockLive(props: DockLiveProps) -> Element {
         }
     });
 
+    // Seed the add-tab menu with the server's workload choices once the browser is live.
+    #[cfg(target_arch = "wasm32")]
+    use_future(move || async move {
+        if let Some(choices) = fetch_choices().await {
+            let mut dock = dock;
+            let mut state = dock.write();
+            merge_choices(&mut state.choices, choices);
+        }
+    });
+
+    // Reposition the add-tab menu against its anchor after each open in the browser.
+    let add_menu_open = use_memo(move || dock.read().add_menu.open);
+    use_effect(move || {
+        if add_menu_open() {
+            #[cfg(target_arch = "wasm32")]
+            spawn(async move {
+                let _ = document::eval(ADD_MENU_POSITION_SCRIPT).await;
+            });
+        }
+    });
+
     // Publish the state the Console tab renders from (`aria-pressed`, active style), and mirror
     // it onto `<body>` for the stylesheet's `body.dock-open .main` padding rules.
     let dock_open = use_memo(move || dock.read().open);
@@ -285,19 +445,29 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             // to run it and hand the answer back under the id it was issued with.
             let DockAction::Term(TermAction::Submit) = &action else {
                 let cancelled = matches!(action, DockAction::Term(TermAction::Cancel));
-                let terminal_tab = matches!(
-                    action,
-                    DockAction::ShowTerminal
-                        | DockAction::NewTerminal
-                        | DockAction::FocusTab(DockTabRef::Terminal(_))
-                        | DockAction::OpenShell(_)
-                );
+                let shell_pick = dock.read().add_menu.mode == AddMenuMode::Shell
+                    && matches!(
+                        action,
+                        DockAction::PickAddMenuRow(_) | DockAction::AddMenuKey(AddMenuKey::Enter)
+                    );
+                let terminal_tab = shell_pick
+                    || matches!(
+                        action,
+                        DockAction::ShowTerminal
+                            | DockAction::NewTerminal
+                            | DockAction::FocusTab(DockTabRef::Terminal(_))
+                            | DockAction::OpenShell(_)
+                            | DockAction::OpenShellIn { .. }
+                    );
                 dock.write().apply(action);
-                if cancelled || terminal_tab {
+                let showing_terminal = dock.read().open
+                    && matches!(dock.read().active_tab(), Some(DockTabRef::Terminal(_)));
+                if cancelled || (terminal_tab && showing_terminal) {
                     keep_focus();
                 }
                 return;
             };
+            let bound = dock.read().active_terminal_choice();
             let term_index = match dock.read().active_tab() {
                 Some(DockTabRef::Terminal(index)) => index,
                 _ => 0,
@@ -308,15 +478,10 @@ pub fn DockLive(props: DockLiveProps) -> Element {
             let target = target.clone();
             let mut dock = dock;
             spawn(async move {
-                let target = match SELECTED_ROW.read().clone() {
-                    Some(selected) if !selected.name.is_empty() => DockTarget {
-                        cluster: target.cluster,
-                        namespace: selected.namespace,
-                        pod: selected.name,
-                    },
-                    _ => target,
-                };
-                let answer = post(&target, &request.command).await;
+                let selected = SELECTED_ROW.read().clone();
+                let (target, container) =
+                    submitted_target(&target, bound.as_ref(), selected.as_ref());
+                let answer = post(&target, &request.command, container.as_deref()).await;
                 let mut dock = dock.write();
                 let pane = if term_index == 0 {
                     Some(&mut dock.term)
@@ -451,7 +616,11 @@ struct TermRefusal {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn post(target: &DockTarget, command: &str) -> Result<Vec<TermLine>, String> {
+async fn post(
+    target: &DockTarget,
+    command: &str,
+    container: Option<&str>,
+) -> Result<Vec<TermLine>, String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{Headers, Request, RequestInit, Response};
@@ -463,6 +632,7 @@ async fn post(target: &DockTarget, command: &str) -> Result<Vec<TermLine>, Strin
     let call = serde_json::json!({
         "namespace": target.namespace,
         "pod": target.pod,
+        "container": container,
         "command": command,
     });
     let init = RequestInit::new();
@@ -505,7 +675,11 @@ async fn post(target: &DockTarget, command: &str) -> Result<Vec<TermLine>, Strin
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn post(_target: &DockTarget, _command: &str) -> Result<Vec<TermLine>, String> {
+async fn post(
+    _target: &DockTarget,
+    _command: &str,
+    _container: Option<&str>,
+) -> Result<Vec<TermLine>, String> {
     // The dock only exists in the browser; the server renders it for the first paint.
     Err("this build has no browser to run the command from".to_owned())
 }
@@ -608,5 +782,82 @@ mod tests {
             FOCUS.contains("#ok-shell-root .term-prompt input"),
             "the dock renders the one-shot terminal prompt, not the retired session input"
         );
+    }
+
+    #[test]
+    fn inspector_choice_id_matches_the_pod_choice_convention() {
+        let selected = SelectedRow {
+            namespace: "prod".to_owned(),
+            name: "api-7d9".to_owned(),
+        };
+        let mut dock = LogDock::default();
+        open_logs_for(&mut dock, Some(&selected));
+        assert_eq!(dock.choices[0].id, "pod/prod/api-7d9");
+        assert_eq!(dock.panes[0].pod.id, "pod/prod/api-7d9");
+    }
+
+    #[test]
+    fn server_choices_merge_without_overriding_existing_ones() {
+        let mut existing = vec![PodChoice::new("pod/prod/api-7d9", "api-7d9", "prod")];
+        let incoming = vec![
+            PodChoice::new("pod/prod/api-7d9", "api-7d9", "prod").with_status("Running"),
+            PodChoice::new("deployment/prod/api", "api-7d9", "prod")
+                .with_workload("Deployments", "api")
+                .with_subtitle("prod · api-7d9")
+                .with_status("2/2"),
+        ];
+        merge_choices(&mut existing, incoming);
+        assert_eq!(existing.len(), 2, "duplicate ids are skipped");
+        assert_eq!(existing[0].status, None, "existing choice is preserved");
+        assert_eq!(existing[1].id, "deployment/prod/api");
+        assert_eq!(existing[1].tab_label(), "api");
+    }
+
+    #[test]
+    fn dock_choices_body_maps_workload_fields_and_skips_blank_rows() {
+        let body = r#"{"ok":true,"choices":[
+            {"id":"pod/demo/api-7d9f-abcde","name":"api-7d9f-abcde","namespace":"demo",
+             "containers":["app"],"workload_kind":"Pods","workload_name":"api-7d9f-abcde",
+             "subtitle":"demo · demo-a","status":"Running"},
+            {"id":"deployment/demo/api","name":"api-7d9f-abcde","namespace":"demo",
+             "containers":["app"],"workload_kind":"Deployments","workload_name":"api",
+             "subtitle":"demo · api-7d9f-abcde","status":"2/2"},
+            {"id":"","name":"x","namespace":"demo"}
+        ]}"#;
+        let choices = choices_from_body(body).expect("ok body parses");
+        assert_eq!(choices.len(), 2, "malformed row skipped");
+        assert_eq!(choices[0].subtitle, "demo · demo-a");
+        assert_eq!(choices[1].workload_kind, "Deployments");
+        assert_eq!(choices[1].workload_name, "api");
+        assert_eq!(choices[1].status.as_deref(), Some("2/2"));
+        assert!(choices_from_body(r#"{"ok":false,"choices":[]}"#).is_none());
+    }
+
+    #[test]
+    fn bound_shell_tab_targets_its_pod_over_the_inspector_row() {
+        let base = DockTarget {
+            cluster: "prod".to_owned(),
+            namespace: "fallback".to_owned(),
+            pod: "fallback-pod".to_owned(),
+        };
+        let selected = SelectedRow {
+            namespace: "payments".to_owned(),
+            name: "inspector-pod".to_owned(),
+        };
+        let choice = PodChoice::new("deployment/prod/api", "api-7d9f-abcde", "prod")
+            .with_workload("Deployments", "api");
+        let (target, container) = submitted_target(
+            &base,
+            Some(&(choice, Some("app".to_owned()))),
+            Some(&selected),
+        );
+        assert_eq!(target.namespace, "prod");
+        assert_eq!(target.pod, "api-7d9f-abcde");
+        assert_eq!(container.as_deref(), Some("app"));
+
+        let (fallback, none) = submitted_target(&base, None, Some(&selected));
+        assert_eq!(fallback.namespace, "payments");
+        assert_eq!(fallback.pod, "inspector-pod");
+        assert_eq!(none, None);
     }
 }

@@ -122,6 +122,11 @@ pub async fn workload_pod(
     }
 }
 
+/// GET /api/dock-choices: workload choices for the dock's add-tab menu.
+pub async fn dock_choices(State(live): State<Arc<Live>>) -> Response {
+    Json(json!({ "ok": true, "choices": live.dock_choices().await })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -116,6 +116,14 @@ pub struct PodChoice {
     pub name: String,
     pub namespace: String,
     pub containers: Vec<String>,
+    /// Mockup workload kind label used as the add-menu group heading.
+    pub workload_kind: String,
+    /// Workload name shown in the add-menu row and non-pod tab label.
+    pub workload_name: String,
+    /// Add-menu sub-line; empty falls back to the namespace.
+    pub subtitle: String,
+    /// Optional status pill text in the add-menu row.
+    pub status: Option<String>,
 }
 
 impl PodChoice {
@@ -126,6 +134,10 @@ impl PodChoice {
             name: name.to_string(),
             namespace: namespace.to_string(),
             containers: vec!["main".to_string()],
+            workload_kind: "Pods".to_string(),
+            workload_name: name.to_string(),
+            subtitle: String::new(),
+            status: None,
         }
     }
 
@@ -133,6 +145,35 @@ impl PodChoice {
     pub fn with_containers(mut self, containers: &[&str]) -> Self {
         self.containers = containers.iter().map(|c| c.to_string()).collect();
         self
+    }
+
+    /// Sets the workload kind label and display name offered by the add-tab menu.
+    pub fn with_workload(mut self, kind: &str, name: &str) -> Self {
+        self.workload_kind = kind.to_string();
+        self.workload_name = name.to_string();
+        self
+    }
+
+    /// Sets the add-menu sub-line (for example `namespace · node`).
+    pub fn with_subtitle(mut self, subtitle: &str) -> Self {
+        self.subtitle = subtitle.to_string();
+        self
+    }
+
+    /// Sets the optional add-menu status pill text.
+    pub fn with_status(mut self, status: &str) -> Self {
+        self.status = Some(status.to_string());
+        self
+    }
+
+    /// Dock tab label: the workload name for non-pod kinds, the pod name otherwise.
+    pub fn tab_label(&self) -> String {
+        let kind = self.workload_kind.trim();
+        if kind.is_empty() || kind == "Pods" || self.workload_name.is_empty() {
+            self.name.clone()
+        } else {
+            self.workload_name.clone()
+        }
     }
 }
 
@@ -608,15 +649,18 @@ pub enum AddMenuMode {
 /// One real, selectable workload entry in the add-tab menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddMenuRow {
-    /// Stable pod id.
+    /// Stable choice id.
     pub id: String,
+    /// Id of the target pod choice opened for logs or shell.
     pub pod_id: String,
-    /// Group heading (workload kind + namespace, e.g. `Pods · prod`).
+    /// Mockup kind label heading the group (`Pods`, `Deployments`, ...).
     pub group: String,
-    /// Display name of the pod/container target.
+    /// Display name: workload name, or pod name for pod rows.
     pub label: String,
-    /// Secondary line: namespace and containers.
+    /// Secondary line: subtitle, or namespace when no subtitle is set.
     pub detail: String,
+    /// Optional status pill text.
+    pub status: Option<String>,
     pub namespace: String,
     pub containers: Vec<String>,
 }
@@ -681,39 +725,47 @@ impl AddTabMenu {
         self.selected = 0;
     }
 
-    /// Real grouped entries from `choices`, filtered by [`Self::query`].
+    /// Real entries from `choices`, grouped by workload kind label.
     ///
-    /// Groups are `Pods · <namespace>` in the order the caller supplied namespaces; order within a
-    /// group follows `choices`. No placeholder or fake rows are ever synthesized.
+    /// Group order follows first appearance in `choices`; an empty query caps each group at four
+    /// rows, while a query filters case-insensitively with no cap. No fake rows are synthesized.
     pub fn rows(&self, choices: &[PodChoice]) -> Vec<AddMenuRow> {
         let needle = self.query.trim().to_lowercase();
         let mut groups: Vec<(String, Vec<AddMenuRow>)> = Vec::new();
         for choice in choices {
-            let group = if choice.namespace.is_empty() {
+            let kind = choice.workload_kind.trim();
+            let group = if kind.is_empty() {
                 "Pods".to_string()
             } else {
-                format!("Pods · {}", choice.namespace)
+                kind.to_string()
             };
-            let detail = if choice.containers.is_empty() {
+            let label = if choice.workload_name.trim().is_empty() {
+                choice.name.clone()
+            } else {
+                choice.workload_name.clone()
+            };
+            let detail = if choice.subtitle.is_empty() {
                 choice.namespace.clone()
             } else {
-                format!("{} · {}", choice.namespace, choice.containers.join(", "))
+                choice.subtitle.clone()
             };
             let row = AddMenuRow {
                 id: choice.id.clone(),
                 pod_id: choice.id.clone(),
                 group: group.clone(),
-                label: choice.name.clone(),
+                label,
                 detail,
+                status: choice.status.clone(),
                 namespace: choice.namespace.clone(),
                 containers: choice.containers.clone(),
             };
             let haystack = format!(
-                "{} {} {} {} {}",
-                row.group,
+                "{} {} {} {} {} {}",
                 row.label,
-                row.detail,
+                choice.name,
                 row.namespace,
+                row.group,
+                row.detail,
                 row.containers.join(" ")
             )
             .to_lowercase();
@@ -725,7 +777,16 @@ impl AddTabMenu {
                 None => groups.push((group, vec![row])),
             }
         }
-        groups.into_iter().flat_map(|(_, rows)| rows).collect()
+        groups
+            .into_iter()
+            .flat_map(|(_, rows)| {
+                if needle.is_empty() {
+                    rows.into_iter().take(4).collect::<Vec<_>>()
+                } else {
+                    rows
+                }
+            })
+            .collect()
     }
 
     /// The currently selected real row, if the filtered list is non-empty.
@@ -1015,6 +1076,10 @@ pub enum DockAction {
     SetAddMenuQuery(String),
     SetAddMenuMode(AddMenuMode),
     AddMenuKey(AddMenuKey),
+    /// Pick the filtered add-menu row at this index (mouse click).
+    PickAddMenuRow(usize),
+    /// Move the add-menu selection to this filtered row index (pointer hover).
+    SelectAddMenuRow(usize),
     /// Toggle the "Previous" log tool on the focused pane.
     TogglePrevious,
     /// Move the search-hit selection one hit older.
@@ -1279,7 +1344,7 @@ impl LogDock {
                         let pane = &self.panes[index];
                         (
                             DockTab::Logs,
-                            pane.pod.name.clone(),
+                            pane.pod.tab_label(),
                             !pane.pinned,
                             pane.pinned,
                             false,
@@ -1563,6 +1628,16 @@ impl LogDock {
         true
     }
 
+    /// Applies one add-menu pick: closes the menu and opens logs or a shell for the target pod.
+    fn pick_add_menu_row(&mut self, row: &AddMenuRow) -> bool {
+        let mode = self.add_menu.mode;
+        self.add_menu.open = false;
+        match mode {
+            AddMenuMode::Logs => self.add_pane_for_id(&row.pod_id),
+            AddMenuMode::Shell => self.open_shell(&row.pod_id),
+        }
+    }
+
     fn add_pane_for_id(&mut self, pod_id: &str) -> bool {
         let Some(pod) = self
             .choices
@@ -1580,7 +1655,8 @@ impl LogDock {
         if !self.tab_order.is_empty() && !self.tab_order.contains(&DockTabRef::Log(at)) {
             self.tab_order.push(DockTabRef::Log(at));
         }
-        self.focus_tab(DockTabRef::Log(at))
+        let _ = self.focus_tab(DockTabRef::Log(at));
+        true
     }
 
     /// The pod and optional container a focused extra terminal tab targets, if it is pod-bound.
@@ -1606,7 +1682,7 @@ impl LogDock {
         self.open_shell_in(pod_id, None)
     }
 
-    /// Opens (or focuses) the shell for one specific container of a pod.
+    /// Opens (or focuses) the shell for a pod, defaulting to its first container.
     pub fn open_shell_in(&mut self, pod_id: &str, container: Option<&str>) -> bool {
         let Some(pod) = self
             .choices
@@ -1616,28 +1692,31 @@ impl LogDock {
         else {
             return false;
         };
-        let container = container
+        let requested = container
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
-        if let Some(name) = &container {
+        if let Some(name) = &requested {
             if !pod.containers.is_empty() && !pod.containers.iter().any(|item| item == name) {
                 return false;
             }
         }
+        let target = requested
+            .clone()
+            .or_else(|| pod.containers.first().cloned());
         if let Some(pos) = self.extra_terms.iter().position(|extra| {
-            extra.pod.as_deref() == Some(pod.id.as_str()) && extra.container == container
+            extra.pod.as_deref() == Some(pod.id.as_str()) && extra.container == target
         }) {
             self.open = true;
             self.tab = DockTab::Terminal;
             self.focused_term = pos + 1;
             return true;
         }
-        let label = match &container {
+        let label = match &requested {
             Some(name) => format!("sh · {} · {}", pod.name, name),
             None => format!("sh · {}", pod.name),
         };
-        let index = self.push_extra_terminal(label, Some(pod.id), container);
+        let index = self.push_extra_terminal(label, Some(pod.id), target);
         self.open = true;
         self.tab = DockTab::Terminal;
         self.focused_term = index;
@@ -1968,18 +2047,22 @@ impl LogDock {
                     AddMenuOutcome::ToggleMode => true,
                     AddMenuOutcome::Close => true,
                     AddMenuOutcome::Ignore => false,
-                    AddMenuOutcome::Pick(row) => {
-                        let mode = self.add_menu.mode;
-                        self.add_menu.open = false;
-                        match mode {
-                            AddMenuMode::Logs => self.add_pane_for_id(&row.pod_id),
-                            AddMenuMode::Shell => match row.containers.first() {
-                                Some(container) => self.open_shell_in(&row.pod_id, Some(container)),
-                                None => self.open_shell(&row.pod_id),
-                            },
-                        }
-                    }
+                    AddMenuOutcome::Pick(row) => self.pick_add_menu_row(&row),
                 };
+            }
+            DockAction::PickAddMenuRow(at) => {
+                let Some(row) = self.add_menu.rows(&self.choices).into_iter().nth(at) else {
+                    return false;
+                };
+                self.add_menu.selected = at;
+                return self.pick_add_menu_row(&row);
+            }
+            DockAction::SelectAddMenuRow(at) => {
+                if self.add_menu.selected == at {
+                    return false;
+                }
+                self.add_menu.selected = at;
+                return true;
             }
             DockAction::FocusTab(id) => return self.focus_tab(id),
             DockAction::CloseTab(id) => return self.close_tab(id),
@@ -2044,7 +2127,9 @@ impl LogDock {
             | DockAction::CloseAddMenu
             | DockAction::SetAddMenuQuery(_)
             | DockAction::SetAddMenuMode(_)
-            | DockAction::AddMenuKey(_) => unreachable!("handled above"),
+            | DockAction::AddMenuKey(_)
+            | DockAction::PickAddMenuRow(_)
+            | DockAction::SelectAddMenuRow(_) => unreachable!("handled above"),
         }
         true
     }
@@ -2343,22 +2428,42 @@ mod tests {
     }
 
     #[test]
-    fn add_menu_filters_groups_and_keyboard_selection_applies_real_rows() {
+    fn add_menu_groups_by_kind_caps_empty_query_and_applies_real_rows() {
         let mut dock = LogDock::for_context("prod", "payments");
-        let api = PodChoice::new("id/api", "api", "prod").with_containers(&["app", "sidecar"]);
-        let worker = PodChoice::new("id/worker", "worker", "jobs");
-        dock.set_choices(vec![api.clone(), worker.clone()]);
+        let mut choices: Vec<PodChoice> = (0..5)
+            .map(|i| {
+                PodChoice::new(&format!("id/p{i}"), &format!("pod-{i}"), "prod")
+                    .with_containers(&["app", "sidecar"])
+            })
+            .collect();
+        choices.push(
+            PodChoice::new("id/dep", "checkout-7f-abc", "prod")
+                .with_workload("Deployments", "checkout")
+                .with_subtitle("prod · checkout-7f-abc")
+                .with_status("Running"),
+        );
+        dock.set_choices(choices);
         let mut menu = AddTabMenu::default();
         let rows = menu.rows(&dock.choices);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].group, "Pods · prod");
-        assert_eq!(rows[1].group, "Pods · jobs");
+        assert_eq!(rows.len(), 5, "four pods capped plus one deployment");
+        assert!(rows[..4].iter().all(|row| row.group == "Pods"));
+        assert_eq!(rows[4].group, "Deployments");
+        assert_eq!(rows[4].label, "checkout");
+        assert_eq!(rows[4].detail, "prod · checkout-7f-abc");
+        assert_eq!(rows[4].status.as_deref(), Some("Running"));
+        assert_eq!(rows[4].pod_id, "id/dep");
 
         menu.set_query("sidecar");
+        assert_eq!(
+            menu.rows(&dock.choices).len(),
+            5,
+            "a non-empty query filters with no per-kind cap"
+        );
+        menu.set_query("deployments");
         let rows = menu.rows(&dock.choices);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].pod_id, "id/api");
-        menu.set_query("prod");
+        assert_eq!(rows[0].pod_id, "id/dep");
+        menu.set_query("pod-3");
         assert_eq!(menu.rows(&dock.choices).len(), 1);
 
         menu.set_query("");
@@ -2379,7 +2484,7 @@ mod tests {
         assert_eq!(menu.mode, AddMenuMode::Shell);
         assert_eq!(menu.selected, 0);
         match menu.handle_key(AddMenuKey::Enter, &dock.choices) {
-            AddMenuOutcome::Pick(row) => assert_eq!(row.pod_id, "id/api"),
+            AddMenuOutcome::Pick(row) => assert_eq!(row.pod_id, "id/p0"),
             other => panic!("expected pick, got {other:?}"),
         }
         assert_eq!(
@@ -2389,22 +2494,24 @@ mod tests {
         assert!(!menu.open);
 
         assert!(dock.apply(DockAction::OpenAddMenu));
-        assert!(dock.apply(DockAction::SetAddMenuQuery("worker".to_string())));
+        assert!(dock.apply(DockAction::SetAddMenuQuery("checkout".to_string())));
         assert_eq!(
             dock.selected_add_row().map(|row| row.pod_id),
-            Some("id/worker".to_string())
+            Some("id/dep".to_string())
         );
         assert!(dock.apply(DockAction::AddMenuKey(AddMenuKey::Enter)));
         assert!(!dock.add_menu.open);
         assert_eq!(dock.panes.len(), 1);
-        assert_eq!(dock.panes[0].pod.id, "id/worker");
+        assert_eq!(dock.panes[0].pod.id, "id/dep");
+        assert_eq!(dock.panes[0].pod.tab_label(), "checkout");
 
         assert!(dock.apply(DockAction::OpenAddMenu));
         assert!(dock.apply(DockAction::SetAddMenuMode(AddMenuMode::Shell)));
-        assert!(dock.apply(DockAction::SetAddMenuQuery("api".to_string())));
+        assert!(dock.apply(DockAction::SetAddMenuQuery("checkout".to_string())));
         assert!(dock.apply(DockAction::AddMenuKey(AddMenuKey::Enter)));
         assert_eq!(dock.extra_terms.len(), 1);
-        assert_eq!(dock.extra_terms[0].pod.as_deref(), Some("id/api"));
+        assert_eq!(dock.extra_terms[0].pod.as_deref(), Some("id/dep"));
+        assert_eq!(dock.extra_terms[0].label, "sh · checkout-7f-abc");
         assert_eq!(dock.tab, DockTab::Terminal);
     }
 
@@ -2703,7 +2810,8 @@ mod tests {
 
         assert!(dock.open_shell("id/api"));
         assert_eq!(dock.extra_terms.len(), 2);
-        assert_eq!(dock.extra_terms[1].container, None);
+        assert_eq!(dock.extra_terms[1].container.as_deref(), Some("app"));
+        assert_eq!(dock.extra_terms[1].label, "sh · api");
         assert_eq!(dock.focused_term, 2);
 
         assert!(dock.open_shell_in("id/api", Some("sidecar")));
@@ -2719,7 +2827,7 @@ mod tests {
             container: String::new(),
         }));
         assert_eq!(dock.extra_terms.len(), 3);
-        assert_eq!(dock.extra_terms[2].container, None);
+        assert_eq!(dock.extra_terms[2].container.as_deref(), Some("main"));
     }
 
     #[test]
