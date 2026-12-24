@@ -26,6 +26,8 @@ struct HarnessProps {
     label: String,
     #[props(default)]
     inspected: Option<String>,
+    #[props(default)]
+    scroll_top: f64,
 }
 
 #[allow(non_snake_case)]
@@ -43,7 +45,7 @@ fn Harness(props: HarnessProps) -> Element {
             inspected: props.inspected.clone(),
             on_open,
             on_state,
-            scroll_top: 0.0,
+            scroll_top: props.scroll_top,
             on_scroll,
         }
     }
@@ -68,6 +70,7 @@ fn render_inspecting(
             kind: kind.to_string(),
             label: "Pods".to_string(),
             inspected: inspected.map(str::to_string),
+            scroll_top: 0.0,
         },
     );
     dom.rebuild_in_place();
@@ -92,6 +95,30 @@ fn render_kind(rows: Vec<Row>, state: TableState, kind: &str, label: &str) -> St
             kind: kind.to_string(),
             label: label.to_string(),
             inspected: None,
+            scroll_top: 0.0,
+        },
+    );
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// Scrolled variant: drives the scroll offset prop the parent owns at runtime.
+fn render_scrolled(
+    rows: Vec<Row>,
+    state: TableState,
+    kind: &str,
+    label: &str,
+    scroll_top: f64,
+) -> String {
+    let mut dom = VirtualDom::new_with_props(
+        Harness,
+        HarnessProps {
+            rows,
+            state,
+            kind: kind.to_string(),
+            label: label.to_string(),
+            inspected: None,
+            scroll_top,
         },
     );
     dom.rebuild_in_place();
@@ -428,6 +455,73 @@ fn no_dom_node_per_off_screen_row() {
         "mounted {mounted} rows out of 1000 — window not applied"
     );
     assert!(mounted > 0, "window rendered nothing");
+}
+
+#[test]
+fn scroll_past_the_first_window_mounts_later_rows() {
+    // OKT-336: 303 ReplicaSets only ever showed the first window, with no scrollbar
+    // travel. The scrolled offset must swap the mounted rows and keep total height.
+    let rows: Vec<Row> = (0..303)
+        .map(|i| pod(&format!("rs-{i:03}"), "default", "0", "1d", "0"))
+        .collect();
+
+    let top = render_scrolled(
+        rows.clone(),
+        TableState::default(),
+        "replicasets",
+        "ReplicaSets",
+        0.0,
+    );
+    let top_ids = row_ids(&top);
+    assert_eq!(top_ids.first().map(String::as_str), Some("rs-000"));
+    assert!(!top_ids.contains(&"rs-302".to_string()));
+    assert!(top.matches("data-id=").count() < 60);
+    assert!(top.contains("table-wrap virtual-scroll"));
+    assert!(top.contains(
+        "Showing <span class=\"cnt\">303</span> of <span class=\"cnt\">303</span> replicasets"
+    ));
+
+    // 250 rows down: the first window (starting at 0) must be gone and the
+    // bottom spacer must still account for the rows below the mounted slice.
+    let scrolled = render_scrolled(
+        rows,
+        TableState::default(),
+        "replicasets",
+        "ReplicaSets",
+        250.0 * 52.0,
+    );
+    let ids = row_ids(&scrolled);
+    assert!(
+        !ids.contains(&"rs-000".to_string()),
+        "first window still mounted"
+    );
+    assert!(
+        ids.contains(&"rs-250".to_string()),
+        "scrolled window missing row 250"
+    );
+    assert!(
+        ids.contains(&"rs-260".to_string()),
+        "scrolled window too short"
+    );
+    assert!(
+        !ids.contains(&"rs-302".to_string()),
+        "window mounted past its slice"
+    );
+    assert!(scrolled.matches("data-id=").count() < 60);
+    assert_eq!(
+        scrolled.matches("virtual-gap").count(),
+        2,
+        "top and bottom spacers"
+    );
+    assert!(scrolled.contains(
+        "Showing <span class=\"cnt\">303</span> of <span class=\"cnt\">303</span> replicasets"
+    ));
+
+    // Small tables keep their plain markup and render every row.
+    let small = render(sample(), TableState::default(), "pods");
+    assert!(!small.contains("virtual-scroll"));
+    assert!(!small.contains("virtual-gap"));
+    assert_eq!(row_ids(&small).len(), 3);
 }
 
 #[test]
