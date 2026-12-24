@@ -78,11 +78,20 @@ pub const DOCK_SHORTCUT_SCRIPT: &str = r#"(() => {
 })()"#;
 
 /// Positions the open add-tab menu next to the `#addTab` anchor, flipping above on overflow.
-pub const ADD_MENU_POSITION_SCRIPT: &str = r#"(() => {
+///
+/// Unhides the menu, then waits on `document.fonts.ready` before measuring its box: the IBM Plex
+/// faces load over the network even though they are embedded in the binary, so a measurement
+/// taken against the fallback font's metrics is wrong once the real face swaps in and the menu's
+/// row height grows — the top offset was already fixed from the earlier, shorter measurement, so
+/// the taller menu's bottom edge pushes past the anchor it was supposed to stay above.
+pub const ADD_MENU_POSITION_SCRIPT: &str = r#"(async () => {
   const menu = document.querySelector('.add-menu');
   const anchor = document.querySelector('#addTab');
   if (!menu || !anchor) return;
   menu.hidden = false;
+  if (document.fonts && document.fonts.ready) {
+    try { await document.fonts.ready; } catch (error) {}
+  }
   const r = anchor.getBoundingClientRect(), w = menu.offsetWidth, h = menu.offsetHeight;
   menu.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left)) + 'px';
   const top = r.bottom + h + 8 > window.innerHeight ? Math.max(8, r.top - h - 4) : r.bottom + 4;
