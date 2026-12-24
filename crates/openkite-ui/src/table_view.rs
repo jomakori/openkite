@@ -240,11 +240,30 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
     let on_scroll = props.on_scroll;
 
     // Off-screen rows are never mounted: only the scroll window exists in the DOM.
-    let rendered: Vec<Row> = if visible.len() > VIRTUAL_THRESHOLD {
-        let window = virtual_window(visible.len(), props.scroll_top, VIEWPORT_PX, height);
-        visible[window].to_vec()
+    // The wrapper is the scroll container; spacer rows keep it as tall as every
+    // visible row so its scrollbar can travel past the first window.
+    let virtualised = visible.len() > VIRTUAL_THRESHOLD;
+    let window = if virtualised {
+        virtual_window(visible.len(), props.scroll_top, VIEWPORT_PX, height)
     } else {
-        visible.clone()
+        0..visible.len()
+    };
+    let rendered: Vec<Row> = visible[window.clone()].to_vec();
+    let gap_top = if virtualised {
+        window.start as f64 * height
+    } else {
+        0.0
+    };
+    let gap_bottom = if virtualised {
+        (visible.len() - window.end) as f64 * height
+    } else {
+        0.0
+    };
+    let gap_span = cols.len() + 2;
+    let wrap_class = if virtualised {
+        "table-wrap virtual-scroll"
+    } else {
+        "table-wrap"
     };
 
     let selected_count = state.selected.len();
@@ -519,7 +538,10 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                 }
             }
 
-            div { class: "table-wrap",
+            div { class: "{wrap_class}",
+                onscroll: move |event| {
+                    on_scroll.call(event.data().scroll_top());
+                },
                 table { class: "resource-table", id: "wlTable", "data-col-table": "{props.kind}",
                     thead {
                         tr { id: "wlHead",
@@ -574,9 +596,11 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                     }
                     tbody {
                         id: "podRows",
-                        onscroll: move |event| {
-                            on_scroll.call(event.data().scroll_top());
-                        },
+                        if gap_top > 0.0 {
+                            tr { class: "virtual-gap", "aria-hidden": "true",
+                                td { colspan: "{gap_span}", style: "height:{gap_top}px" }
+                            }
+                        }
                         for row in rendered.iter().cloned() {
                             RowView {
                                 cols: cols.iter().skip(1).map(|col| (col.id.clone(), col.label.clone())).collect::<Vec<_>>(),
@@ -590,6 +614,11 @@ pub fn ResourceTable(props: ResourceTableProps) -> Element {
                                 on_state: emit,
                                 threshold: props.threshold,
                                 kind: props.kind.clone(),
+                            }
+                        }
+                        if gap_bottom > 0.0 {
+                            tr { class: "virtual-gap", "aria-hidden": "true",
+                                td { colspan: "{gap_span}", style: "height:{gap_bottom}px" }
                             }
                         }
                     }
