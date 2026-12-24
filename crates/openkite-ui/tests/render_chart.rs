@@ -42,6 +42,78 @@ fn ChartHarness(props: ChartHarnessProps) -> Element {
     }
 }
 
+fn render_clickable(metric: &str, with_handler: bool) -> String {
+    let mut dom = VirtualDom::new_with_props(
+        ClickableChartHarness,
+        ClickableChartHarnessProps {
+            metric: metric.to_string(),
+            with_handler,
+        },
+    );
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+#[derive(Props, Clone, PartialEq)]
+struct ClickableChartHarnessProps {
+    metric: String,
+    with_handler: bool,
+}
+
+#[component]
+fn ClickableChartHarness(props: ClickableChartHarnessProps) -> Element {
+    let on_open = props
+        .with_handler
+        .then_some(EventHandler::new(|_: String| {}));
+    rsx! {
+        WorkloadChart {
+            title: "CPU",
+            series: vec![WorkloadSeries::new("api", "var(--accent)", series(vec![24, 51, 78]))],
+            source: MetricSource::MetricsServer,
+            threshold: Threshold::default(),
+            metric: props.metric.clone(),
+            scope: "cluster",
+            on_open,
+        }
+    }
+}
+
+#[test]
+fn a_clickable_chart_card_shows_the_details_affordance_and_is_keyboard_reachable() {
+    let html = render_clickable("cpu", true);
+    assert!(
+        html.contains("class=\"chart-card clickable\""),
+        "clickable chart cards carry the hover affordance: {html}"
+    );
+    assert!(html.contains("data-metric=\"cpu\""), "{html}");
+    assert!(html.contains("role=\"button\""), "{html}");
+    assert!(html.contains("tabindex=\"0\""), "{html}");
+    assert!(
+        html.contains("class=\"cd\" aria-hidden=\"true\">Details ›"),
+        "Details affordance matches the mockup markup: {html}"
+    );
+}
+
+#[test]
+fn a_chart_card_without_a_metric_hides_the_details_affordance() {
+    // No metric key: not an action, so no Details link and no button semantics.
+    let html = render_clickable("", true);
+    assert!(
+        !html.contains("class=\"cd\""),
+        "non-clickable charts carry no Details affordance: {html}"
+    );
+    assert!(!html.contains("chart-card clickable"), "{html}");
+    assert!(!html.contains("role=\"button\""), "{html}");
+}
+
+#[test]
+fn a_chart_card_without_an_open_handler_hides_the_details_affordance() {
+    // Metric key set but no handler wired: still not an action.
+    let html = render_clickable("cpu", false);
+    assert!(!html.contains("class=\"cd\""), "{html}");
+    assert!(!html.contains("chart-card clickable"), "{html}");
+}
+
 fn render_spark(values: Vec<u8>) -> String {
     let mut dom = VirtualDom::new_with_props(SparkHarness, SparkHarnessProps { values });
     dom.rebuild_in_place();

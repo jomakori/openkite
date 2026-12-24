@@ -232,6 +232,9 @@ pub fn WorkloadChart(props: WorkloadChartProps) -> Element {
                     span { class: "chart-src", "data-source": props.source.id(), "{props.source.label()}" }
                     span { class: "chart-sub", "{caption}" }
                 }
+                if clickable {
+                    span { class: "cd", "aria-hidden": "true", "Details ›" }
+                }
             }
             match state {
                 "paused" => rsx! {
