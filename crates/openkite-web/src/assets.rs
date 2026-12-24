@@ -53,6 +53,7 @@ pub fn content_type(path: &str) -> &'static str {
         Some("wasm") => "application/wasm",
         Some("css") => "text/css",
         Some("json") => "application/json",
+        Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     }
 }
@@ -118,6 +119,27 @@ pub fn preload_tags() -> &'static str {
 mod tests {
     use super::cache_control;
     use axum::http::Uri;
+
+    #[cfg(feature = "hydrate")]
+    #[test]
+    fn embedded_manifest_contains_every_ibm_plex_font() {
+        use super::{content_type, find};
+
+        for font in [
+            "fonts/ibm-plex-mono-400.woff2",
+            "fonts/ibm-plex-mono-500.woff2",
+            "fonts/ibm-plex-mono-600.woff2",
+            "fonts/ibm-plex-sans-400.woff2",
+            "fonts/ibm-plex-sans-500.woff2",
+            "fonts/ibm-plex-sans-600.woff2",
+            "fonts/ibm-plex-sans-700.woff2",
+        ] {
+            let bytes =
+                find(font).unwrap_or_else(|| panic!("embedded asset manifest lacks {font}"));
+            assert!(!bytes.is_empty(), "{font} must not be empty");
+            assert_eq!(content_type(font), "font/woff2");
+        }
+    }
 
     #[test]
     fn versioned_asset_is_immutable() {

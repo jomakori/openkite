@@ -1073,6 +1073,46 @@ mod server {
 
         #[cfg(feature = "hydrate")]
         #[tokio::test]
+        async fn hydrate_build_serves_the_embedded_fonts() {
+            let router = router(Arc::new(Live::unavailable()));
+
+            for name in [
+                "ibm-plex-mono-400.woff2",
+                "ibm-plex-mono-500.woff2",
+                "ibm-plex-mono-600.woff2",
+                "ibm-plex-sans-400.woff2",
+                "ibm-plex-sans-500.woff2",
+                "ibm-plex-sans-600.woff2",
+                "ibm-plex-sans-700.woff2",
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/assets/fonts/{name}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{name} must be served");
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .expect("font response must carry a content type"),
+                    "font/woff2"
+                );
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(
+                    body.as_ref(),
+                    assets::find(&format!("fonts/{name}")).unwrap()
+                );
+            }
+        }
+
+        #[cfg(feature = "hydrate")]
+        #[tokio::test]
         async fn hydrate_build_preloads_hydration_assets_in_head() {
             let router = router(Arc::new(Live::unavailable()));
             let page = router

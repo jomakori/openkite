@@ -4,10 +4,11 @@
 //! When the `hydrate` feature is on and `OPENKITE_WEB_ASSETS` points at a
 //! wasm-bindgen `--target web` output directory (openkite.js, the .wasm
 //! bundle, and the `snippets/` tree those import), this walks it recursively
-//! and bakes every file in via `include_bytes!`. Otherwise it emits an empty
-//! manifest: a default (SSR-only) build, or a stray local `--features
-//! hydrate` build with no assets dir set, never tries to serve a dist tree
-//! that doesn't exist.
+//! and bakes every file in via `include_bytes!`. The IBM Plex woff2 faces from
+//! `crates/openkite-ui/assets/fonts` are always baked in under `fonts/`, so
+//! the `/assets/fonts/...` URLs in the stylesheet resolve on every hydrate
+//! build. An empty `OPENKITE_WEB_ASSETS` still leaves the font entries in
+//! place; no other dist asset is baked without that directory.
 
 use std::env;
 use std::fs;
@@ -22,25 +23,31 @@ fn main() {
     let hydrate = env::var("CARGO_FEATURE_HYDRATE").is_ok();
     let assets_dir = env::var("OPENKITE_WEB_ASSETS").ok();
 
-    let manifest = match (hydrate, assets_dir) {
-        (true, Some(dir)) => {
-            println!("cargo:rerun-if-changed={dir}");
-            let root = PathBuf::from(&dir);
-            let mut entries = Vec::new();
-            collect_files(&root, &root, &mut entries);
-            entries.sort();
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    let fonts_root = manifest_dir.join("../openkite-ui/assets/fonts");
+    println!("cargo:rerun-if-changed={}", fonts_root.display());
+    let mut entries = Vec::new();
+    collect_files(&fonts_root, &fonts_root, &mut entries);
+    for (relative, _) in &mut entries {
+        *relative = format!("fonts/{relative}");
+    }
 
-            let mut body = String::from("pub static ASSETS: &[(&str, &[u8])] = &[\n");
-            for (relative, absolute) in &entries {
-                body.push_str(&format!(
-                    "    ({relative:?}, include_bytes!({absolute:?})),\n"
-                ));
-            }
-            body.push_str("];\n");
-            body
-        }
-        _ => "pub static ASSETS: &[(&str, &[u8])] = &[];\n".to_owned(),
-    };
+    if let (true, Some(dir)) = (hydrate, assets_dir) {
+        println!("cargo:rerun-if-changed={dir}");
+        let root = PathBuf::from(&dir);
+        collect_files(&root, &root, &mut entries);
+    }
+    entries.sort();
+
+    let mut body = String::from("pub static ASSETS: &[(&str, &[u8])] = &[\n");
+    for (relative, absolute) in &entries {
+        body.push_str(&format!(
+            "    ({relative:?}, include_bytes!({absolute:?})),\n"
+        ));
+    }
+    body.push_str("];\n");
+    let manifest = body;
 
     fs::write(&manifest_path, manifest).expect("write generated asset manifest");
 }
