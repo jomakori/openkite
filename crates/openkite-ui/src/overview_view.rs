@@ -1635,7 +1635,8 @@ mod tests {
     }
 
     fn render_metric_pane(data: OverviewData) -> String {
-        let mut dom = VirtualDom::new_with_props(MetricPaneHarness, MetricPaneHarnessProps { data });
+        let mut dom =
+            VirtualDom::new_with_props(MetricPaneHarness, MetricPaneHarnessProps { data });
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
     }
