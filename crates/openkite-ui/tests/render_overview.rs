@@ -149,6 +149,34 @@ fn full_width_widgets_stand_alone_and_halves_share_a_band() {
 }
 
 #[test]
+fn recent_events_panel_renders_at_most_five_rows() {
+    let mut data = data();
+    data.events = (0..350)
+        .map(|i| EventRow {
+            target: Some(format!("pod/prod/ev-{i}")),
+            kind: if i % 2 == 0 { "Warning" } else { "Normal" }.to_string(),
+            reason: "BackOff".to_string(),
+            object: format!("pod/ev-{i}"),
+            message: "back-off restarting failed container".to_string(),
+            age: "2m".to_string(),
+        })
+        .collect();
+
+    let html = render(layout(), data);
+
+    assert_eq!(
+        html.matches("data-goto=\"pod/prod/ev-").count(),
+        5,
+        "the overview must cap recent events at the mockup's five rows: {html}"
+    );
+    assert!(html.contains("data-goto=\"pod/prod/ev-4\""), "{html}");
+    assert!(
+        !html.contains("data-goto=\"pod/prod/ev-5\""),
+        "rows after the fifth must stay out of the overview: {html}"
+    );
+}
+
+#[test]
 fn hiding_a_widget_drops_it_and_its_interest() {
     let mut layout = layout();
     layout.hide(WidgetId::Nodes);

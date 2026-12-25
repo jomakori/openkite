@@ -414,3 +414,33 @@ fn add_menu_position_script_anchors_to_the_live_add_tab() {
         );
     }
 }
+
+/// OKT-333/426 regression: IBM Plex loads asynchronously, so a box measured before the real
+/// face swaps in uses fallback-font metrics and understates `offsetHeight`. The script must
+/// await `document.fonts.ready` before it reads `getBoundingClientRect`/`offsetHeight`, or the
+/// fixed top offset it computes is stale by the time the taller real-font box renders, and the
+/// menu's bottom edge pushes down past the `#addTab` anchor it is supposed to stay above.
+#[test]
+fn add_menu_position_script_waits_for_fonts_before_measuring() {
+    assert!(
+        ADD_MENU_POSITION_SCRIPT.trim_start().starts_with("(async () =>"),
+        "ADD_MENU_POSITION_SCRIPT must be an async IIFE so it can await font load: {ADD_MENU_POSITION_SCRIPT}"
+    );
+    assert!(
+        ADD_MENU_POSITION_SCRIPT.contains("document.fonts.ready"),
+        "ADD_MENU_POSITION_SCRIPT must await document.fonts.ready before measuring the menu box, \
+         or a font-load reflow after the IBM Plex faces swap in grows the menu past the \
+         already-fixed top offset: {ADD_MENU_POSITION_SCRIPT}"
+    );
+    let ready_at = ADD_MENU_POSITION_SCRIPT
+        .find("document.fonts.ready")
+        .expect("checked above");
+    let measure_at = ADD_MENU_POSITION_SCRIPT
+        .find("getBoundingClientRect")
+        .expect("checked above");
+    assert!(
+        ready_at < measure_at,
+        "document.fonts.ready must be awaited BEFORE getBoundingClientRect/offsetHeight run, \
+         not after: {ADD_MENU_POSITION_SCRIPT}"
+    );
+}

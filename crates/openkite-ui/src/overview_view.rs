@@ -1238,6 +1238,10 @@ fn namespace_pods_path(namespace: &str) -> String {
     format!("/workloads/pods?namespace={encoded}")
 }
 
+/// The overview's Recent events panel shows the mockup's first five matching rows;
+/// the rest are reachable through the Events view.
+const RECENT_EVENTS_LIMIT: usize = 5;
+
 fn events(
     data: &OverviewData,
     action: EventHandler<BoardAction>,
@@ -1305,6 +1309,7 @@ fn EventsWidget(props: EventsWidgetProps) -> Element {
         .events
         .iter()
         .filter(|event| current.accepts(event))
+        .take(RECENT_EVENTS_LIMIT)
         .cloned()
         .collect();
     if visible.is_empty() {
