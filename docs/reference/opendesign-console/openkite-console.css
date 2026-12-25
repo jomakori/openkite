@@ -1061,7 +1061,9 @@ a.bottom-tab{text-decoration:none}
 .metric-detail{display:flex;flex-direction:column;gap:6px;min-width:0}
 .metric-detail-head{display:flex;align-items:center;gap:8px}
 .metric-detail-head h4{margin:0;font-size:12px;font-weight:600}
-.metric-detail-val{margin-left:auto;color:var(--muted)}
+.metric-detail-readout{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.metric-detail-sub{font-size:11px;color:var(--muted)}
+.metric-detail-val{color:var(--muted)}
 .metric-back{width:28px;height:28px;min-width:28px;min-height:28px;padding:0;color:var(--muted)}
 .metric-back:hover{color:var(--fg);background:color-mix(in oklab,var(--fg) 7%, transparent)}
 .metric-back .icon{width:12px;height:12px;transform:rotate(180deg)}
