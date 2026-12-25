@@ -855,7 +855,7 @@ fn metric_pane(
             class: "metric-detail metric-pane",
             "data-metric": "{metric}",
             "aria-label": "{label} detail",
-            style: "position:fixed;right:0;top:0;bottom:0;width:min(440px,100vw);overflow:auto;z-index:20;background:var(--panel);border-left:1px solid var(--line);padding:20px;",
+            style: "position:fixed;right:0;top:0;bottom:0;width:min(440px,100vw);overflow:auto;z-index:70;background:var(--panel);border-left:1px solid var(--line);padding:20px;",
             div { class: "metric-detail-head",
                 button {
                     r#type: "button",
