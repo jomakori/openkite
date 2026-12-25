@@ -866,9 +866,11 @@ fn metric_pane(
                     svg { class: "icon", "aria-hidden": "true", use { href: "#i-chevron" } }
                     "Back"
                 }
-                h4 { "{label}" }
-                span { class: "pill", "data-scope-badge": "true", "{scope}" }
-                span { class: "mono metric-detail-val", "{reading}" }
+                h4 { "{label} · {scope}" }
+                div { class: "metric-detail-readout",
+                    span { class: "metric-detail-sub", "Metric details · last {range}" }
+                    span { class: "mono metric-detail-val", "{reading}" }
+                }
             }
             if series.is_empty() {
                 div { class: "empty-hint", "No samples from the metrics source" }
@@ -1611,5 +1613,47 @@ mod tests {
             ..state
         };
         assert_eq!(drop_outcome(Some(inactive), None, None), None);
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct MetricPaneHarnessProps {
+        data: OverviewData,
+    }
+
+    #[allow(non_snake_case)]
+    fn MetricPaneHarness(props: MetricPaneHarnessProps) -> Element {
+        let on_back = EventHandler::new(|_: ()| {});
+        rsx! {
+            {metric_pane(
+                "cpu".to_owned(),
+                "1h".to_owned(),
+                &props.data,
+                "Cluster".to_owned(),
+                on_back,
+            )}
+        }
+    }
+
+    fn render_metric_pane(data: OverviewData) -> String {
+        let mut dom =
+            VirtualDom::new_with_props(MetricPaneHarness, MetricPaneHarnessProps { data });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn metric_pane_shows_back_header_and_reading_when_open() {
+        let mut metrics = crate::metrics::MetricsView::default();
+        metrics.offer("1h", "cpu", 42);
+        let data = OverviewData {
+            metrics,
+            ..OverviewData::default()
+        };
+        let html = render_metric_pane(data);
+        assert!(html.contains("data-act=\"metric-back\""), "{html}");
+        assert!(html.contains("aria-label=\"Back\""), "{html}");
+        assert!(html.contains("CPU · Cluster"), "{html}");
+        assert!(html.contains("Metric details · last 1h"), "{html}");
+        assert!(html.contains("42%"), "{html}");
     }
 }
