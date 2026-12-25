@@ -199,6 +199,7 @@ pub fn WorkloadChart(props: WorkloadChartProps) -> Element {
             "data-scope": "{scope}",
             role: if clickable { "button" } else { "" },
             tabindex: if clickable { "0" } else { "-1" },
+            title: if clickable { "Click for metric details" } else { "" },
             onclick: move |_| {
                 if let Some(handler) = on_open_click {
                     handler.call(metric_click.clone());
@@ -255,7 +256,7 @@ pub fn WorkloadChart(props: WorkloadChartProps) -> Element {
                     }
                 },
                 _ => rsx! {
-                    ChartPlot { series: props.series.clone(), threshold: props.threshold }
+                    ChartPlot { series: props.series.clone(), threshold: props.threshold, clickable }
                     div { class: "legend",
                         for line in props.series.iter() {
                             span { class: "lg",
@@ -279,6 +280,10 @@ pub fn WorkloadChart(props: WorkloadChartProps) -> Element {
 struct ChartPlotProps {
     series: Vec<WorkloadSeries>,
     threshold: Threshold,
+    /// Whether this plot sits inside a clickable chart card. Interactive charts
+    /// carry the keyboard hint in their accessible name, matching the mockup.
+    #[props(default)]
+    clickable: bool,
 }
 
 /// The plotted box: grid, ticks, one path pair per series, and the marked threshold.
@@ -290,13 +295,19 @@ fn ChartPlot(props: ChartPlotProps) -> Element {
         ticks.push(props.threshold.warn);
         ticks.sort_unstable();
     }
+    let aria = if props.clickable {
+        "Usage over the last minute. Press Enter for details"
+    } else {
+        "Usage over the last minute"
+    };
     rsx! {
         div { class: "chart-wrap",
             svg {
                 class: "chart-svg",
                 view_box: "0 0 {VIEW_W} {VIEW_H}",
                 role: "img",
-                "aria-label": "Usage over the last minute",
+                "aria-label": "{aria}",
+                tabindex: if props.clickable { "0" } else { "-1" },
                 for pct in ticks.iter().copied() {
                     line {
                         class: "grid",

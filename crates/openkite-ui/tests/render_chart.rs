@@ -92,6 +92,14 @@ fn a_clickable_chart_card_shows_the_details_affordance_and_is_keyboard_reachable
         html.contains("class=\"cd\" aria-hidden=\"true\">Details ›"),
         "Details affordance matches the mockup markup: {html}"
     );
+    assert!(
+        html.contains("title=\"Click for metric details\""),
+        "clickable card carries the hover title: {html}"
+    );
+    assert!(
+        html.contains("Press Enter for details"),
+        "keyboard hint is in the plot's accessible name: {html}"
+    );
 }
 
 #[test]
