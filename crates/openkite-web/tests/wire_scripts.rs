@@ -223,7 +223,8 @@ fn the_inspector_script_covers_the_metric_pane_scrim_and_pointer_drag() {
     assert!(
         script.contains("translateX(")
             && script.contains("width * 0.3")
-            && script.contains("elapsed < 280"),
-        "drag dismisses past 30% width or a quick flick: {script}"
+            && script.contains("elapsed < 280")
+            && !script.contains("!cancelled"),
+        "drag dismisses past 30% width or a quick flick on pointerup and pointercancel: {script}"
     );
 }

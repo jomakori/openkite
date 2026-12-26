@@ -134,7 +134,7 @@ pub fn inspector_script() -> String {
     }
   }, { passive: false });
 
-  function endDrag(event, cancelled) {
+  function endDrag(event) {
     if (!drag || event.pointerId !== drag.pointerId) return;
     var state = drag;
     drag = null;
@@ -142,7 +142,7 @@ pub fn inspector_script() -> String {
     var panel = state.panel;
     var scrim = rootOf().querySelector('.inspector-scrim');
     var elapsed = Date.now() - state.started;
-    if (!cancelled && (state.dx > state.width * 0.3 || (elapsed < 280 && state.dx > 50))) {
+    if (state.dx > state.width * 0.3 || (elapsed < 280 && state.dx > 50)) {
       panel.style.transition = 'transform 0.2s ease';
       panel.style.transform = 'translateX(105%)';
       if (scrim) {
@@ -165,8 +165,8 @@ pub fn inspector_script() -> String {
     window.setTimeout(function () { clearInline(panel, scrim); }, 200);
   }
 
-  document.addEventListener('pointerup', function (event) { endDrag(event, false); });
-  document.addEventListener('pointercancel', function (event) { endDrag(event, true); });
+  document.addEventListener('pointerup', endDrag);
+  document.addEventListener('pointercancel', endDrag);
 
   // Fallback for engines without Pointer Events: a rightward sweep still closes the pane.
   if (!window.PointerEvent) {
