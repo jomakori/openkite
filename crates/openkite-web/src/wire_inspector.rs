@@ -70,6 +70,17 @@ pub fn inspector_script() -> String {
     if (event.key === 'Escape' || event.key === 'Enter' || event.key === ' ') schedule();
   });
 
+  // The metric inspector lives outside the object inspector, so Escape must close it from
+  // anywhere on the page, not only while focus is inside the pane.
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape') return;
+    var pane = rootOf().querySelector('.metric-inspector');
+    var close = pane && pane.querySelector('[data-part="close"]');
+    if (!close) return;
+    event.preventDefault();
+    close.click();
+  });
+
   // On a phone the sheet is full-bleed, so the scrim is behind it and cannot be tapped;
   // a sideways sweep is the way out, as in the prototype's pane drag. Both surfaces share
   // one gesture: a mostly-horizontal drag past the threshold dismisses, a tap already does.
