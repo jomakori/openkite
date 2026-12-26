@@ -852,6 +852,13 @@ fn metric_pane(
     let on_back_key = on_back;
     let on_back_icon = on_back;
     rsx! {
+        button {
+            r#type: "button",
+            class: "inspector-scrim",
+            "data-part": "scrim",
+            "aria-label": "Close details",
+            onclick: move |_| on_back.call(()),
+        }
         aside {
             class: "inspector open metric-inspector",
             tabindex: "-1",
@@ -1853,6 +1860,24 @@ mod tests {
         );
         assert!(!html.contains("Against requests and limits"), "{html}");
         assert!(!html.contains("Biggest contributors"), "{html}");
+    }
+
+    #[test]
+    fn metric_pane_renders_its_own_scrim_without_show_in_markup() {
+        let html = render_metric_pane(OverviewData::default());
+
+        assert!(html.contains("class=\"inspector-scrim\""), "{html}");
+        assert!(html.contains("data-part=\"scrim\""), "{html}");
+        assert!(html.contains("aria-label=\"Close details\""), "{html}");
+        assert!(!html.contains("inspector-scrim show"), "{html}");
+        assert!(!html.contains("id=\"inspectorScrim\""), "{html}");
+        let scrim = html
+            .find("class=\"inspector-scrim\"")
+            .expect("metric scrim missing");
+        let aside = html
+            .find("class=\"inspector open metric-inspector\"")
+            .expect("metric pane missing");
+        assert!(scrim < aside, "scrim must precede the pane: {html}");
     }
 
     #[test]

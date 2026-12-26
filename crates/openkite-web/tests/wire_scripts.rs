@@ -188,3 +188,42 @@ fn the_inspector_scrim_is_gated_by_the_narrow_breakpoint() {
         "a full-bleed sheet can only be dismissed by a sweep, so the gesture has to stay: {script}"
     );
 }
+
+#[test]
+fn the_inspector_script_covers_the_metric_pane_scrim_and_pointer_drag() {
+    let script = openkite_web::wire_inspector::inspector_script();
+
+    assert!(
+        !script.contains(":not(.metric-inspector)"),
+        "the metric pane renders its own scrim and must not be excluded: {script}"
+    );
+    assert!(
+        script.contains("'.inspector-scrim'") && script.contains("'.inspector'"),
+        "scrim sync and drag have to resolve both inspector kinds: {script}"
+    );
+    assert!(
+        script.contains(".inspector[data-open=\"true\"]"),
+        "drag targets whichever inspector is open: {script}"
+    );
+    assert!(
+        script.contains("'pointerdown'")
+            && script.contains("'pointermove'")
+            && script.contains("'pointerup'")
+            && script.contains("pointercancel"),
+        "pointer drag has to follow the finger and settle on cancel: {script}"
+    );
+    assert!(
+        script.contains("event.isPrimary") && script.contains("event.pointerType"),
+        "drag is primary-pointer only and mouse drag is restricted to the header: {script}"
+    );
+    assert!(
+        script.contains(".inspector-header, .insp-handle") && script.contains("Math.abs(dy) > 12"),
+        "a vertical gesture must stay a scroll: {script}"
+    );
+    assert!(
+        script.contains("translateX(")
+            && script.contains("width * 0.3")
+            && script.contains("elapsed < 280"),
+        "drag dismisses past 30% width or a quick flick: {script}"
+    );
+}
