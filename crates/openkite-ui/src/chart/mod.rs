@@ -24,6 +24,22 @@ const PLOT_W: f64 = 272.0;
 const PLOT_H: f64 = 98.0;
 const VIEW_W: f64 = 320.0;
 const VIEW_H: f64 = 124.0;
+/// Taller plot box the metric inspector chart uses inside the same 320 px width.
+const COMPACT_PLOT_H: f64 = 150.0;
+const COMPACT_VIEW_H: f64 = 176.0;
+
+fn chart_view_box(compact: bool) -> String {
+    let height = if compact { COMPACT_VIEW_H } else { VIEW_H };
+    format!("0 0 {VIEW_W} {height}")
+}
+
+fn plot_height(compact: bool) -> f64 {
+    if compact {
+        COMPACT_PLOT_H
+    } else {
+        PLOT_H
+    }
+}
 
 /// Colour a reading takes for its band. Marks use semantic tokens, never raw hex.
 fn tone_color(tone: Tone) -> &'static str {
@@ -133,6 +149,10 @@ pub struct WorkloadChartProps {
     /// When set, the chart is an action that opens the metric-detail side pane.
     #[props(default)]
     pub on_open: Option<EventHandler<String>>,
+    /// Compact inspector rendering: taller plot box and title-only caption. The
+    /// default card keeps its 320x124 viewBox and full caption.
+    #[props(default)]
+    pub compact: bool,
 }
 
 impl WorkloadChartProps {
@@ -218,23 +238,29 @@ pub fn WorkloadChart(props: WorkloadChartProps) -> Element {
                     }
                 }
             },
-            figcaption {
-                span { class: "ct", "{props.title}" }
-                span { class: "cs",
-                    if let Some((pct, tone)) = now {
-                        span {
-                            class: "chart-now",
-                            "data-tone": tone.id(),
-                            "data-now": "{pct}",
-                            style: "color: {tone_color(tone)}",
-                            "{pct}%"
-                        }
-                    }
-                    span { class: "chart-src", "data-source": props.source.id(), "{props.source.label()}" }
-                    span { class: "chart-sub", "{caption}" }
+            if props.compact {
+                figcaption {
+                    span { class: "ct", "{props.title}" }
                 }
-                if clickable {
-                    span { class: "cd", "aria-hidden": "true", "Details ›" }
+            } else {
+                figcaption {
+                    span { class: "ct", "{props.title}" }
+                    span { class: "cs",
+                        if let Some((pct, tone)) = now {
+                            span {
+                                class: "chart-now",
+                                "data-tone": tone.id(),
+                                "data-now": "{pct}",
+                                style: "color: {tone_color(tone)}",
+                                "{pct}%"
+                            }
+                        }
+                        span { class: "chart-src", "data-source": props.source.id(), "{props.source.label()}" }
+                        span { class: "chart-sub", "{caption}" }
+                    }
+                    if clickable {
+                        span { class: "cd", "aria-hidden": "true", "Details ›" }
+                    }
                 }
             }
             match state {
@@ -256,7 +282,7 @@ pub fn WorkloadChart(props: WorkloadChartProps) -> Element {
                     }
                 },
                 _ => rsx! {
-                    ChartPlot { series: props.series.clone(), threshold: props.threshold, clickable }
+                    ChartPlot { series: props.series.clone(), threshold: props.threshold, clickable, compact: props.compact }
                     div { class: "legend",
                         for line in props.series.iter() {
                             span { class: "lg",
@@ -284,12 +310,17 @@ struct ChartPlotProps {
     /// carry the keyboard hint in their accessible name, matching the mockup.
     #[props(default)]
     clickable: bool,
+    /// Tall inspector geometry (viewBox 320x176, ~150 plot height).
+    #[props(default)]
+    compact: bool,
 }
 
 /// The plotted box: grid, ticks, one path pair per series, and the marked threshold.
 #[component]
 fn ChartPlot(props: ChartPlotProps) -> Element {
-    let line_y = props.threshold.y(PLOT_H);
+    let plot_h = plot_height(props.compact);
+    let view_box = chart_view_box(props.compact);
+    let line_y = props.threshold.y(plot_h);
     let mut ticks: Vec<u8> = vec![0, 25, 50, 75, 100];
     if !ticks.contains(&props.threshold.warn) {
         ticks.push(props.threshold.warn);
@@ -304,7 +335,7 @@ fn ChartPlot(props: ChartPlotProps) -> Element {
         div { class: "chart-wrap",
             svg {
                 class: "chart-svg",
-                view_box: "0 0 {VIEW_W} {VIEW_H}",
+                view_box: "{view_box}",
                 role: "img",
                 "aria-label": "{aria}",
                 tabindex: if props.clickable { "0" } else { "-1" },
@@ -313,13 +344,13 @@ fn ChartPlot(props: ChartPlotProps) -> Element {
                         class: "grid",
                         x1: "{PLOT_LEFT}",
                         x2: "{PLOT_LEFT + PLOT_W}",
-                        y1: "{PLOT_TOP + PLOT_H - (pct as f64 / 100.0) * PLOT_H:.1}",
-                        y2: "{PLOT_TOP + PLOT_H - (pct as f64 / 100.0) * PLOT_H:.1}",
+                        y1: "{PLOT_TOP + plot_h - (pct as f64 / 100.0) * plot_h:.1}",
+                        y2: "{PLOT_TOP + plot_h - (pct as f64 / 100.0) * plot_h:.1}",
                     }
                     text {
                         class: "axis",
                         x: "{PLOT_LEFT - 6.0}",
-                        y: "{PLOT_TOP + PLOT_H - (pct as f64 / 100.0) * PLOT_H + 3.0:.1}",
+                        y: "{PLOT_TOP + plot_h - (pct as f64 / 100.0) * plot_h + 3.0:.1}",
                         text_anchor: "end",
                         "{pct}%"
                     }
@@ -342,7 +373,7 @@ fn ChartPlot(props: ChartPlotProps) -> Element {
                         "warn {props.threshold.warn}%"
                     }
                     for line in props.series.iter() {
-                        if let Some(spark) = line.data.geometry_over(PLOT_W, PLOT_H, 100.0) {
+                        if let Some(spark) = line.data.geometry_over(PLOT_W, plot_h, 100.0) {
                             path {
                                 class: "area",
                                 "data-series": "{line.name}",
@@ -393,9 +424,18 @@ mod tests {
             metric: String::new(),
             scope: String::new(),
             on_open: None,
+            compact: false,
         };
         assert_eq!(props.latest(), Some((92, Tone::Crit)));
         assert!(props.has_samples());
+    }
+
+    #[test]
+    fn compact_chart_uses_the_tall_inspector_view_box() {
+        assert_eq!(chart_view_box(false), "0 0 320 124");
+        assert_eq!(chart_view_box(true), "0 0 320 176");
+        assert_eq!(plot_height(false), PLOT_H);
+        assert_eq!(plot_height(true), 150.0);
     }
 
     #[test]

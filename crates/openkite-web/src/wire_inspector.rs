@@ -32,10 +32,11 @@ pub fn inspector_script() -> String {
   function isNarrow() { return window.innerWidth <= NARROW; }
 
   // `.inspector[data-open]` is the panel's own truth; markup never carries `show`, so this
-  // is the only writer of the class.
+  // is the only writer of the class. The temporary metric-detail pane uses the inspector
+  // shell too, but it is not the object inspector and owns no scrim.
   function sync() {
     var root = rootOf();
-    var panel = root.querySelector('.inspector');
+    var panel = root.querySelector('.inspector:not(.metric-inspector)');
     var scrim = root.querySelector('.inspector-scrim');
     if (!panel || !scrim) return;
     var open = panel.getAttribute('data-open') === 'true';
@@ -59,7 +60,7 @@ pub fn inspector_script() -> String {
   document.addEventListener('click', function (event) {
     var node = event.target;
     if (!node || !node.closest) return;
-    if (!node.closest('.inspector, .inspector-scrim, [data-open="inspector"]')) return;
+    if (!node.closest('.inspector:not(.metric-inspector), .inspector-scrim, [data-open="inspector"]')) return;
     schedule();
   });
 
@@ -76,7 +77,7 @@ pub fn inspector_script() -> String {
   document.addEventListener('touchstart', function (event) {
     var node = event.target;
     if (!node || !node.closest) return;
-    if (!node.closest('.inspector, .inspector-scrim')) return;
+    if (!node.closest('.inspector:not(.metric-inspector), .inspector-scrim')) return;
     var t = event.touches && event.touches[0];
     if (!t) return;
     swipe = { x: t.clientX, y: t.clientY, scrim: !!node.closest('.inspector-scrim') };
@@ -97,7 +98,7 @@ pub fn inspector_script() -> String {
       if (scrim) scrim.click();
       return;
     }
-    var panel = root.querySelector('.inspector');
+    var panel = root.querySelector('.inspector:not(.metric-inspector)');
     var close = panel && panel.querySelector('[data-part="close"]');
     if (close) close.click();
   }, { passive: true });
