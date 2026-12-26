@@ -219,7 +219,7 @@ pub fn Overview(props: OverviewProps) -> Element {
     let drag_state = use_signal(|| None::<DragState>);
     let drop_lane = use_signal(|| None::<Lane>);
     let drop_before = use_signal(|| None::<WidgetId>);
-    let mut metric_detail = use_signal(|| None::<(String, String)>);
+    let metric_detail = use_signal(|| None::<(String, String)>);
     let mut drag = DragCtx {
         state: drag_state,
         drop_lane,
@@ -344,7 +344,16 @@ pub fn Overview(props: OverviewProps) -> Element {
                 }
             }
             if let Some((metric, range)) = open_metric {
-                {metric_pane(metric, range, &data, scope_label.clone(), EventHandler::new(move |_: ()| metric_detail.set(None)))}
+                {
+                    let mut on_back_detail = metric_detail;
+                    let mut on_range_detail = metric_detail;
+                    let metric_key = metric.clone();
+                    let on_back = EventHandler::new(move |_: ()| on_back_detail.set(None));
+                    let on_range = EventHandler::new(move |next: String| {
+                        on_range_detail.set(Some((metric_key.clone(), next)))
+                    });
+                    metric_pane(metric, range, &data, scope_label.clone(), on_back, on_range)
+                }
             }
             if editing {
                 div { class: "ov-tray",
@@ -814,78 +823,217 @@ fn UsageCharts(props: UsageChartsProps) -> Element {
     }
 }
 
-/// The metric-detail side pane: scope badge, Back, the live chart and the
-/// current reading. The full Overview stays mounted behind it.
+/// The metric-detail inspector: the mockup's right rail shell, the compact live
+/// chart, range-derived stats and the metric blurb. The full Overview stays
+/// mounted behind it.
 fn metric_pane(
     metric: String,
     range: String,
     data: &OverviewData,
     scope: String,
     on_back: EventHandler<()>,
+    on_range: EventHandler<String>,
 ) -> Element {
-    let label = match metric.as_str() {
+    let label = metric_label(&metric);
+    let colour = metric_colour(&metric);
+    let blurb = metric_blurb(&metric);
+    let series_name = if metric == "mem" {
+        "working set"
+    } else {
+        "usage"
+    };
+    let selected = usage_series(&data.metrics, &range, &metric).ok();
+    let stats = selected.and_then(|window| series_stats(window.samples()));
+    let series = match selected {
+        Some(window) => vec![WorkloadSeries::new(series_name, colour, window.clone())],
+        None => Vec::new(),
+    };
+    let range_id = range.clone();
+    let on_back_key = on_back;
+    let on_back_icon = on_back;
+    rsx! {
+        button {
+            r#type: "button",
+            class: "inspector-scrim",
+            "data-part": "scrim",
+            "aria-label": "Close details",
+            onclick: move |_| on_back.call(()),
+        }
+        aside {
+            class: "inspector open metric-inspector",
+            tabindex: "-1",
+            "data-open": "true",
+            "data-metric": "{metric}",
+            "aria-label": "{label} detail",
+            onkeydown: move |event: KeyboardEvent| {
+                if matches!(event.key(), Key::Escape) {
+                    event.stop_propagation();
+                    on_back_key.call(());
+                }
+            },
+            button {
+                r#type: "button",
+                class: "insp-handle",
+                "aria-label": "Close details. You can also swipe right.",
+                onclick: move |_| on_back.call(()),
+                span { class: "ih-bar", "aria-hidden": "true" }
+            }
+            div { class: "inspector-header",
+                div { class: "inspector-title",
+                    h2 { "{label} · {scope}" }
+                    span { "Metric details · last {range_id}" }
+                }
+                button {
+                    r#type: "button",
+                    class: "icon-btn",
+                    "data-act": "metric-back",
+                    "data-part": "close",
+                    "aria-label": "Close details",
+                    title: "Close details",
+                    onclick: move |_| on_back_icon.call(()),
+                    svg { class: "icon", "aria-hidden": "true", use { href: "#i-close" } }
+                }
+            }
+            div { class: "inspector-body", style: "touch-action: pan-y",
+                div { class: "yaml-bar",
+                    div { class: "range-tabs", role: "group", "aria-label": "Time range",
+                        for value in UsageRange::ALL {
+                            button {
+                                r#type: "button",
+                                "data-range": "{value.id()}",
+                                "aria-pressed": if value.id() == range.as_str() { "true" } else { "false" },
+                                onclick: move |_| on_range.call(value.id().to_owned()),
+                                "{value.id()}"
+                            }
+                        }
+                    }
+                }
+                div { class: "chart-grid one",
+                    WorkloadChart {
+                        compact: true,
+                        title: "{label}",
+                        sub: String::new(),
+                        series,
+                        source: data.metrics.source,
+                        threshold: data.metrics.threshold,
+                        visible: true,
+                    }
+                }
+                if let Some(stats) = stats {
+                    div { class: "inspector-eyebrow", "Over the last {range}" }
+                    div { class: "table-scroll",
+                        table { class: "mstats",
+                            thead {
+                                tr {
+                                    th {}
+                                    th { "Now" }
+                                    th { "Avg" }
+                                    th { "p95" }
+                                    th { "Peak" }
+                                    th { "Min" }
+                                }
+                            }
+                            tbody {
+                                tr {
+                                    th { "scope": "row",
+                                        i { style: "background:{colour}" }
+                                        "{series_name}"
+                                    }
+                                    td { "{stats.now}%" }
+                                    td { "{stats.avg}%" }
+                                    td { "{stats.p95}%" }
+                                    td { "{stats.peak}%" }
+                                    td { "{stats.min}%" }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    p { class: "empty-hint",
+                        if data.metrics.source.is_available() {
+                            "No samples for the last {range}"
+                        } else {
+                            "No samples from the metrics source"
+                        }
+                    }
+                }
+                p { class: "muted-note mblurb", "{blurb}" }
+            }
+        }
+    }
+}
+
+fn metric_label(metric: &str) -> &'static str {
+    match metric {
         "cpu" => "CPU",
         "mem" => "Memory",
         "net" => "Network",
         "disk" => "Filesystem I/O",
         _ => "Metric",
-    };
-    let colour = match metric.as_str() {
+    }
+}
+
+fn metric_colour(metric: &str) -> &'static str {
+    match metric {
         "cpu" => "var(--accent)",
         "mem" => "var(--violet)",
         "net" => "var(--success)",
+        "disk" => "var(--warn)",
         _ => "var(--warn)",
-    };
-    let window = data
-        .metrics
-        .series(&range, &metric)
-        .cloned()
-        .unwrap_or_default();
-    let latest = window.samples().last().copied();
-    let reading = latest
-        .map(|pct| format!("{pct}%"))
-        .unwrap_or_else(|| "Unavailable".to_owned());
-    let series = if window.samples().is_empty() {
-        Vec::new()
-    } else {
-        vec![WorkloadSeries::new(label, colour, window)]
-    };
-    rsx! {
-        aside {
-            class: "metric-detail metric-pane",
-            "data-metric": "{metric}",
-            "aria-label": "{label} detail",
-            style: "position:fixed;right:0;top:0;bottom:0;width:min(440px,100vw);overflow:auto;z-index:20;background:var(--panel);border-left:1px solid var(--line);padding:20px;",
-            div { class: "metric-detail-head",
-                button {
-                    r#type: "button",
-                    class: "metric-back",
-                    "data-act": "metric-back",
-                    "aria-label": "Back",
-                    onclick: move |_| on_back.call(()),
-                    svg { class: "icon", "aria-hidden": "true", use { href: "#i-chevron" } }
-                    "Back"
-                }
-                h4 { "{label} · {scope}" }
-                div { class: "metric-detail-readout",
-                    span { class: "metric-detail-sub", "Metric details · last {range}" }
-                    span { class: "mono metric-detail-val", "{reading}" }
-                }
-            }
-            if series.is_empty() {
-                div { class: "empty-hint", "No samples from the metrics source" }
-            } else {
-                WorkloadChart {
-                    title: "{label}",
-                    sub: String::new(),
-                    series,
-                    source: data.metrics.source,
-                    threshold: data.metrics.threshold,
-                    visible: true,
-                }
-            }
-        }
     }
+}
+
+/// The mockup's explanatory blurb under a metric's stats table.
+fn metric_blurb(metric: &str) -> &'static str {
+    match metric {
+        "cpu" => {
+            "CPU time consumed, summed over the pods in scope. Sustained use near the \
+limit means throttling; far below the request means the request is oversized."
+        }
+        "mem" => {
+            "Working-set memory. Crossing the limit gets a container OOM-killed, so keep \
+an eye on the peak, not only the average."
+        }
+        "net" => {
+            "Traffic in and out of the pods in scope. Sudden asymmetry between receive \
+and transmit often points at a retry storm or a chatty dependency."
+        }
+        "disk" => {
+            "Disk throughput on the volumes in scope. High, steady writes with a growing \
+mount usually means logs or a cache that is not being pruned."
+        }
+        _ => "",
+    }
+}
+
+/// Whole-percent summary of one window's samples for the inspector stats table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct MetricStats {
+    now: u8,
+    avg: u8,
+    p95: u8,
+    peak: u8,
+    min: u8,
+}
+
+/// Derive Now/Avg/p95/Peak/Min from real samples. `None` when there is nothing
+/// honest to summarise. p95 uses nearest-rank over the sorted window.
+fn series_stats(samples: &[u8]) -> Option<MetricStats> {
+    let now = *samples.last()?;
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let sum: u64 = sorted.iter().map(|value| u64::from(*value)).sum();
+    let avg = ((sum + (n as u64) / 2) / n as u64).min(100) as u8;
+    let rank = (95 * n).div_ceil(100);
+    let p95 = sorted[rank.saturating_sub(1).min(n - 1)];
+    Some(MetricStats {
+        now,
+        avg,
+        p95,
+        peak: *sorted.last()?,
+        min: sorted[0],
+    })
 }
 
 #[derive(Props, Clone, PartialEq)]
@@ -1623,6 +1771,7 @@ mod tests {
     #[allow(non_snake_case)]
     fn MetricPaneHarness(props: MetricPaneHarnessProps) -> Element {
         let on_back = EventHandler::new(|_: ()| {});
+        let on_range = EventHandler::new(|_: String| {});
         rsx! {
             {metric_pane(
                 "cpu".to_owned(),
@@ -1630,6 +1779,7 @@ mod tests {
                 &props.data,
                 "Cluster".to_owned(),
                 on_back,
+                on_range,
             )}
         }
     }
@@ -1642,18 +1792,132 @@ mod tests {
     }
 
     #[test]
-    fn metric_pane_shows_back_header_and_reading_when_open() {
-        let mut metrics = crate::metrics::MetricsView::default();
-        metrics.offer("1h", "cpu", 42);
+    fn metric_pane_uses_inspector_shell_tabs_stats_and_blurb() {
+        use crate::metrics::MetricSource;
+
+        let mut metrics = crate::metrics::MetricsView {
+            source: MetricSource::MetricsServer,
+            ..crate::metrics::MetricsView::default()
+        };
+        for pct in [20, 40, 60, 80, 100] {
+            metrics.offer("1h", "cpu", pct);
+        }
         let data = OverviewData {
             metrics,
             ..OverviewData::default()
         };
         let html = render_metric_pane(data);
-        assert!(html.contains("data-act=\"metric-back\""), "{html}");
-        assert!(html.contains("aria-label=\"Back\""), "{html}");
+
+        assert!(
+            html.contains("class=\"inspector open metric-inspector\""),
+            "{html}"
+        );
+        assert!(html.contains("data-open=\"true\""), "{html}");
+        assert!(html.contains("data-metric=\"cpu\""), "{html}");
+        assert!(!html.contains("metric-pane"), "{html}");
+        assert!(!html.contains("metric-detail"), "{html}");
+        assert!(html.contains("class=\"insp-handle\""), "{html}");
+        assert!(html.contains("class=\"inspector-header\""), "{html}");
+        assert!(html.contains("class=\"inspector-title\""), "{html}");
         assert!(html.contains("CPU · Cluster"), "{html}");
         assert!(html.contains("Metric details · last 1h"), "{html}");
-        assert!(html.contains("42%"), "{html}");
+        assert!(html.contains("data-act=\"metric-back\""), "{html}");
+        assert!(html.contains("data-part=\"close\""), "{html}");
+        assert!(html.contains("aria-label=\"Close details\""), "{html}");
+        assert!(html.contains("class=\"yaml-bar\""), "{html}");
+        assert!(html.contains("class=\"range-tabs\""), "{html}");
+        assert!(html.contains("aria-label=\"Time range\""), "{html}");
+        for range_id in ["1h", "6h", "24h"] {
+            assert!(
+                html.contains(&format!("data-range=\"{range_id}\"")),
+                "{html}"
+            );
+        }
+        assert!(!html.contains("data-range=\"7d\""), "{html}");
+        assert_eq!(html.matches("aria-pressed=\"true\"").count(), 1, "{html}");
+        assert_eq!(html.matches("aria-pressed=\"false\"").count(), 2, "{html}");
+        assert_eq!(
+            html.matches("style=\"touch-action: pan-y\"").count(),
+            1,
+            "metric pane body must keep vertical scrolling while pointer drags are captured: {html}"
+        );
+        assert!(
+            html.contains("class=\"inspector-body\" style=\"touch-action: pan-y\""),
+            "touch-action must be inline on the inspector body: {html}"
+        );
+        assert!(
+            html.contains("data-range=\"1h\" aria-pressed=\"true\""),
+            "1h tab is the selected range: {html}"
+        );
+        assert!(html.contains("class=\"chart-grid one\""), "{html}");
+        assert!(html.contains("0 0 320 176"), "{html}");
+        assert!(!html.contains("chart-sub"), "{html}");
+        assert!(!html.contains("Details ›"), "{html}");
+        assert!(html.contains("Over the last 1h"), "{html}");
+        assert!(html.contains("class=\"mstats\""), "{html}");
+        assert!(html.contains(">usage<"), "{html}");
+        for header in ["Now", "Avg", "p95", "Peak", "Min"] {
+            assert!(html.contains(&format!(">{header}<")), "{html}");
+        }
+        assert!(html.contains("100%"), "{html}");
+        assert!(html.contains("60%"), "{html}");
+        assert!(html.contains("20%"), "{html}");
+        assert!(html.contains("class=\"muted-note mblurb\""), "{html}");
+        assert!(
+            html.contains("CPU time consumed, summed over the pods in scope."),
+            "{html}"
+        );
+        assert!(!html.contains("Against requests and limits"), "{html}");
+        assert!(!html.contains("Biggest contributors"), "{html}");
+    }
+
+    #[test]
+    fn metric_pane_renders_its_own_scrim_without_show_in_markup() {
+        let html = render_metric_pane(OverviewData::default());
+
+        assert!(html.contains("class=\"inspector-scrim\""), "{html}");
+        assert!(html.contains("data-part=\"scrim\""), "{html}");
+        assert!(html.contains("aria-label=\"Close details\""), "{html}");
+        assert!(!html.contains("inspector-scrim show"), "{html}");
+        assert!(!html.contains("id=\"inspectorScrim\""), "{html}");
+        let scrim = html
+            .find("class=\"inspector-scrim\"")
+            .expect("metric scrim missing");
+        let aside = html
+            .find("class=\"inspector open metric-inspector\"")
+            .expect("metric pane missing");
+        assert!(scrim < aside, "scrim must precede the pane: {html}");
+    }
+
+    #[test]
+    fn metric_pane_omits_stats_when_the_source_is_unavailable() {
+        let html = render_metric_pane(OverviewData::default());
+        assert!(
+            html.contains("class=\"inspector open metric-inspector\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("No samples from the metrics source"),
+            "{html}"
+        );
+        assert!(!html.contains("class=\"mstats\""), "{html}");
+        assert!(!html.contains("Over the last"), "{html}");
+        assert!(html.contains("class=\"muted-note mblurb\""), "{html}");
+    }
+
+    #[test]
+    fn series_stats_summarises_real_samples_with_nearest_rank_p95() {
+        let stats = series_stats(&[10, 90, 20, 30, 40]).expect("samples summarise");
+        assert_eq!(
+            stats,
+            MetricStats {
+                now: 40,
+                avg: 38,
+                p95: 90,
+                peak: 90,
+                min: 10,
+            }
+        );
+        assert_eq!(series_stats(&[]), None);
     }
 }
