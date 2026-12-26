@@ -184,6 +184,10 @@ fn the_inspector_scrim_is_gated_by_the_narrow_breakpoint() {
         "a row activation has to re-sync the scrim after it opens the panel: {script}"
     );
     assert!(
+        script.contains(", .chart-card')"),
+        "a chart card click has to re-sync the scrim when it opens the metric pane: {script}"
+    );
+    assert!(
         script.contains("'touchstart'") && script.contains("[data-part=\"close\"]"),
         "a full-bleed sheet can only be dismissed by a sweep, so the gesture has to stay: {script}"
     );

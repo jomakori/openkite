@@ -894,7 +894,7 @@ fn metric_pane(
                     svg { class: "icon", "aria-hidden": "true", use { href: "#i-close" } }
                 }
             }
-            div { class: "inspector-body",
+            div { class: "inspector-body", style: "touch-action: pan-y",
                 div { class: "yaml-bar",
                     div { class: "range-tabs", role: "group", "aria-label": "Time range",
                         for value in UsageRange::ALL {
@@ -1836,6 +1836,15 @@ mod tests {
         assert!(!html.contains("data-range=\"7d\""), "{html}");
         assert_eq!(html.matches("aria-pressed=\"true\"").count(), 1, "{html}");
         assert_eq!(html.matches("aria-pressed=\"false\"").count(), 2, "{html}");
+        assert_eq!(
+            html.matches("style=\"touch-action: pan-y\"").count(),
+            1,
+            "metric pane body must keep vertical scrolling while pointer drags are captured: {html}"
+        );
+        assert!(
+            html.contains("class=\"inspector-body\" style=\"touch-action: pan-y\""),
+            "touch-action must be inline on the inspector body: {html}"
+        );
         assert!(
             html.contains("data-range=\"1h\" aria-pressed=\"true\""),
             "1h tab is the selected range: {html}"

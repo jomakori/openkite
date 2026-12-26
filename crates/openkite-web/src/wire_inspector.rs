@@ -50,7 +50,7 @@ pub fn inspector_script() -> String {
   document.addEventListener('click', function (event) {
     var node = event.target;
     if (!node || !node.closest) return;
-    if (!node.closest('.inspector, .inspector-scrim, [data-open="inspector"]')) return;
+    if (!node.closest('.inspector, .inspector-scrim, [data-open="inspector"], .chart-card')) return;
     schedule();
   });
 

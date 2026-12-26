@@ -897,7 +897,7 @@ pub fn Inspector(props: InspectorProps) -> Element {
                 }
             }
             if let Some(edit) = props.manifest_edit.clone() {
-                div { class: "inspector-body",
+                div { class: "inspector-body", style: "touch-action: pan-y",
                     ManifestEditor {
                         title: format!("{} / {}", props.kind_label, props.name),
                         edit,
@@ -909,7 +909,7 @@ pub fn Inspector(props: InspectorProps) -> Element {
                     }
                 }
             } else if let Some(event) = props.event.clone() {
-                div { class: "inspector-body",
+                div { class: "inspector-body", style: "touch-action: pan-y",
                     {event_panel(&event, props.event_link.as_ref(), on_goto)}
                 }
             } else {
@@ -953,7 +953,7 @@ pub fn Inspector(props: InspectorProps) -> Element {
                         }
                     }
                 }
-                div { class: "inspector-body",
+                div { class: "inspector-body", style: "touch-action: pan-y",
                     {panel(active, &props.data, props.state.range, on_goto, props.on_range, can_edit, props.on_manifest_edit)}
                 }
             }
@@ -964,6 +964,59 @@ pub fn Inspector(props: InspectorProps) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Props, Clone, PartialEq)]
+    struct InspectorHarnessProps {
+        manifest: bool,
+        event: bool,
+    }
+
+    #[allow(non_snake_case)]
+    fn InspectorHarness(props: InspectorHarnessProps) -> Element {
+        let on_close = use_callback(|_: ()| {});
+        let on_tab = use_callback(|_: Tab| {});
+        let on_action = use_callback(|_: String| {});
+        let on_goto = use_callback(|_: String| {});
+        rsx! {
+            Inspector {
+                name: "pod-1".to_string(),
+                kind_label: "Pod".to_string(),
+                kind: "pods".to_string(),
+                namespace: None,
+                state: InspectorState::default(),
+                data: InspectorData::default(),
+                on_close,
+                on_tab,
+                on_action,
+                on_goto,
+                manifest_edit: if props.manifest { Some(ManifestEdit::default()) } else { None },
+                event: if props.event { Some(EventSummary::default()) } else { None },
+            }
+        }
+    }
+
+    fn render_inspector(manifest: bool, event: bool) -> String {
+        let mut dom =
+            VirtualDom::new_with_props(InspectorHarness, InspectorHarnessProps { manifest, event });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn every_inspector_body_keeps_vertical_touch_scrolling() {
+        for (manifest, event) in [(false, false), (true, false), (false, true)] {
+            let html = render_inspector(manifest, event);
+            assert_eq!(
+                html.matches("style=\"touch-action: pan-y\"").count(),
+                1,
+                "manifest={manifest} event={event}: {html}"
+            );
+            assert!(
+                html.contains("class=\"inspector-body\" style=\"touch-action: pan-y\""),
+                "manifest={manifest} event={event}: {html}"
+            );
+        }
+    }
 
     #[derive(Props, Clone, PartialEq)]
     struct RowHarnessProps {
