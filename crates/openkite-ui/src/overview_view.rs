@@ -219,7 +219,7 @@ pub fn Overview(props: OverviewProps) -> Element {
     let drag_state = use_signal(|| None::<DragState>);
     let drop_lane = use_signal(|| None::<Lane>);
     let drop_before = use_signal(|| None::<WidgetId>);
-    let mut metric_detail = use_signal(|| None::<(String, String)>);
+    let metric_detail = use_signal(|| None::<(String, String)>);
     let mut drag = DragCtx {
         state: drag_state,
         drop_lane,
